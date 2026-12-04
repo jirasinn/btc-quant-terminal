@@ -84,6 +84,8 @@ services:
       REDIS_ADDR: redis:6379
       GOLD_API_BASE_URL: http://btc-terminal:3006
       GOLD_API_KEY: ${BTC_API_KEY:?Set BTC_API_KEY in .env.prod}
+      BOT_BRAND_NAME: "BTC QUANT BOT"
+      CARD_BUTTON_URL: "http://${DASHBOARD_BIND:-127.0.0.1}:3006"
     depends_on:
       btc-terminal:
         condition: service_healthy

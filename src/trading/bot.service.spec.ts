@@ -249,6 +249,25 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     expect(typeof status.r1.sellLevel).toBe('number');
   });
 
+  it('formats next bar close time explicitly in Asia/Bangkok (UTC+7)', async () => {
+    // 14:20:00 UTC === 21:20:00 Bangkok -> next 1h bar closes at 15:00 UTC === 22:00 Bangkok
+    const fixedMs = Date.UTC(2026, 11, 4, 14, 20, 0);
+    jest.useFakeTimers().setSystemTime(fixedMs);
+    const nowSec = Math.floor(fixedMs / 1000);
+    const closedEnd = Date.UTC(2026, 11, 4, 14, 0, 0) / 1000;
+    const tfBars = makeClosedBars(30, closedEnd, 3600, () => 90_000);
+    const d1Bars = makeClosedBars(65, nowSec, 86_400, (i) => 110_000 - i * 350);
+
+    const h = createHarness({
+      account: { strategyTimeframe: '1h' },
+      h4Bars: tfBars,
+      d1Bars,
+    });
+    await h.bot.refreshAndEvaluate();
+    const status = await h.bot.getBotStatus();
+    expect(status.plainStatusTh).toContain('22:00');
+  });
+
   it('sends daily summary once at/after 21:00 BKK and sets retry backoff on failure', async () => {
     // 2026-12-04 14:30:00 UTC === 21:30:00 Bangkok (UTC+7)
     jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 4, 14, 30, 0));

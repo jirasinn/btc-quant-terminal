@@ -112,30 +112,39 @@ export class TradingService implements OnModuleInit {
       },
     ]);
 
-    return this.prisma.paperAccount.create({
-      data: {
-        id: PERSONAL_ACCOUNT_ID,
-        vaultBalanceThb: new Prisma.Decimal('1000'),
-        botBalanceThb: new Prisma.Decimal('1000'),
-        initialVaultThb: new Prisma.Decimal('1000'),
-        initialBotThb: new Prisma.Decimal('1000'),
-        botHighWaterMarkThb: new Prisma.Decimal('1000'),
-        botPeakEquityThb: new Prisma.Decimal('1000'),
-        skimTriggerPct: new Prisma.Decimal('5'),
-        skimMode: 'HYBRID_50_50',
-        riskPerTradePct: new Prisma.Decimal('1'),
-        maxDrawdownPct: new Prisma.Decimal('15'),
-        costModel: 'BINANCE_PERP',
-        botEnabled: true,
-        turtleEnabled: true,
-        macroGuardEnabled: true,
-        ledgerEntries: {
-          createMany: {
-            data: seedEntries.map(({ accountId: _ignored, ...rest }) => rest),
+    try {
+      return await this.prisma.paperAccount.create({
+        data: {
+          id: PERSONAL_ACCOUNT_ID,
+          vaultBalanceThb: new Prisma.Decimal('1000'),
+          botBalanceThb: new Prisma.Decimal('1000'),
+          initialVaultThb: new Prisma.Decimal('1000'),
+          initialBotThb: new Prisma.Decimal('1000'),
+          botHighWaterMarkThb: new Prisma.Decimal('1000'),
+          botPeakEquityThb: new Prisma.Decimal('1000'),
+          skimTriggerPct: new Prisma.Decimal('5'),
+          skimMode: 'HYBRID_50_50',
+          riskPerTradePct: new Prisma.Decimal('1'),
+          maxDrawdownPct: new Prisma.Decimal('15'),
+          costModel: 'BINANCE_PERP',
+          botEnabled: true,
+          turtleEnabled: true,
+          macroGuardEnabled: true,
+          ledgerEntries: {
+            createMany: {
+              data: seedEntries.map(({ accountId: _ignored, ...rest }) => rest),
+            },
           },
         },
-      },
-    });
+      });
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'P2002') {
+        return this.prisma.paperAccount.findUniqueOrThrow({
+          where: { id: PERSONAL_ACCOUNT_ID },
+        });
+      }
+      throw err;
+    }
   }
 
   async getAccountState() {

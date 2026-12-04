@@ -396,7 +396,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       curPrice && lo20 ? Number((((curPrice - lo20) / curPrice) * 100).toFixed(2)) : null;
 
     const nextBkkTime = nextCloseIso
-      ? new Date(nextCloseIso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+      ? new Date(nextCloseIso).toLocaleTimeString('th-TH', {
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: 'Asia/Bangkok',
+        })
       : '—';
 
     let plainStatusTh = 'กำลังเชื่อมต่อข้อมูลตลาด BTCUSDT...';

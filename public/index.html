@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>BTC Quant Terminal · บอทเทรดบิตคอยน์อัตโนมัติ (Paper Demo)</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -13,61 +13,69 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- TOP BAR -->
+    <!-- COMPACT STICKY TOP BAR -->
     <header class="topbar">
-      <div class="brand-group">
-        <div class="brand-mark">₿</div>
-        <div>
-          <div class="brand-title">BTC Quant Terminal</div>
-          <div class="brand-sub">บอทบิตคอยน์ตามเทรนด์ 4 ชม. · โหมดทดลองเดโม (Paper)</div>
-        </div>
-      </div>
-
-      <div class="ticker-strip">
-        <div class="ticker-item">
-          <span class="ticker-label">ราคาบิตคอยน์สด (BTC/USDT)</span>
-          <div class="ticker-inline">
-            <span id="priceUsd" class="ticker-price mono">$—</span>
-            <span id="change24h" class="pill mono">—</span>
+      <div class="topbar-main">
+        <div class="brand-group">
+          <div class="brand-mark">₿</div>
+          <div class="brand-text">
+            <div class="brand-title">BTC Quant</div>
+            <div class="brand-sub">บอทตามเทรนด์ · Paper Demo</div>
           </div>
         </div>
-        <div class="ticker-divider"></div>
-        <div class="ticker-item">
-          <span class="ticker-label">คิดเป็นเงินบาท (โดยประมาณ)</span>
-          <span id="priceThb" class="ticker-subprice mono">฿—</span>
+
+        <div class="ticker-primary">
+          <span id="priceUsd" class="ticker-price mono">$—</span>
+          <span id="change24h" class="pill mono">—</span>
         </div>
-        <div class="ticker-divider"></div>
-        <div class="ticker-item">
-          <span class="ticker-label">ราคาซื้อ-ขายจริง (Bid / Ask)</span>
-          <span class="ticker-subprice mono"><span id="bestBid">—</span> / <span id="bestAsk">—</span></span>
+
+        <div class="header-actions">
+          <span id="wsBadge" class="status-pill" title="สถานะตลาดสด">●</span>
+          <button id="themeBtn" class="btn btn-outline btn-icon" title="สลับโหมดสว่าง/มืด">🌙</button>
+          <button id="apiKeyBtn" class="btn btn-outline btn-icon" title="ตั้งค่า API Key">🔑</button>
         </div>
       </div>
 
-      <div class="header-actions">
-        <span id="wsBadge" class="status-pill">กำลังเชื่อมตลาด...</span>
-        <button id="themeBtn" class="btn btn-outline btn-sm" title="สลับโหมดสว่าง/มืด">🌙 โหมดมืด</button>
-        <button id="apiKeyBtn" class="btn btn-outline btn-sm" title="ตั้งค่า API Key">🔑 คีย์</button>
+      <div class="ticker-subbar mono">
+        <span>เงินบาท ≈ <strong id="priceThb">฿—</strong></span>
+        <span class="sep">·</span>
+        <span>Bid <strong id="bestBid">—</strong> / Ask <strong id="bestAsk">—</strong></span>
       </div>
     </header>
 
-    <!-- MAIN 5-PAGE NAVIGATION -->
-    <nav class="main-nav">
-      <button class="nav-btn active" data-page="live">1. ภาพรวม &amp; กราฟสด</button>
-      <button class="nav-btn" data-page="journal">2. ผลเดโม 14 วัน <span id="navTradeCount" class="nav-badge mono">0</span></button>
-      <button class="nav-btn" data-page="replay">3. ทดสอบย้อนหลัง</button>
-      <button class="nav-btn" data-page="settings">4. กระเป๋า &amp; LINE</button>
-      <button class="nav-btn" data-page="guide">5. คู่มือมือใหม่</button>
+    <!-- DESKTOP TOP NAV / MOBILE BOTTOM BAR (SAME BUTTONS, RESPONSIVE CSS) -->
+    <nav class="main-nav" aria-label="เมนูหลัก">
+      <button class="nav-btn active" data-page="live">
+        <span class="nav-ico">📈</span>
+        <span class="nav-lbl">ภาพรวม</span>
+      </button>
+      <button class="nav-btn" data-page="journal">
+        <span class="nav-ico">📒</span>
+        <span class="nav-lbl">เดโม <span id="navTradeCount" class="nav-badge mono">0</span></span>
+      </button>
+      <button class="nav-btn" data-page="replay">
+        <span class="nav-ico">🧪</span>
+        <span class="nav-lbl">Replay</span>
+      </button>
+      <button class="nav-btn" data-page="settings">
+        <span class="nav-ico">⚙️</span>
+        <span class="nav-lbl">ตั้งค่า</span>
+      </button>
+      <button class="nav-btn" data-page="guide">
+        <span class="nav-ico">📘</span>
+        <span class="nav-lbl">คู่มือ</span>
+      </button>
     </nav>
 
     <!-- PAGE 1: LIVE OVERVIEW -->
     <section id="page-live" class="page-view active">
-      <!-- 3-SECOND PLAIN THAI STATUS BANNER -->
+      <!-- 3-SECOND STATUS BANNER -->
       <div id="statusBanner" class="status-banner watching">
         <div class="status-banner-left">
           <span id="bannerDot" class="pulse-dot"></span>
           <div>
             <div class="eyebrow">สถานะบอทตอนนี้ (สรุปใน 3 วินาที)</div>
-            <div id="plainStatusText" class="status-banner-title">กำลังโหลดข้อมูลตลาด BTCUSDT...</div>
+            <div id="plainStatusText" class="status-banner-title">กำลังเชื่อมต่อตลาด BTCUSDT...</div>
           </div>
         </div>
         <div class="status-banner-right">
@@ -76,67 +84,66 @@
         </div>
       </div>
 
-      <!-- CIRCUIT BREAKER ALERT (HIDDEN UNLESS TRIPPED) -->
+      <!-- CIRCUIT BREAKER ALERT -->
       <div id="cbBanner" class="alert-banner" hidden>
         <div>
-          <strong>⚠️ ระบบ Circuit Breaker ทำงาน — หยุดเปิดไม้ใหม่อัตโนมัติ</strong>
-          <p id="cbReason">พอร์ตบอทขาดทุนสะสมถึงเพดานความปลอดภัยแล้ว กดสวิตช์เปิดบอทใหม่เมื่อพร้อมเท่านั้น</p>
+          <strong>⚠️ ระบบหยุดฉุกเฉิน (Circuit Breaker)</strong>
+          <p id="cbReason">พอร์ตบอทขาดทุนสะสมถึงเพดานความปลอดภัยแล้ว</p>
         </div>
-        <button id="cbUnlockBtn" class="btn btn-danger btn-sm">ปลดล็อกและเปิดบอทใหม่</button>
+        <button id="cbUnlockBtn" class="btn btn-danger btn-sm">ปลดล็อกเปิดบอทใหม่</button>
       </div>
 
-      <!-- 3-COLUMN DUAL-WALLET & CONTROL -->
-      <div class="wallet-grid">
-        <div class="card card-vault">
-          <div class="card-head">
-            <div>
-              <span class="eyebrow">กระเป๋า 1 · SAFE VAULT</span>
-              <h3>ตู้เซฟปลอดภัย</h3>
+      <!-- DUAL-WALLET ROW (ALWAYS 2-COL SIDE BY SIDE ON MOBILE!) + CONTROL CARD -->
+      <div class="wallet-layout">
+        <div class="wallet-pair">
+          <div class="card card-vault">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">กระเป๋า 1 · ตู้เซฟ</span>
+                <h3>Safe Vault</h3>
+              </div>
+              <span class="pill pill-good">ห้ามแตะ</span>
             </div>
-            <span class="pill pill-good">บอทห้ามแตะ</span>
+            <div class="money-row">
+              <span id="kpiVault" class="money-thb mono">฿—</span>
+              <span id="kpiVaultUsd" class="money-usd mono">≈ $—</span>
+            </div>
+            <p class="hint hide-xs">ทุนสำรอง + กำไรที่ตัดเก็บแล้ว</p>
           </div>
-          <div class="money-row">
-            <span id="kpiVault" class="money-thb mono">฿—</span>
-            <span id="kpiVaultUsd" class="money-usd mono">≈ $—</span>
-          </div>
-          <p class="hint">เก็บทุนสำรอง + กำไรที่บอทตัดส่งเข้ามาเก็บให้อัตโนมัติ เวลาพอร์ตบอทบวกครบเป้า</p>
-          <div class="card-foot-actions">
-            <button class="btn btn-outline btn-xs" onclick="window.__goPage('settings')">โอน / เติมเงิน</button>
-          </div>
-        </div>
 
-        <div class="card card-bot">
-          <div class="card-head">
-            <div>
-              <span class="eyebrow">กระเป๋า 2 · BOT WALLET</span>
-              <h3>พอร์ตที่บอทใช้เทรด</h3>
+          <div class="card card-bot">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">กระเป๋า 2 · พอร์ตบอท</span>
+                <h3>Bot Wallet</h3>
+              </div>
+              <span id="kpiRiskBadge" class="pill pill-amber mono">1R = ฿—</span>
             </div>
-            <span id="kpiRiskBadge" class="pill pill-amber mono">1R = ฿—</span>
-          </div>
-          <div class="money-row">
-            <span id="kpiBot" class="money-thb mono">฿—</span>
-            <span id="kpiUnrealized" class="money-usd mono">กำลังวิ่ง: ฿0.00</span>
-          </div>
-          <div class="progress-block">
-            <div class="progress-head">
-              <span>เป้าตัดกำไรเข้าตู้เซฟ (+<span id="kpiSkimPct">5</span>%)</span>
-              <strong id="kpiSkimTarget" class="mono">฿— (0%)</strong>
+            <div class="money-row">
+              <span id="kpiBot" class="money-thb mono">฿—</span>
+              <span id="kpiUnrealized" class="money-usd mono">วิ่ง: ฿0</span>
             </div>
-            <div class="progress-track"><div id="skimBar" class="progress-fill" style="width:0%"></div></div>
-          </div>
-          <div class="progress-block">
-            <div class="progress-head">
-              <span>ขาดทุนสะสมจากจุดสูงสุด (Drawdown)</span>
-              <strong id="kpiDd" class="mono">0.00% / 15%</strong>
+            <div class="progress-block">
+              <div class="progress-head">
+                <span>ตัดกำไร (+<span id="kpiSkimPct">5</span>%)</span>
+                <strong id="kpiSkimTarget" class="mono">฿—</strong>
+              </div>
+              <div class="progress-track"><div id="skimBar" class="progress-fill" style="width:0%"></div></div>
             </div>
-            <div class="progress-track"><div id="ddBar" class="progress-fill progress-fill-danger" style="width:0%"></div></div>
+            <div class="progress-block">
+              <div class="progress-head">
+                <span>Drawdown</span>
+                <strong id="kpiDd" class="mono">0% / 18%</strong>
+              </div>
+              <div class="progress-track"><div id="ddBar" class="progress-fill progress-fill-danger" style="width:0%"></div></div>
+            </div>
           </div>
         </div>
 
         <div class="card card-control">
           <div class="card-head">
             <div>
-              <span class="eyebrow">สวิตช์ควบคุมหลัก</span>
+              <span class="eyebrow">ควบคุมบอท · รวม 2 กระเป๋า <strong id="kpiTotal" class="mono" style="color:var(--fg)">฿—</strong></span>
               <h3>เปิด/ปิดบอทอัตโนมัติ</h3>
             </div>
             <label class="switch" title="เปิด/หยุดการเข้าไม้ใหม่ของบอท">
@@ -144,101 +151,78 @@
               <span class="slider"></span>
             </label>
           </div>
-          <div class="total-strip">
-            <span>เงินรวม 2 กระเป๋า</span>
-            <strong id="kpiTotal" class="mono">฿—</strong>
-          </div>
-          <div>
-            <div class="hint" style="margin-bottom:6px">ความเร็วรอบเทรดของบอท:</div>
+          <div class="control-group">
+            <span class="hint">ความเร็วรอบเทรด:</span>
             <div class="skim-mode-bar tf-strategy-bar">
-              <button class="seg-btn" data-stf="1h">⚡ 1 ชม. เร็ว (~13 ไม้/เดือน)</button>
-              <button class="seg-btn" data-stf="4h">🛡️ 4 ชม. นิ่ง (~4 ไม้/เดือน)</button>
+              <button class="seg-btn" data-stf="4h">🛡️ 4 ชม. นิ่ง (แนะนำ)</button>
+              <button class="seg-btn" data-stf="1h">⚡ 1 ชม. เร็ว</button>
             </div>
           </div>
-          <div>
-            <div class="hint" style="margin-bottom:6px">โหมดแบ่งกำไรเมื่อบวกครบเป้า:</div>
+          <div class="control-group">
+            <span class="hint">โหมดแบ่งกำไรเมื่อครบเป้า:</span>
             <div class="skim-mode-bar skim-bar-group">
-              <button class="seg-btn" data-skim="HYBRID_50_50">เก็บครึ่ง-ทบครึ่ง</button>
-              <button class="seg-btn" data-skim="SKIM_100">เก็บเซฟหมด</button>
+              <button class="seg-btn" data-skim="HYBRID_50_50">ครึ่ง-ครึ่ง</button>
+              <button class="seg-btn" data-skim="SKIM_100">เข้าเซฟหมด</button>
               <button class="seg-btn" data-skim="COMPOUND">ทบต้นหมด</button>
             </div>
           </div>
-          <p class="hint">หากปิดสวิตช์ บอทจะแค่ <b>ไม่เปิดไม้ใหม่</b> แต่ไม้ที่เปิดค้างอยู่ยังเลื่อน SL ป้องกันให้เหมือนเดิม</p>
         </div>
       </div>
 
-      <!-- CHART + RADAR WORKSPACE -->
+      <!-- CHART + PLAN WORKSPACE -->
       <div class="workspace-grid">
         <div class="card">
           <div class="chart-toolbar">
             <div>
-              <h3>กราฟราคา BTCUSDT สด</h3>
+              <h3>กราฟ BTCUSDT สด</h3>
               <div class="chart-legend">
-                <span><i class="swatch swatch-amber"></i>กรอบเข้าซื้อ/ขาย (Donchian 20)</span>
+                <span><i class="swatch swatch-amber"></i>กรอบเข้า (Donchian 20)</span>
                 <span><i class="swatch swatch-blue"></i>จุดออกตามกำไร (Donchian 10)</span>
               </div>
             </div>
             <div class="tf-group">
               <button class="tf-btn" data-tf="15m">15น.</button>
               <button class="tf-btn" data-tf="1h">1ชม.</button>
-              <button class="tf-btn active" data-tf="4h">4ชม. ★</button>
+              <button class="tf-btn active" data-tf="4h">4ชม.</button>
               <button class="tf-btn" data-tf="1d">1วัน</button>
             </div>
           </div>
           <div id="btcChart" class="chart-canvas"></div>
         </div>
 
-        <div class="side-stack">
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <span class="eyebrow">แผนการเทรดรอบนี้</span>
-                <h3>จุดที่บอทกำลังเฝ้าดู</h3>
-              </div>
-              <span id="turtleStatePill" class="pill mono">—</span>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">เรดาร์แผนเทรดรอบนี้</span>
+              <h3>จุดเข้า-ออกที่บอทเฝ้าดู</h3>
             </div>
-
-            <dl class="kv-list">
-              <div>
-                <dt>เทรนด์ใหญ่รายวัน (เส้น 50 วัน)</dt>
-                <dd id="d1Ema50" class="mono">—</dd>
-              </div>
-              <div>
-                <dt>จุดเข้าซื้อ LONG (ทะลุกรอบบน)</dt>
-                <dd id="hi20" class="mono pos">—</dd>
-              </div>
-              <div>
-                <dt>จุดเข้าขาย SHORT (หลุดกรอบล่าง)</dt>
-                <dd id="lo20" class="mono neg">—</dd>
-              </div>
-              <div>
-                <dt>จุดออกตามกำไร (Trailing 10 แท่ง)</dt>
-                <dd id="don10" class="mono">—</dd>
-              </div>
-              <div>
-                <dt>ระยะตั้ง SL เริ่มต้น (2×ความเหวี่ยง)</dt>
-                <dd id="atrInfo" class="mono">—</dd>
-              </div>
-            </dl>
-
-            <div class="rule-note">
-              <strong>หมายเหตุรอบล่าสุด:</strong>
-              <span id="turtleReason">กำลังซิงค์ข้อมูล...</span>
-            </div>
-
-            <!-- SIM SANDBOX BOX -->
-            <div class="sim-box">
-              <div class="sim-box-head">
-                <strong>🧪 ปุ่มลองกดเล่น (SIM ไม่หักเงินเดโม)</strong>
-                <span class="hint">ใช้ทดสอบเปิดไม้และการแจ้งเตือนเข้า LINE</span>
-              </div>
-              <div class="btn-row">
-                <button id="simLongBtn" class="btn btn-good btn-xs">ลองเปิดซื้อ (SIM)</button>
-                <button id="simShortBtn" class="btn btn-danger-outline btn-xs">ลองเปิดขาย (SIM)</button>
-                <button id="clearSimBtn" class="btn btn-ghost btn-xs">ล้างไม้ SIM</button>
-              </div>
-            </div>
+            <span id="turtleStatePill" class="pill mono">—</span>
           </div>
+
+          <dl class="kv-list">
+            <div><dt>เทรนด์ใหญ่รายวัน (50 วัน)</dt><dd id="d1Ema50" class="mono">—</dd></div>
+            <div><dt>จุดเข้าซื้อ LONG (กรอบบน)</dt><dd id="hi20" class="mono pos">—</dd></div>
+            <div><dt>จุดเข้าขาย SHORT (กรอบล่าง)</dt><dd id="lo20" class="mono neg">—</dd></div>
+            <div><dt>จุดออก Trailing (10 แท่ง)</dt><dd id="don10" class="mono">—</dd></div>
+            <div><dt>ระยะตั้ง SL เริ่มต้น (2×ATR)</dt><dd id="atrInfo" class="mono">—</dd></div>
+          </dl>
+
+          <div class="rule-note">
+            <strong>หมายเหตุ:</strong> <span id="turtleReason">กำลังซิงค์ข้อมูล...</span>
+          </div>
+
+          <!-- COLLAPSIBLE SIM TESTING DRAWER -->
+          <details class="sim-drawer">
+            <summary>🧪 ทดสอบกดเปิดไม้จำลอง (SIM · ไม่หักเงิน Demo)</summary>
+            <div class="sim-drawer-body">
+              <p class="hint">ใช้ทดสอบดูอาการบอท + ทดสอบส่งการ์ดเข้า LINE โดยไม่กระทบยอด Demo จริง</p>
+              <div class="btn-row">
+                <button id="simLongBtn" class="btn btn-good btn-sm">ลองเปิดซื้อ (SIM)</button>
+                <button id="simShortBtn" class="btn btn-danger-outline btn-sm">ลองเปิดขาย (SIM)</button>
+                <button id="clearSimBtn" class="btn btn-outline btn-sm">ล้างไม้ SIM</button>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -253,7 +237,7 @@
             <span id="openPosBadge" class="pill mono">0 ไม้</span>
           </div>
           <div id="openPositionsList" class="pos-list">
-            <div class="empty-state">ยังไม่มีไม้ที่เปิดอยู่ — บอทกำลังรอแท่ง 4 ชม. ปิดทะลุกรอบตามแผนครับ</div>
+            <div class="empty-state">ยังไม่มีไม้ที่เปิดอยู่ — บอทกำลังรอปิดแท่งทะลุกรอบตามแผนครับ</div>
           </div>
         </div>
 
@@ -275,17 +259,15 @@
         <div class="card-head">
           <div>
             <span class="eyebrow">FORWARD-TEST TRACKER</span>
-            <h2>ติดตามผล Demo จริง (เป้าหมายขั้นต่ำ 14 วัน)</h2>
+            <h2>ผล Demo จริง (เป้าหมาย 14 วัน)</h2>
             <p id="demoProgressText" class="hint">กำลังโหลดข้อมูล...</p>
           </div>
-          <div class="btn-row">
-            <span id="ledgerAuditBadge" class="pill pill-good mono">✅ บัญชีสมดุล ฿0.0000</span>
-            <div class="filter-group">
-              <button class="seg-btn mode-btn active" data-mode="live">เฉพาะ Demo จริง</button>
-              <button class="seg-btn mode-btn" data-mode="sim">ไม้ลองกด (SIM)</button>
-              <button class="seg-btn mode-btn" data-mode="all">ทั้งหมด</button>
-            </div>
-          </div>
+          <span id="ledgerAuditBadge" class="pill pill-good mono">✅ สมดุล ฿0.0000</span>
+        </div>
+        <div class="filter-group">
+          <button class="seg-btn mode-btn active" data-mode="live">เฉพาะ Demo จริง</button>
+          <button class="seg-btn mode-btn" data-mode="sim">ไม้ลองกด (SIM)</button>
+          <button class="seg-btn mode-btn" data-mode="all">ทั้งหมด</button>
         </div>
         <div class="progress-block">
           <div class="progress-head">
@@ -299,50 +281,20 @@
 
       <div class="card">
         <div class="kpi-grid">
-          <div class="kpi-box">
-            <span class="kpi-label">กำไร/ขาดทุนสะสม (หน่วย R)</span>
-            <strong id="jBotR" class="kpi-val mono">0.00R</strong>
-            <span id="jBotTrades" class="kpi-sub">0 ไม้ที่ปิดแล้ว</span>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">อัตราชนะ (Win Rate)</span>
-            <strong id="jWr" class="kpi-val mono">0%</strong>
-            <span class="kpi-sub">สายตามเทรนด์ ~30–40% ถือว่าปกติ</span>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">Profit Factor (กำไร÷ขาดทุน)</span>
-            <strong id="jPf" class="kpi-val mono">—</strong>
-            <span class="kpi-sub">เกิน 1.3 ถือว่าดี</span>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">ขาดทุนต่อเนื่องสูงสุด (Max DD)</span>
-            <strong id="jDd" class="kpi-val mono">0.00R</strong>
-            <span class="kpi-sub">ยิ่งต่ำยิ่งนิ่ง</span>
-          </div>
-          <div class="kpi-box">
-            <span class="kpi-label">เทียบตัวเทียบสวนทาง (Shadow)</span>
-            <strong id="jShadowR" class="kpi-val mono">0.00R</strong>
-            <span id="jShadowSub" class="kpi-sub">บอทต้องสูงกว่าตัวนี้</span>
-          </div>
+          <div class="kpi-box"><span class="kpi-label">กำไร/ขาดทุน (R)</span><strong id="jBotR" class="kpi-val mono">0.00R</strong><span id="jBotTrades" class="kpi-sub">0 ไม้</span></div>
+          <div class="kpi-box"><span class="kpi-label">อัตราชนะ (Win Rate)</span><strong id="jWr" class="kpi-val mono">0%</strong><span class="kpi-sub">ปกติ 30–40%</span></div>
+          <div class="kpi-box"><span class="kpi-label">Profit Factor</span><strong id="jPf" class="kpi-val mono">—</strong><span class="kpi-sub">&gt; 1.3 ดี</span></div>
+          <div class="kpi-box"><span class="kpi-label">Max Drawdown</span><strong id="jDd" class="kpi-val mono">0.00R</strong><span class="kpi-sub">ยิ่งต่ำยิ่งนิ่ง</span></div>
+          <div class="kpi-box"><span class="kpi-label">Shadow (สวนทาง)</span><strong id="jShadowR" class="kpi-val mono">0.00R</strong><span id="jShadowSub" class="kpi-sub">บอทต้องสูงกว่า</span></div>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h3>ประวัติไม้ที่ปิดแล้ว (Closed Positions)</h3>
-        </div>
+        <div class="card-head"><h3>ประวัติไม้ที่ปิดแล้ว</h3></div>
         <div class="table-wrap">
-          <table>
+          <table class="resp-table">
             <thead>
-              <tr>
-                <th>เวลาปิด</th>
-                <th>ประเภท</th>
-                <th>ฝั่ง</th>
-                <th>ราคาเข้า → ออก</th>
-                <th>เหตุผลที่ปิด</th>
-                <th>กำไร/ขาดทุน (บาท)</th>
-                <th>ได้/เสีย (R)</th>
-              </tr>
+              <tr><th>เวลาปิด</th><th>ประเภท</th><th>ฝั่ง</th><th>เข้า → ออก</th><th>เหตุผล</th><th>สุทธิ (บาท)</th><th>R</th></tr>
             </thead>
             <tbody id="closedPositionsBody"></tbody>
           </table>
@@ -353,20 +305,13 @@
         <div class="card-head">
           <div>
             <h3>สมุดบัญชีคู่ (Double-Entry Ledger)</h3>
-            <p class="hint">ลงบัญชีครบ 6 กระเป๋าแบบธนาคาร (ห้ามแก้ไขย้อนหลัง และผลรวมต้องเป็น ฿0.0000 เสมอ)</p>
+            <p class="hint">ผลรวมทุกขาต้องเท่ากับ ฿0.0000 เสมอ (ห้ามแก้ย้อนหลัง)</p>
           </div>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="resp-table">
             <thead>
-              <tr>
-                <th>เวลา</th>
-                <th>บัญชี</th>
-                <th>ประเภท</th>
-                <th>จำนวน (บาท)</th>
-                <th>คงเหลือ</th>
-                <th>คำอธิบาย</th>
-              </tr>
+              <tr><th>เวลา</th><th>บัญชี</th><th>รายการ</th><th>จำนวน</th><th>คงเหลือ</th><th>รายละเอียด</th></tr>
             </thead>
             <tbody id="ledgerBody"></tbody>
           </table>
@@ -380,23 +325,23 @@
         <div class="replay-bar">
           <div>
             <span class="eyebrow">BACKTEST VERIFICATION</span>
-            <h2>ทดสอบสูตรย้อนหลังบนข้อมูล Binance BTCUSDT จริง</h2>
-            <p class="hint">จำลองการทำงานจริง 100% (เข้าที่ราคาเปิดแท่ง 4 ชม. ถัดไป + หักค่าธรรมเนียม + ตัดกำไรเข้าตู้เซฟ + สุ่มเทียบ 10,000 รอบ)</p>
+            <h2>ทดสอบสูตรย้อนหลัง (ข้อมูล Binance จริง)</h2>
+            <p class="hint">ใช้โหมดและความเสี่ยงที่คุณตั้งไว้จริง + สุ่มเทียบ 10,000 รอบ</p>
           </div>
-          <div class="btn-row">
-            <select id="replayDays" class="compact-select">
+          <div class="btn-row" style="width:100%">
+            <select id="replayDays" class="compact-select" style="flex:1">
               <option value="90">ย้อนหลัง 90 วัน (3 เดือน)</option>
               <option value="180" selected>ย้อนหลัง 180 วัน (6 เดือน)</option>
-              <option value="365">ย้อนหลัง 365 วัน (1 ปีเต็ม)</option>
+              <option value="365">ย้อนหลัง 365 วัน (1 ปี · เฉพาะโหมด 4 ชม.)</option>
             </select>
-            <button id="runReplayBtn" class="btn btn-primary btn-sm">▶ รันทดสอบย้อนหลัง</button>
+            <button id="runReplayBtn" class="btn btn-primary btn-sm">▶ รันทดสอบ</button>
           </div>
         </div>
 
         <div id="replayVerdict" class="rule-note" hidden></div>
         <div id="replaySummary" class="kpi-grid"></div>
-        <div id="replayEquityChart" class="mini-chart-canvas" style="height:280px"></div>
-        <div id="replayMeta" class="hint">กดปุ่ม "รันทดสอบย้อนหลัง" ด้านบนเพื่อดึงแท่งเทียนจริงจาก Binance มาคำนวณครับ</div>
+        <div id="replayEquityChart" class="mini-chart-canvas"></div>
+        <div id="replayMeta" class="hint">กดปุ่ม "▶ รันทดสอบ" ด้านบนเพื่อดึงข้อมูลจริงจาก Binance มาคำนวณ</div>
       </div>
     </section>
 
@@ -404,10 +349,7 @@
     <section id="page-settings" class="page-view">
       <div class="settings-grid">
         <div class="card form-card">
-          <div>
-            <span class="eyebrow">DUAL-WALLET</span>
-            <h3>โอนเงิน &amp; เติมทุน (เงินจำลอง Demo)</h3>
-          </div>
+          <div><span class="eyebrow">DUAL-WALLET</span><h3>โอนเงิน &amp; เติมทุน (จำลอง Demo)</h3></div>
           <div class="field">
             <span>โอนระหว่าง ตู้เซฟ ↔ พอร์ตบอท</span>
             <div class="form-row-2">
@@ -417,9 +359,9 @@
               </select>
               <input id="transferAmt" type="number" min="1" step="100" value="500" />
             </div>
-            <button id="transferBtn" class="btn btn-primary btn-sm" style="margin-top:4px">ยืนยันโอนเงิน</button>
+            <button id="transferBtn" class="btn btn-primary btn-sm">ยืนยันโอนเงิน</button>
           </div>
-          <div class="field" style="padding-top:8px;border-top:1px solid var(--line)">
+          <div class="field" style="padding-top:10px;border-top:1px solid var(--line)">
             <span>เติมเงินจำลองเพิ่ม (บาท)</span>
             <input id="depositAmt" type="number" min="1" step="100" value="1000" />
             <label class="checkbox-row"><input id="depositSplit" type="checkbox" checked /> แบ่งครึ่ง 50/50 เข้าตู้เซฟและพอร์ตบอท</label>
@@ -428,166 +370,110 @@
         </div>
 
         <div class="card form-card">
-          <div>
-            <span class="eyebrow">STRATEGY &amp; RISK</span>
-            <h3>ตั้งค่าความเสี่ยงและสูตรบอท</h3>
-          </div>
-          <label class="checkbox-row"><input id="cfgTurtle" type="checkbox" /> เปิดสูตร BTC Turtle (ทะลุกรอบ 20 แท่ง / ออก 10 แท่ง)</label>
-          <label class="checkbox-row"><input id="cfgMacro" type="checkbox" /> เปิดตัวกรองเทรนด์ใหญ่รายวัน (D1 EMA50 · แนะนำให้เปิดไว้)</label>
+          <div><span class="eyebrow">STRATEGY &amp; RISK</span><h3>ตั้งค่าสูตร &amp; ความเสี่ยง</h3></div>
+          <label class="checkbox-row"><input id="cfgTurtle" type="checkbox" /> เปิดสูตร BTC Turtle (20/10)</label>
+          <label class="checkbox-row"><input id="cfgMacro" type="checkbox" /> เปิดกรองเทรนด์ใหญ่ D1 EMA50 (แนะนำ)</label>
           <div class="field">
-            <span>ความเร็วรอบเทรด (ไทม์เฟรมของบอท)</span>
+            <span>ความเร็วรอบเทรด</span>
             <select id="cfgStrategyTf">
-              <option value="1h">⚡ 1 ชม. เร็ว (เข้าออก ~13 ไม้/เดือน · เหมาะเล่นระยะสั้น)</option>
-              <option value="4h">🛡️ 4 ชม. นิ่ง (เข้าออก ~4 ไม้/เดือน · พิสูจน์ 3 ปี DD ต่ำสุด)</option>
+              <option value="4h">🛡️ 4 ชม. นิ่ง (~4 ไม้/เดือน · พิสูจน์ 3 ปี DD ต่ำ)</option>
+              <option value="1h">⚡ 1 ชม. เร็ว (~13 ไม้/เดือน · แกว่งแรงกว่า)</option>
             </select>
           </div>
           <div class="field">
-            <span>โมเดลค่าธรรมเนียมที่ใช้คำนวณ</span>
+            <span>โมเดลค่าธรรมเนียม</span>
             <select id="cfgCostModel">
-              <option value="BINANCE_PERP">Binance Futures/VIP (0.10% ไป-กลับ · แนะนำ)</option>
-              <option value="BINANCE_SPOT">Binance Spot ทั่วไป (0.20% ไป-กลับ)</option>
+              <option value="BINANCE_PERP">Binance Futures/VIP (0.10% ไป-กลับ)</option>
+              <option value="BINANCE_SPOT">Binance Spot (0.20% ไป-กลับ)</option>
             </select>
           </div>
           <div class="form-row-3">
-            <div class="field">
-              <span>เสี่ยงต่อไม้ (%)</span>
-              <input id="cfgRiskPct" type="number" step="0.25" min="0.25" max="5" />
-            </div>
-            <div class="field">
-              <span>เป้าตัดกำไร (%)</span>
-              <input id="cfgSkimPct" type="number" step="1" min="1" max="50" />
-            </div>
-            <div class="field">
-              <span>หยุดฉุกเฉิน DD (%)</span>
-              <input id="cfgMaxDd" type="number" step="1" min="3" max="50" />
-            </div>
+            <div class="field"><span>เสี่ยง/ไม้ (%)</span><input id="cfgRiskPct" type="number" step="0.25" min="0.25" max="5" /></div>
+            <div class="field"><span>ตัดกำไร (%)</span><input id="cfgSkimPct" type="number" step="1" min="1" max="50" /></div>
+            <div class="field"><span>เบรก DD (%)</span><input id="cfgMaxDd" type="number" step="1" min="3" max="50" /></div>
           </div>
-          <p class="hint">แนะนำสำหรับ Demo 14 วัน: เสี่ยงต่อไม้ <b>1%</b> · เป้าตัดกำไร <b>5%</b> · หยุดฉุกเฉิน <b>15%</b></p>
+          <p class="hint">แผน ฿3,000 แนะนำ: โหมด <b>4 ชม.</b> · เสี่ยง <b>2%</b> · ตัดกำไร <b>5%</b> · เบรก <b>18%</b></p>
           <button id="saveBotCfgBtn" class="btn btn-primary btn-sm">บันทึกการตั้งค่าบอท</button>
         </div>
 
         <div class="card form-card settings-span-2">
-          <div>
-            <span class="eyebrow">NOTIFICATIONS</span>
-            <h3>ตั้งค่าแจ้งเตือนเข้ามือถือ (LINE)</h3>
-          </div>
+          <div><span class="eyebrow">NOTIFICATIONS</span><h3>แจ้งเตือนเข้า LINE มือถือ</h3></div>
           <div class="form-row-2">
             <div class="field">
-              <span>ช่องทางแจ้งเตือน</span>
+              <span>ช่องทาง</span>
               <select id="cfgNotifyChannel">
-                <option value="LINE_BRIDGE">LINE ผ่าน Go Bot (:8081 · ใช้อยู่ตอนนี้)</option>
+                <option value="LINE_BRIDGE">LINE ผ่าน Go Bot (:8081)</option>
                 <option value="LINE_DIRECT">LINE Messaging API โดยตรง</option>
-                <option value="WEBHOOK">Discord / Custom Webhook</option>
+                <option value="WEBHOOK">Discord / Webhook</option>
               </select>
             </div>
             <div class="field">
-              <span>ปลายทาง Go Bridge (ล็อกฝั่ง Server เพื่อความปลอดภัย)</span>
+              <span>LINE Bridge URL (ล็อกฝั่ง Server)</span>
               <input id="cfgBridgeUrl" type="text" readonly />
             </div>
           </div>
-          <div id="lineExtraFields" class="form-row-2">
-            <div class="field">
-              <span>LINE User ID (เว้นว่างได้ถ้าตั้งใน .env แล้ว)</span>
-              <input id="cfgLineUserId" type="text" placeholder="Uxxxxxxxx..." />
-            </div>
-            <div id="lineTokenField" class="field" hidden>
-              <span>LINE Channel Access Token</span>
-              <input id="cfgLineToken" type="password" placeholder="วาง Token..." />
-            </div>
-            <div id="webhookUrlField" class="field" hidden>
-              <span>Webhook URL (https://...)</span>
-              <input id="cfgWebhookUrl" type="url" placeholder="https://discord.com/api/webhooks/..." />
-            </div>
+          <div class="form-row-2">
+            <div class="field"><span>LINE User ID (เว้นว่างได้)</span><input id="cfgLineUserId" type="text" placeholder="Uxxxxxxxx..." /></div>
+            <div id="lineTokenField" class="field" hidden><span>Channel Access Token</span><input id="cfgLineToken" type="password" /></div>
+            <div id="webhookUrlField" class="field" hidden><span>Webhook URL</span><input id="cfgWebhookUrl" type="url" /></div>
           </div>
           <div class="alert-checks">
-            <strong>เลือกเหตุการณ์ที่จะให้เด้งแจ้งเตือนเข้า LINE:</strong>
+            <strong>แจ้งเตือนเหตุการณ์:</strong>
             <div class="btn-row">
-              <label class="checkbox-row"><input id="chkNotifyOpen" type="checkbox" /> ตอนเปิดไม้ใหม่</label>
-              <label class="checkbox-row"><input id="chkNotifyTrail" type="checkbox" /> ตอน Trailing Stop ล็อกกำไร</label>
-              <label class="checkbox-row"><input id="chkNotifyClose" type="checkbox" /> ตอนปิดไม้ (กำไร/ขาดทุน)</label>
-              <label class="checkbox-row"><input id="chkNotifyCb" type="checkbox" /> ตอน Circuit Breaker ทำงาน</label>
-              <label class="checkbox-row"><input id="chkNotifyDaily" type="checkbox" /> สรุปพอร์ตทุกวัน 21:00 น.</label>
+              <label class="checkbox-row"><input id="chkNotifyOpen" type="checkbox" /> เปิดไม้</label>
+              <label class="checkbox-row"><input id="chkNotifyTrail" type="checkbox" /> ล็อกกำไร</label>
+              <label class="checkbox-row"><input id="chkNotifyClose" type="checkbox" /> ปิดไม้</label>
+              <label class="checkbox-row"><input id="chkNotifyCb" type="checkbox" /> Circuit Breaker</label>
+              <label class="checkbox-row"><input id="chkNotifyDaily" type="checkbox" /> สรุป 21:00 น.</label>
             </div>
           </div>
           <div class="btn-row">
             <button id="saveNotifyBtn" class="btn btn-primary btn-sm">บันทึกการตั้งค่า LINE</button>
-            <button id="testNotifyBtn" class="btn btn-good btn-sm">📩 ทดสอบส่งการ์ดเข้า LINE</button>
-            <button id="testDailyBtn" class="btn btn-outline btn-sm">📊 ส่งสรุปพอร์ตเข้า LINE ตอนนี้</button>
+            <button id="testNotifyBtn" class="btn btn-good btn-sm">📩 ทดสอบส่งการ์ด LINE</button>
+            <button id="testDailyBtn" class="btn btn-outline btn-sm">📊 ส่งสรุปพอร์ตตอนนี้</button>
           </div>
         </div>
 
         <div class="card form-card form-card-danger settings-span-2">
           <div>
             <span class="eyebrow">RESET DEMO</span>
-            <h3>รีเซ็ตบัญชีเริ่มต้นนับวัน Demo ใหม่</h3>
-            <p class="hint">ล้างประวัติเทรดและสมุดบัญชีทั้งหมด แล้วตั้งต้นยอดตู้เซฟ + พอร์ตบอทใหม่ (ใช้เมื่ออยากเริ่มจับเวลา 14 วันแบบสะอาดๆ)</p>
+            <h3>รีเซ็ตบัญชี Demo เริ่มนับใหม่</h3>
+            <p class="hint">ล้างประวัติเทรดทั้งหมดแล้วเริ่มยอดตู้เซฟ + พอร์ตบอทใหม่</p>
           </div>
           <div class="reset-row">
-            <div class="field">
-              <span>ยอดตู้เซฟตั้งต้น (บาท)</span>
-              <input id="resetVault" type="number" value="1000" />
-            </div>
-            <div class="field">
-              <span>ยอดพอร์ตบอทตั้งต้น (บาท)</span>
-              <input id="resetBot" type="number" value="1000" />
-            </div>
-            <button id="resetBtn" class="btn btn-danger btn-sm reset-btn">รีเซ็ตบัญชี Demo ใหม่</button>
+            <div class="field"><span>ตู้เซฟ (บาท)</span><input id="resetVault" type="number" value="1000" /></div>
+            <div class="field"><span>พอร์ตบอท (บาท)</span><input id="resetBot" type="number" value="2000" /></div>
+            <button id="resetBtn" class="btn btn-danger btn-sm reset-btn">รีเซ็ตบัญชีใหม่</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- PAGE 5: BEGINNER'S COMPLETE GUIDE -->
+    <!-- PAGE 5: BEGINNER GUIDE -->
     <section id="page-guide" class="page-view">
       <div class="card">
-        <span class="eyebrow">BEGINNER GUIDE · ฉบับคนไม่มีพื้นฐาน</span>
-        <h2>บอท BTC ตัวนี้ทำงานยังไง? (เข้าใจครบใน 4 ขั้นตอน)</h2>
+        <span class="eyebrow">BEGINNER GUIDE</span>
+        <h2>บอททำงานยังไง? (4 ขั้นตอนง่ายๆ)</h2>
         <div class="steps-grid">
-          <div class="step-card">
-            <div class="step-num">ขั้นที่ 1</div>
-            <h4>ดูลมใหญ่รายวัน (D1 EMA50)</h4>
-            <p class="hint">บอทเช็กราคาปิดเมื่อวานเทียบค่าเฉลี่ย 50 วัน · ถ้าอยู่เหนือเส้น = <b>ตลาดขาขึ้น</b> (รอซื้ออย่างเดียว) · ถ้าอยู่ใต้เส้น = <b>ตลาดขาลง</b> (รอขายอย่างเดียว) เพื่อไม่ให้สวนเทรนด์ใหญ่</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">ขั้นที่ 2</div>
-            <h4>รอทะลุกรอบ 4 ชั่วโมง (Donchian 20)</h4>
-            <p class="hint">บอทจะตรวจทุกครั้งที่ปิดแท่ง 4 ชม. (03:00, 07:00, 11:00, 15:00, 19:00, 23:00 น. เวลาไทย) ถ้าราคาปิดทะลุจุดสูงสุด/ต่ำสุดในรอบ 80 ชม. และตรงกับเทรนด์ใหญ่ → เปิดไม้ทันที</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">ขั้นที่ 3</div>
-            <h4>คุมเงินเสียไม่เกิน 1% ต่อไม้ (1R)</h4>
-            <p class="hint">บอทวัดความเหวี่ยงของ BTC (ATR) แล้วตั้งจุดตัดขาดทุน (SL) อัตโนมัติ พร้อมคำนวณขนาดไม้ให้พอดี — ต่อให้โดน SL ก็เสียแค่ <b>1% ของพอร์ตบอท</b> (เช่น พอร์ต ฿1,000 เสียแค่ ฿10)</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">ขั้นที่ 4</div>
-            <h4>ปล่อยกำไรวิ่ง + เก็บกำไรใส่ตู้เซฟ</h4>
-            <p class="hint">บอท <b>ไม่รีบปิดทำกำไรเร็ว</b> แต่จะค่อยๆ เลื่อนจุดออกตามราคา (Donchian 10) ถ้า BTC วิ่งแรงจะได้ก้อนใหญ่ +3R ถึง +8R และเมื่อพอร์ตบอทบวกครบ +5% จะโอนกำไรครึ่งหนึ่งไปเก็บใน <b>ตู้เซฟปลอดภัย</b></p>
-          </div>
+          <div class="step-card"><div class="step-num">ขั้นที่ 1</div><h4>ดูลมใหญ่รายวัน (D1 EMA50)</h4><p class="hint">เหนือเส้น 50 วัน = ขาขึ้น (เน้นซื้อ) · ใต้เส้น = ขาลง (เน้นขาย) ไม่ฝืนสวนเทรนด์ใหญ่</p></div>
+          <div class="step-card"><div class="step-num">ขั้นที่ 2</div><h4>รอปิดแท่งทะลุกรอบ (Donchian 20)</h4><p class="hint">ทะลุจุดสูงสุด 20 แท่ง = ซื้อ · หลุดจุดต่ำสุด 20 แท่ง = ขาย (ไม่เข้ากลางทาง)</p></div>
+          <div class="step-card"><div class="step-num">ขั้นที่ 3</div><h4>จำกัดเสีย 1R + SL ตาม ATR</h4><p class="hint">ตั้ง SL อัตโนมัติ `2×ATR` ต่อให้ผิดทางก็เสียแค่ % ที่ตั้งไว้ (ไม่ล้างพอร์ต)</p></div>
+          <div class="step-card"><div class="step-num">ขั้นที่ 4</div><h4>ปล่อยกำไรวิ่ง + เก็บใส่ตู้เซฟ</h4><p class="hint">เลื่อนจุดออกตามราคา (`Donchian 10`) และเมื่อพอร์ตบอทบวก +5% จะตัดกำไรเก็บเข้า Safe Vault</p></div>
         </div>
       </div>
 
       <div class="card">
-        <h3>พจนานุกรมคำศัพท์บนหน้าจอ (อ่านทีละตัว)</h3>
+        <h3>พจนานุกรมคำศัพท์บนหน้าจอ</h3>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th>คำที่เห็นบนเว็บ</th>
-                <th>แปลเป็นภาษาคน</th>
-                <th>ค่าแบบไหนถือว่าดี?</th>
-              </tr>
-            </thead>
+            <thead><tr><th>คำศัพท์</th><th>แปลเป็นภาษาคน</th><th>แบบไหนดี?</th></tr></thead>
             <tbody>
-              <tr><td><b>1R / R-Multiple</b></td><td>หน่วยวัดความเสี่ยง (1R = เงินที่ยอมเสียได้ต่อไม้ เช่น ฿10)</td><td>แพ้ = <b>-1R</b> · ชนะ +3R = ได้กำไร 3 เท่าของที่เสี่ยง</td></tr>
-              <tr><td><b>Safe Vault (ตู้เซฟ)</b></td><td>กระเป๋าเก็บเงินเย็น + กำไรที่ตัดเก็บแล้ว บอทห้ามเอาไปเทรด</td><td>ค่อยๆ โตขึ้นเรื่อยๆ หลังบอทตัดกำไร (Profit Skim)</td></tr>
-              <tr><td><b>Drawdown (DD)</b></td><td>ยอดที่ลดลงจากจุดสูงสุดของพอร์ตบอท (วัดความเจ็บตัว)</td><td>ต่ำกว่า 10% ถือว่านิ่ง · ถึง 15% บอทหยุดฉุกเฉินให้ทันที</td></tr>
-              <tr><td><b>Donchian 20 / 10</b></td><td>เส้นราคาสูงสุด-ต่ำสุดย้อนหลัง 20 แท่ง (จุดเข้า) และ 10 แท่ง (จุดออก)</td><td>เส้นส้ม = จุดทะลุเข้า · เส้นฟ้า = จุดเลื่อนออกตามกำไร</td></tr>
-              <tr><td><b>Trailing Stop (LOCKED)</b></td><td>การเลื่อนจุดตัดขาดทุนตามกำไรขึ้นไปเรื่อยๆ</td><td>ขึ้นคำว่า <b>ล็อกกำไรแล้ว</b> = ไม้นี้ไม่มีทางขาดทุนแล้ว</td></tr>
-              <tr><td><b>Profit Factor (PF)</b></td><td>กำไรรวมทั้งหมด หารด้วย ขาดทุนรวมทั้งหมด</td><td>มากกว่า <b>1.0</b> = กำไร · <b>1.4+</b> ถือว่าแข็งแรงมาก</td></tr>
-              <tr><td><b>Win Rate (%)</b></td><td>จำนวนไม้ที่ชนะ คิดเป็น %</td><td>สูตรตามเทรนด์ชนะแค่ <b>30–40%</b> ก็กำไรเยอะ เพราะไม้ชนะใหญ่กว่าไม้แพ้</td></tr>
-              <tr><td><b>Shadow Trade</b></td><td>ไม้จำลองที่ระบบแอบเปิด <b>สวนทางบอท</b> ทุกครั้งเพื่อเทียบผล</td><td>ถ้า <b>Bot R > Shadow R</b> แปลว่าสูตรมีแต้มต่อจริง ไม่ใช่แค่ฟลุ๊ก</td></tr>
-              <tr><td><b>p-value (Replay)</b></td><td>โอกาสที่ผลกำไรเกิดจากการโยนเหรียญมั่วๆ (ทดสอบ 10,000 รอบ)</td><td>น้อยกว่า <b>0.05</b> = เชื่อถือได้ทางสถิติ</td></tr>
-              <tr><td><b>SIM vs Live Paper</b></td><td><b>SIM</b> = ปุ่มลองกดเล่นไม่หักเงิน · <b>Live Paper</b> = บอทเดินจริงด้วยเงินจำลอง</td><td>ดูผลเดโม 14 วัน ให้เลือกแท็บ <b>เฉพาะ Demo จริง</b> เสมอ</td></tr>
+              <tr><td><b>1R / R-Multiple</b></td><td>หน่วยวัดความเสี่ยง (1R = เงินที่ยอมเสียต่อไม้)</td><td>แพ้ `-1R` · ชนะ `+3R` = กำไร 3 เท่า</td></tr>
+              <tr><td><b>Safe Vault</b></td><td>ตู้เซฟเก็บกำไรที่ตัดออกมาแล้ว บอทห้ามแตะ</td><td>ค่อยๆ โตขึ้นเรื่อยๆ</td></tr>
+              <tr><td><b>Drawdown (DD)</b></td><td>ยอดลดลงจากจุดสูงสุดที่เคยทำได้</td><td>ต่ำกว่า 15% คือนิ่ง</td></tr>
+              <tr><td><b>Donchian 20 / 10</b></td><td>กรอบเข้า (20 แท่ง) / จุดเลื่อนออก (10 แท่ง)</td><td>เส้นส้มเข้า · เส้นฟ้าออก</td></tr>
+              <tr><td><b>Shadow Trade</b></td><td>ไม้ที่ระบบแอบเปิดสวนทางบอทไว้เทียบ</td><td>Bot R สูงกว่า Shadow = มีแต้มต่อ</td></tr>
+              <tr><td><b>p-value</b></td><td>โอกาสที่ผลกำไรเกิดจากการฟลุ๊ก (สุ่ม 10,000 รอบ)</td><td>น้อยกว่า `0.05` เชื่อถือได้</td></tr>
             </tbody>
           </table>
         </div>
@@ -595,7 +481,7 @@
     </section>
 
     <footer class="footer-note">
-      BTC Quant Terminal · Paper Forward-Test Engine (ข้อมูลตลาดสดจาก Binance · เงินจำลองเพื่อการทดสอบ 14 วัน)
+      BTC Quant Terminal · Paper Forward-Test Engine (ข้อมูลสดจาก Binance)
     </footer>
   </div>
 
@@ -603,7 +489,7 @@
   <div id="apiKeyModal" class="modal" hidden>
     <div class="modal-card">
       <h3>กรอกรหัสเข้าใช้งาน (API Key)</h3>
-      <p class="hint">ตรงกับค่า <code>API_KEY</code> ในไฟล์ <code>.env</code> (ในเครื่องส่วนตัวถ้าเว้นว่างไว้จะเข้าได้เลย)</p>
+      <p class="hint">ตรงกับค่า <code>BTC_API_KEY</code> บน Server (บันทึกไว้ในเบราว์เซอร์ครั้งเดียว)</p>
       <input id="apiKeyInput" type="password" class="mono" placeholder="วาง API_KEY ที่นี่..." />
       <div class="btn-row" style="justify-content:flex-end;margin-top:8px">
         <button id="closeApiKeyBtn" class="btn btn-outline btn-sm">ปิด</button>
