@@ -1,0 +1,271 @@
+import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { CandleBar } from '../market/indicators';
+import { BtcTick, MarketService } from '../market/market.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
+import { BotService } from './bot.service';
+import { TradingService } from './trading.service';
+
+function makeClosedBars(
+  count: number,
+  endSec: number,
+  stepSec: number,
+  priceFn: (i: number) => number,
+): CandleBar[] {
+  const bars: CandleBar[] = [];
+  const start = endSec - count * stepSec;
+  for (let i = 0; i < count; i++) {
+    const c = priceFn(i);
+    bars.push({
+      time: start + i * stepSec,
+      open: c - 10,
+      high: c + 100,
+      low: c - 100,
+      close: c,
+      volume: 100,
+    });
+  }
+  return bars;
+}
+
+function makeTick(overrides: Partial<BtcTick> = {}): BtcTick {
+  return {
+    symbol: 'BTCUSDT',
+    price: '91100.00',
+    bestBid: '91099.50',
+    bestAsk: '91100.50',
+    spreadUsd: '1.00',
+    spreadBps: '0.11',
+    hasBook: true,
+    open24h: '90000.00',
+    high24h: '91500.00',
+    low24h: '89500.00',
+    volume24hQuote: '100000000',
+    changePct24h: '1.22',
+    usdThb: '34.00',
+    btcThbPrice: '3097400',
+    session: 'NEW_YORK',
+    updatedAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function createHarness(
+  opts: {
+    account?: Record<string, unknown>;
+    tick?: BtcTick | null;
+    h4Bars?: CandleBar[];
+    d1Bars?: CandleBar[];
+    acquireOnceResult?: boolean;
+    sendSummaryResult?: { ok: boolean; skipped?: boolean; error?: string };
+  } = {},
+) {
+  const account = {
+    id: 'personal',
+    botEnabled: true,
+    turtleEnabled: true,
+    macroGuardEnabled: true,
+    strategyTimeframe: '4h',
+    circuitBreakerTripped: false,
+    notifyDailySummary: true,
+    initialVaultThb: 1000,
+    initialBotThb: 1000,
+    riskPerTradePct: 1,
+    skimTriggerPct: 5,
+    skimMode: 'HYBRID_50_50',
+    maxDrawdownPct: 15,
+    costModel: 'BINANCE_PERP',
+    ...(opts.account ?? {}),
+  };
+
+  const currentTick: BtcTick | null = opts.tick === undefined ? makeTick() : opts.tick;
+  const currentH4Bars = opts.h4Bars ?? [];
+  const currentD1Bars = opts.d1Bars ?? [];
+  const keys = new Set<string>();
+
+  const config = {
+    get: jest.fn((_k: string, def?: string) => (def === 'true' ? 'false' : def)),
+  } as unknown as ConfigService;
+
+  const prisma = {
+    position: {
+      count: jest.fn().mockResolvedValue(0),
+    },
+  } as unknown as PrismaService;
+
+  const redis = {
+    acquireOnceKey: jest.fn(async (key: string) => {
+      if (opts.acquireOnceResult !== undefined) return opts.acquireOnceResult;
+      if (keys.has(key)) return false;
+      keys.add(key);
+      return true;
+    }),
+    hasKey: jest.fn(async (key: string) => keys.has(key)),
+  } as unknown as RedisService;
+
+  const market = {
+    getLatest: jest.fn(() => currentTick),
+    getUsdThb: jest.fn(() => '34.00'),
+    getRawKlines: jest.fn(async (iv: '1h' | '4h' | '1d') =>
+      iv === '1d' ? currentD1Bars : currentH4Bars,
+    ),
+    getHistoricalBars: jest.fn(async (iv: '1h' | '4h' | '1d') =>
+      iv === '1d' ? currentD1Bars : currentH4Bars,
+    ),
+  } as unknown as MarketService;
+
+  const trading = {
+    ensureAccount: jest.fn(async () => account),
+    openBotPosition: jest.fn(async (p) => ({ id: 'pos-1', ...p })),
+    ratchetTrailingStops: jest.fn(async () => 0),
+    sendDailySummary: jest.fn(async () => opts.sendSummaryResult ?? { ok: true }),
+  } as unknown as TradingService;
+
+  const events = new EventEmitter2();
+  const bot = new BotService(config, prisma, redis, market, trading, events);
+
+  return {
+    bot,
+    account,
+    redis,
+    market,
+    trading,
+    prisma,
+    keys,
+  };
+}
+
+describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  function freshBreakoutBars(nowSec: number, stepSec = 4 * 3600) {
+    const endSec = nowSec - 120;
+    const tfBars = makeClosedBars(30, endSec, stepSec, () => 90_000);
+    tfBars[tfBars.length - 1] = {
+      ...tfBars[tfBars.length - 1],
+      open: 90_050,
+      high: 91_300,
+      low: 90_000,
+      close: 91_200,
+    };
+    const d1Bars = makeClosedBars(65, endSec, 86_400, (i) => 70_000 + i * 350);
+    return { tfBars, d1Bars };
+  }
+
+  it('opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec);
+    const h = createHarness({ h4Bars: tfBars, d1Bars });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    const call = (h.trading.openBotPosition as jest.Mock).mock.calls[0][0];
+    expect(call.rule).toBe('TURTLE_H4');
+    expect(call.isSimulated).toBe(false);
+    expect(call.side).toBe('LONG');
+    expect(call.entryPrice).toBe('91100.50');
+    expect(call.liveGuards).toEqual({ maxOpenSameRule: 1, forbidOppositeBotSide: true });
+    expect(h.trading.ratchetTrailingStops).toHaveBeenCalledTimes(1);
+
+    await h.bot.tryExecuteTurtleEntry('4h', tfBars[tfBars.length - 1].time);
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks live entry when order book (hasBook) is missing', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec);
+    const h = createHarness({
+      h4Bars: tfBars,
+      d1Bars,
+      tick: makeTick({ hasBook: false }),
+    });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+  });
+
+  it('blocks live entry when BTC spread exceeds abnormal threshold (> 15 bps)', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec);
+    const h = createHarness({
+      h4Bars: tfBars,
+      d1Bars,
+      tick: makeTick({ spreadBps: '22.50' }),
+    });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+  });
+
+  it('blocks LONG breakout when D1 EMA50 Macro is BEAR', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars } = freshBreakoutBars(nowSec);
+    const bearD1 = makeClosedBars(65, nowSec - 120, 86_400, (i) => 110_000 - i * 350);
+    const h = createHarness({ h4Bars: tfBars, d1Bars: bearD1 });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    const status = await h.bot.getBotStatus();
+    expect(status.macro.regime).toBe('BEAR');
+    expect(status.turtle.blockedByMacro).toBe(true);
+  });
+
+  it('skips chasing stale breakout (>15m old) on initial boot and marks skippedStaleSignalOnBoot', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const staleEnd = nowSec - 45 * 60;
+    const tfBars = makeClosedBars(30, staleEnd, 4 * 3600, () => 90_000);
+    tfBars[tfBars.length - 1] = { ...tfBars[tfBars.length - 1], close: 91_200, high: 91_300 };
+    const d1Bars = makeClosedBars(65, staleEnd, 86_400, (i) => 70_000 + i * 350);
+
+    const h = createHarness({ h4Bars: tfBars, d1Bars });
+    await h.bot.refreshAndEvaluate();
+
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    const status = await h.bot.getBotStatus();
+    expect(status.turtle.skippedStaleSignalOnBoot).toBe(true);
+  });
+
+  it('switches cleanly from 4h to 1h without chasing stale bars and exposes line-webhook-bot-go contract', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec, 3600);
+    const h = createHarness({
+      account: { strategyTimeframe: '1h' },
+      h4Bars: tfBars,
+      d1Bars,
+    });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+
+    const status = await h.bot.getBotStatus();
+    expect(status.strategyTimeframe).toBe('1h');
+    expect(typeof status.macro.regime).toBe('string');
+    expect(typeof status.r1.state).toBe('string');
+    expect(typeof status.r1.buyLevel).toBe('number');
+    expect(typeof status.r1.sellLevel).toBe('number');
+  });
+
+  it('sends daily summary once at/after 21:00 BKK and sets retry backoff on failure', async () => {
+    // 2026-12-04 14:30:00 UTC === 21:30:00 Bangkok (UTC+7)
+    jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 4, 14, 30, 0));
+
+    const hFail = createHarness({ sendSummaryResult: { ok: false, error: 'timeout' } });
+    await hFail.bot.refreshAndEvaluate();
+    expect(hFail.trading.sendDailySummary).toHaveBeenCalledTimes(1);
+    expect(hFail.keys.has('btcqt:daily-summary:retry')).toBe(true);
+    expect(hFail.keys.has('btcqt:daily-summary:2026-12-04')).toBe(false);
+
+    await hFail.bot.refreshAndEvaluate();
+    expect(hFail.trading.sendDailySummary).toHaveBeenCalledTimes(1);
+
+    const hOk = createHarness({ sendSummaryResult: { ok: true } });
+    await hOk.bot.refreshAndEvaluate();
+    await hOk.bot.refreshAndEvaluate();
+    expect(hOk.trading.sendDailySummary).toHaveBeenCalledTimes(1);
+    expect(hOk.keys.has('btcqt:daily-summary:2026-12-04')).toBe(true);
+  });
+});

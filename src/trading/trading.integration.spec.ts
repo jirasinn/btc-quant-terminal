@@ -4,7 +4,8 @@ import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
-const RUN_INTEGRATION = Boolean(process.env.DATABASE_URL);
+const RUN_INTEGRATION =
+  process.env.RUN_INTEGRATION_TESTS === 'true' && Boolean(process.env.DATABASE_URL);
 const describeIfDb = RUN_INTEGRATION ? describe : describe.skip;
 
 describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', () => {
@@ -31,7 +32,7 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
 
     trading = new TradingService(prisma, mockMarket, new EventEmitter2());
     await trading.ensureAccount();
-  });
+  }, 15_000);
 
   afterAll(async () => {
     await prisma.$disconnect();

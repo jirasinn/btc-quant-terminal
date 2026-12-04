@@ -36,6 +36,7 @@ jobs:
       DATABASE_URL: postgresql://btcquant:btcquant_ci_password@127.0.0.1:5432/btc_terminal_ci?schema=public
       REDIS_URL: redis://127.0.0.1:6379
       MARKET_STREAM_ENABLED: "false"
+      RUN_INTEGRATION_TESTS: "true"
 
     steps:
       - uses: actions/checkout@v4
