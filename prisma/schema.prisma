@@ -1,0 +1,204 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Side {
+  LONG
+  SHORT
+}
+
+enum PositionStatus {
+  OPEN
+  CLOSED
+}
+
+enum CloseReason {
+  MANUAL
+  STOP_LOSS
+  TAKE_PROFIT
+  TRAILING_EXIT
+  TIME_EXIT
+  CIRCUIT_BREAKER
+}
+
+enum MarketSession {
+  ASIA
+  LONDON
+  NEW_YORK
+}
+
+enum SkimMode {
+  HYBRID_50_50
+  SKIM_100
+  COMPOUND
+}
+
+enum CostModel {
+  BINANCE_PERP
+  BINANCE_SPOT
+}
+
+enum NotifyChannel {
+  LINE_BRIDGE
+  LINE_DIRECT
+  WEBHOOK
+}
+
+enum StrategyRule {
+  MANUAL
+  TURTLE_H4
+}
+
+enum WalletBucket {
+  VAULT
+  BOT_FREE
+  BOT_MARGIN
+  MARKET_PNL
+  FEES
+  EXTERNAL
+}
+
+enum LedgerEntryType {
+  DEPOSIT
+  VAULT_TO_BOT
+  BOT_TO_VAULT
+  PROFIT_SKIM
+  MARGIN_LOCK
+  MARGIN_RELEASE
+  REALIZED_PNL
+  EXECUTION_FEE
+  RESET
+}
+
+model PaperAccount {
+  id                     String        @id @default("personal")
+  vaultBalanceThb        Decimal       @default(1000) @map("vault_balance_thb") @db.Decimal(18, 4)
+  botBalanceThb          Decimal       @default(1000) @map("bot_balance_thb") @db.Decimal(18, 4)
+  initialVaultThb        Decimal       @default(1000) @map("initial_vault_thb") @db.Decimal(18, 4)
+  initialBotThb          Decimal       @default(1000) @map("initial_bot_thb") @db.Decimal(18, 4)
+  botHighWaterMarkThb    Decimal       @default(1000) @map("bot_high_water_mark_thb") @db.Decimal(18, 4)
+  botPeakEquityThb       Decimal       @default(1000) @map("bot_peak_equity_thb") @db.Decimal(18, 4)
+  skimTriggerPct         Decimal       @default(5) @map("skim_trigger_pct") @db.Decimal(8, 2)
+  skimMode               SkimMode      @default(HYBRID_50_50) @map("skim_mode")
+  riskPerTradePct        Decimal       @default(1) @map("risk_per_trade_pct") @db.Decimal(8, 2)
+  maxDrawdownPct         Decimal       @default(15) @map("max_drawdown_pct") @db.Decimal(8, 2)
+  costModel              CostModel     @default(BINANCE_PERP) @map("cost_model")
+  botEnabled             Boolean       @default(true) @map("bot_enabled")
+  turtleEnabled          Boolean       @default(true) @map("turtle_enabled")
+  macroGuardEnabled      Boolean       @default(true) @map("macro_guard_enabled")
+  strategyTimeframe      String        @default("4h") @map("strategy_timeframe")
+  circuitBreakerTripped  Boolean       @default(false) @map("circuit_breaker_tripped")
+  circuitBreakerReason   String?       @map("circuit_breaker_reason")
+  notifyChannel          NotifyChannel @default(LINE_BRIDGE) @map("notify_channel")
+  notifyWebhookUrl       String?       @map("notify_webhook_url")
+  lineUserId             String?       @map("line_user_id")
+  lineChannelToken       String?       @map("line_channel_token")
+  notifyApiKey           String?       @map("notify_api_key")
+  notifyOnOpen           Boolean       @default(true) @map("notify_on_open")
+  notifyOnTrailLock      Boolean       @default(true) @map("notify_on_trail_lock")
+  notifyOnClose          Boolean       @default(true) @map("notify_on_close")
+  notifyOnCircuitBreaker Boolean       @default(true) @map("notify_on_circuit_breaker")
+  notifyDailySummary     Boolean       @default(true) @map("notify_daily_summary")
+  createdAt              DateTime      @default(now()) @map("created_at")
+  updatedAt              DateTime      @updatedAt @map("updated_at")
+
+  positions              Position[]
+  shadowTrades           ShadowTrade[]
+  ledgerEntries          LedgerEntry[]
+
+  @@map("paper_accounts")
+}
+
+model Position {
+  id               String         @id @default(cuid())
+  accountId        String         @default("personal") @map("account_id")
+  symbol           String         @default("BTCUSDT")
+  rule             StrategyRule   @default(MANUAL)
+  isSimulated      Boolean        @default(false) @map("is_simulated")
+  side             Side
+  status           PositionStatus @default(OPEN)
+  entryPrice       Decimal        @map("entry_price") @db.Decimal(18, 8)
+  quantity         Decimal        @db.Decimal(18, 8)
+  marginUsedThb    Decimal        @map("margin_used_thb") @db.Decimal(18, 4)
+  initialRiskUsd   Decimal        @map("initial_risk_usd") @db.Decimal(18, 6)
+  initialRiskThb   Decimal        @map("initial_risk_thb") @db.Decimal(18, 4)
+  fxRateAtEntry    Decimal        @map("fx_rate_at_entry") @db.Decimal(10, 4)
+  initialStopLoss  Decimal?       @map("initial_stop_loss") @db.Decimal(18, 8)
+  stopLoss         Decimal?       @map("stop_loss") @db.Decimal(18, 8)
+  takeProfit       Decimal?       @map("take_profit") @db.Decimal(18, 8)
+  trailLocked      Boolean        @default(false) @map("trail_locked")
+  timeExitAt       DateTime?      @map("time_exit_at")
+  exitPrice        Decimal?       @map("exit_price") @db.Decimal(18, 8)
+  costUsd          Decimal?       @map("cost_usd") @db.Decimal(18, 6)
+  costThb          Decimal?       @map("cost_thb") @db.Decimal(18, 4)
+  realizedPnlThb   Decimal?       @map("realized_pnl_thb") @db.Decimal(18, 4)
+  realizedPnlUsd   Decimal?       @map("realized_pnl_usd") @db.Decimal(18, 6)
+  rMultiple        Decimal?       @map("r_multiple") @db.Decimal(10, 4)
+  altPerpRMultiple Decimal?       @map("alt_perp_r_multiple") @db.Decimal(10, 4)
+  altSpotRMultiple Decimal?       @map("alt_spot_r_multiple") @db.Decimal(10, 4)
+  costModelAtClose CostModel?     @map("cost_model_at_close")
+  closeReason      CloseReason?   @map("close_reason")
+  session          MarketSession
+  setupTag         String         @default("Turtle H4 · Donchian 20/10") @map("setup_tag")
+  entryNote        String?        @map("entry_note")
+  reviewNote       String?        @map("review_note")
+  openedAt         DateTime       @default(now()) @map("opened_at")
+  closedAt         DateTime?      @map("closed_at")
+
+  account          PaperAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([status, symbol])
+  @@index([accountId, closedAt(sort: Desc)])
+  @@map("positions")
+}
+
+model LedgerEntry {
+  id           String          @id @default(cuid())
+  journalId    String          @map("journal_id")
+  accountId    String          @default("personal") @map("account_id")
+  positionId   String?         @map("position_id")
+  wallet       WalletBucket    @default(BOT_FREE)
+  type         LedgerEntryType
+  amountThb    Decimal         @map("amount_thb") @db.Decimal(18, 4)
+  balanceAfter Decimal?        @map("balance_after") @db.Decimal(18, 4)
+  memo         String?
+  createdAt    DateTime        @default(now()) @map("created_at")
+
+  account      PaperAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt(sort: Desc)])
+  @@index([journalId])
+  @@map("ledger_entries")
+}
+
+model ShadowTrade {
+  id               String         @id @default(cuid())
+  accountId        String         @default("personal") @map("account_id")
+  sourcePositionId String         @unique @map("source_position_id")
+  symbol           String         @default("BTCUSDT")
+  rule             StrategyRule
+  isSimulated      Boolean        @default(false) @map("is_simulated")
+  side             Side
+  status           PositionStatus @default(OPEN)
+  entryPrice       Decimal        @map("entry_price") @db.Decimal(18, 8)
+  slDistanceUsd    Decimal        @map("sl_distance_usd") @db.Decimal(18, 6)
+  stopLoss         Decimal        @map("stop_loss") @db.Decimal(18, 8)
+  takeProfit       Decimal?       @map("take_profit") @db.Decimal(18, 8)
+  trailLocked      Boolean        @default(false) @map("trail_locked")
+  exitPrice        Decimal?       @map("exit_price") @db.Decimal(18, 8)
+  rMultiple        Decimal?       @map("r_multiple") @db.Decimal(10, 4)
+  closeReason      CloseReason?   @map("close_reason")
+  openedAt         DateTime       @default(now()) @map("opened_at")
+  closedAt         DateTime?      @map("closed_at")
+
+  account          PaperAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([status, symbol])
+  @@index([accountId, closedAt(sort: Desc)])
+  @@map("shadow_trades")
+}

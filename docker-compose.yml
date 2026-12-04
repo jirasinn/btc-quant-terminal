@@ -1,0 +1,31 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: btc-quant-postgres
+    environment:
+      POSTGRES_USER: btcquant
+      POSTGRES_PASSWORD: btcquant_dev_password
+      POSTGRES_DB: btc_terminal
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - btc_quant_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U btcquant -d btc_terminal"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: btc-quant-redis
+    ports:
+      - "127.0.0.1:6381:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  btc_quant_pgdata:

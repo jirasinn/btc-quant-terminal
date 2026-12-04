@@ -1,0 +1,115 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-btcquant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}
+      POSTGRES_DB: ${POSTGRES_DB:-btc_terminal}
+    volumes:
+      - btc_pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-btcquant} -d ${POSTGRES_DB:-btc_terminal}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - btc_redisdata_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  db-init:
+    build:
+      context: .
+      target: builder
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
+    command: ["npx", "prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  btc-terminal:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    environment:
+      PORT: "3006"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
+      REDIS_URL: redis://redis:6379
+      STRICT_REDIS_LOCKS: "true"
+      MARKET_STREAM_ENABLED: "true"
+      NODE_ENV: production
+      API_KEY: ${BTC_API_KEY:?Set BTC_API_KEY in .env.prod (openssl rand -hex 32)}
+      LINE_BRIDGE_URL: http://line-bot:8081/api/notify
+      NOTIFY_API_KEY: ${NOTIFY_API_KEY:?Set NOTIFY_API_KEY in .env.prod}
+      CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN with http://<tailscale-ip>:3006}
+      LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:-}
+      LINE_USER_ID: ${LINE_DEFAULT_USER_ID:-}
+    ports:
+      # Bound privately to Tailscale IP (100.x.y.z) — unreachable from public internet!
+      - "${DASHBOARD_BIND:-127.0.0.1}:3006:3006"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3006/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  line-bot:
+    build:
+      context: https://github.com/jirasinn/line-webhook-bot-go.git#main
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      NOTIFY_PORT: "8081"
+      LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?Set LINE_CHANNEL_SECRET in .env.prod}
+      LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:?Set LINE_CHANNEL_ACCESS_TOKEN in .env.prod}
+      LINE_DEFAULT_USER_ID: ${LINE_DEFAULT_USER_ID:?Set LINE_DEFAULT_USER_ID in .env.prod}
+      NOTIFY_API_KEY: ${NOTIFY_API_KEY:?Set NOTIFY_API_KEY in .env.prod}
+      REDIS_ADDR: redis:6379
+      GOLD_API_BASE_URL: http://btc-terminal:3006
+      GOLD_API_KEY: ${BTC_API_KEY:?Set BTC_API_KEY in .env.prod}
+    depends_on:
+      btc-terminal:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Free HTTPS tunnel for LINE Webhook (/webhook ONLY on :8080).
+  # Internal /api/notify (:8081) is NEVER exposed publicly.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--url", "http://line-bot:8080"]
+    depends_on:
+      - line-bot
+
+  # Private Click-to-Manage Web Dashboard for Docker (open http://<tailscale-ip>:9000)
+  portainer:
+    image: portainer/portainer-ce:2.21.5-alpine
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+
+volumes:
+  btc_pgdata_prod:
+  btc_redisdata_prod:
+  portainer_data:

@@ -1,0 +1,462 @@
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
+import { Side } from '@prisma/client';
+import { BTC_TICK_EVENT, BtcTick, MarketService } from '../market/market.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
+import { SimulateSignalDto } from './dto/trading.dto';
+import {
+  computeD1MacroRegime,
+  computeTurtleH4Snapshot,
+  D1MacroState,
+  MAX_CONCURRENT_TURTLE,
+  TURTLE_SL_ATR_MULT,
+  TurtleH4Snapshot,
+} from './quant.util';
+import { BtcReplayResult, runBtcHistoricalReplay } from './replay.util';
+import { BOT_ACTIVITY_EVENT, PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
+
+export interface BotDecisionLog {
+  at: string;
+  rule: 'TURTLE_H4' | 'MACRO' | 'SYSTEM';
+  level: 'INFO' | 'SIGNAL' | 'WARN';
+  messageTh: string;
+  messageEn: string;
+}
+
+const TURTLE_BAR_KEY_PREFIX = 'btcqt:turtle:';
+const DAILY_SUMMARY_KEY_PREFIX = 'btcqt:daily-summary:';
+const DAILY_SUMMARY_RETRY_KEY = 'btcqt:daily-summary:retry';
+const MAX_ALLOWED_SPREAD_BPS = 15; // 0.15% max BTC spread guard
+
+function fmtUsd(val: string | number): string {
+  const n = Number(val);
+  return Number.isFinite(n) ? n.toFixed(2) : String(val);
+}
+
+@Injectable()
+export class BotService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(BotService.name);
+  private refreshTimer: NodeJS.Timeout | null = null;
+  private refreshing = false;
+
+  private activeTimeframe: '1h' | '4h' = '4h';
+  private d1Macro: D1MacroState = {
+    regime: 'INSUFFICIENT_DATA',
+    lastClosedClose: null,
+    ema50: null,
+    aboveEma50: null,
+  };
+
+  private snapshot: TurtleH4Snapshot = {
+    closedBarTime: null,
+    closedBarClose: null,
+    donchianHigh20: null,
+    donchianLow20: null,
+    donchianHigh10: null,
+    donchianLow10: null,
+    atr14: null,
+    signal: null,
+    blockedByMacro: false,
+    reasonTh: 'กำลังโหลดแท่งเทียนจาก Binance...',
+  };
+
+  private lastProcessedBarTime: number | null = null;
+  private skippedStaleSignalOnBoot = false;
+  private readonly logs: BotDecisionLog[] = [];
+
+  constructor(
+    private readonly config: ConfigService,
+    private readonly prisma: PrismaService,
+    private readonly redis: RedisService,
+    private readonly market: MarketService,
+    private readonly trading: TradingService,
+    private readonly events: EventEmitter2,
+  ) {}
+
+  onModuleInit(): void {
+    const enabled = this.config.get<string>('MARKET_STREAM_ENABLED', 'true') !== 'false';
+    if (!enabled) return;
+
+    this.pushLog(
+      'SYSTEM',
+      'INFO',
+      'เริ่มระบบบอท BTC Turtle (1H/4H) + D1 EMA50 อัตโนมัติ',
+      'BTC Turtle + D1 Macro engine started',
+    );
+    void this.refreshAndEvaluate();
+    this.refreshTimer = setInterval(() => void this.refreshAndEvaluate(), 60_000);
+  }
+
+  onModuleDestroy(): void {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+  }
+
+  private intervalSec(tf: '1h' | '4h'): number {
+    return tf === '1h' ? 3600 : 4 * 3600;
+  }
+
+  private tfLabelTh(tf: '1h' | '4h'): string {
+    return tf === '1h' ? '1 ชม.' : '4 ชม.';
+  }
+
+  private pushLog(
+    rule: BotDecisionLog['rule'],
+    level: BotDecisionLog['level'],
+    messageTh: string,
+    messageEn: string,
+  ): void {
+    const entry: BotDecisionLog = {
+      at: new Date().toISOString(),
+      rule,
+      level,
+      messageTh,
+      messageEn,
+    };
+    this.logs.unshift(entry);
+    if (this.logs.length > 60) this.logs.length = 60;
+    this.events.emit(BOT_ACTIVITY_EVENT, entry);
+  }
+
+  @OnEvent(BTC_TICK_EVENT)
+  handleTick(_tick: BtcTick): void {
+    if (this.snapshot.closedBarTime !== null) {
+      const iv = this.intervalSec(this.activeTimeframe);
+      const nextCloseSec = this.snapshot.closedBarTime + iv * 2 + 10;
+      if (Math.floor(Date.now() / 1000) >= nextCloseSec && !this.refreshing) {
+        void this.refreshAndEvaluate();
+      }
+    }
+  }
+
+  private async maybeSendDailySummary(): Promise<void> {
+    const now = new Date();
+    const bkkNow = new Date(now.getTime() + 7 * 3600 * 1000);
+    if (bkkNow.getUTCHours() < 21) return;
+
+    const bkkDateKey = bkkNow.toISOString().slice(0, 10);
+    const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
+    if (await this.redis.hasKey(doneKey)) return;
+    if (await this.redis.hasKey(DAILY_SUMMARY_RETRY_KEY)) return;
+
+    const account = await this.trading.ensureAccount();
+    if (!account.notifyDailySummary) return;
+
+    const res = await this.trading.sendDailySummary(false);
+    if (res.ok) {
+      await this.redis.acquireOnceKey(doneKey, 36 * 3600);
+      this.pushLog(
+        'SYSTEM',
+        'INFO',
+        `ส่งสรุปพอร์ตประจำวัน (${bkkDateKey} 21:00 น.) เข้า LINE เรียบร้อย`,
+        `Sent daily summary for ${bkkDateKey}`,
+      );
+    } else if (!res.skipped) {
+      await this.redis.acquireOnceKey(DAILY_SUMMARY_RETRY_KEY, 300);
+    }
+  }
+
+  async refreshAndEvaluate(): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      const account = await this.trading.ensureAccount();
+      const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
+      const ivSec = this.intervalSec(tf);
+      const tfSwitched = tf !== this.activeTimeframe;
+      if (tfSwitched) {
+        this.activeTimeframe = tf;
+        this.lastProcessedBarTime = null;
+        this.skippedStaleSignalOnBoot = false;
+        this.pushLog(
+          'SYSTEM',
+          'INFO',
+          `สลับโหมดบอทเป็น ${tf === '1h' ? '⚡ 1 ชม. เร็ว (~13 ไม้/เดือน)' : '🛡️ 4 ชม. นิ่ง (~4 ไม้/เดือน)'} เรียบร้อย`,
+          `Switched active strategy timeframe to ${tf}`,
+        );
+      }
+
+      const [tfBars, d1Bars] = await Promise.all([
+        this.market.getRawKlines(tf, 80),
+        this.market.getRawKlines('1d', 90),
+      ]);
+
+      this.d1Macro = computeD1MacroRegime(d1Bars);
+      this.snapshot = computeTurtleH4Snapshot(tfBars, this.d1Macro, account.macroGuardEnabled, Date.now(), ivSec);
+
+      await this.maybeSendDailySummary();
+
+      const barTime = this.snapshot.closedBarTime;
+      if (!barTime || barTime === this.lastProcessedBarTime) return;
+
+      // Always ratchet Donchian 10 trailing stops on every newly closed bar
+      if (this.snapshot.donchianHigh10 !== null && this.snapshot.donchianLow10 !== null) {
+        const ratcheted = await this.trading.ratchetTrailingStops(
+          this.snapshot.donchianHigh10,
+          this.snapshot.donchianLow10,
+        );
+        if (ratcheted > 0) {
+          this.pushLog(
+            'TURTLE_H4',
+            'INFO',
+            `เลื่อนจุดออกตามกำไร (Donchian 10 · ${this.tfLabelTh(tf)}) ให้ ${ratcheted} ไม้ที่เปิดอยู่เรียบร้อย`,
+            `Ratcheted ${tf} Donchian 10 trailing stop for ${ratcheted} open position(s)`,
+          );
+        }
+      }
+
+      // First boot or timeframe switch: do not chase a stale bar older than 15 minutes
+      if (this.lastProcessedBarTime === null) {
+        const ageSec = Math.floor(Date.now() / 1000) - (barTime + ivSec);
+        if (ageSec > 15 * 60 || tfSwitched) {
+          this.lastProcessedBarTime = barTime;
+          this.skippedStaleSignalOnBoot = this.snapshot.signal !== null;
+          this.pushLog(
+            'SYSTEM',
+            'INFO',
+            this.skippedStaleSignalOnBoot
+              ? `ซิงค์แท่ง ${this.tfLabelTh(tf)} แล้ว — แท่งก่อนหน้ามีสัญญาณ ${this.snapshot.signal} แต่ไม่ไล่ราคา รอตรวจแท่งใหม่รอบถัดไป`
+              : `ซิงค์แท่ง ${this.tfLabelTh(tf)} ล่าสุดแล้ว (เทรนด์ใหญ่: ${this.d1Macro.regime} · High20: $${this.snapshot.donchianHigh20} / Low20: $${this.snapshot.donchianLow20})`,
+            `Synced latest closed ${tf} bar (D1=${this.d1Macro.regime}, skippedStale=${this.skippedStaleSignalOnBoot})`,
+          );
+          return;
+        }
+      }
+
+      this.skippedStaleSignalOnBoot = false;
+      this.lastProcessedBarTime = barTime;
+      await this.tryExecuteTurtleEntry(tf, barTime);
+    } catch (err) {
+      this.logger.warn(`refreshAndEvaluate failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  async tryExecuteTurtleEntry(tf: '1h' | '4h', barTime: number): Promise<void> {
+    const account = await this.trading.ensureAccount();
+    if (!account.botEnabled || !account.turtleEnabled || account.circuitBreakerTripped) return;
+
+    const signal = this.snapshot.signal;
+    const atr = this.snapshot.atr14;
+    if (!signal || !atr || atr <= 0) return;
+
+    const tick = this.market.getLatest();
+    if (!tick || !tick.hasBook) {
+      this.pushLog(
+        'TURTLE_H4',
+        'WARN',
+        `พบสัญญาณ ${signal} แต่ยังไม่ได้รับราคา Bid/Ask สดจาก Binance — ข้ามรอบนี้เพื่อความปลอดภัย`,
+        `Skipped ${signal} signal: live order book (hasBook) unavailable`,
+      );
+      return;
+    }
+
+    if (Number(tick.spreadBps) > MAX_ALLOWED_SPREAD_BPS) {
+      this.pushLog(
+        'TURTLE_H4',
+        'WARN',
+        `ส่วนต่างราคาซื้อ-ขาย (Spread) กว้างผิดปกติ (${tick.spreadBps} bps) — ข้ามสัญญาณ ${signal}`,
+        `Skipped ${signal}: abnormal BTC spread ${tick.spreadBps} bps`,
+      );
+      return;
+    }
+
+    const claimKey = `${TURTLE_BAR_KEY_PREFIX}${tf}:bar:${barTime}`;
+    const claimed = await this.redis.acquireOnceKey(claimKey, 12 * 3600);
+    if (!claimed) return;
+
+    const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
+    const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));
+    const tfTag = tf === '1h' ? '1H Fast' : '4H Steady';
+
+    const opened = await this.trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: signal,
+      entryPrice,
+      slDistanceUsd: slDist,
+      tpDistanceUsd: null,
+      setupTag: `Turtle ${tfTag} · Donchian 20/10`,
+      entryNote: this.snapshot.reasonTh,
+      liveGuards: {
+        maxOpenSameRule: MAX_CONCURRENT_TURTLE,
+        forbidOppositeBotSide: true,
+      },
+    });
+
+    if (opened) {
+      this.pushLog(
+        'TURTLE_H4',
+        'SIGNAL',
+        `เปิดไม้ Demo จริง (${tfTag}) ${signal} BTCUSDT ที่ $${entryPrice} (SL ห่าง $${slDist} · ออกด้วย Donchian 10)`,
+        `Opened LIVE ${tfTag} ${signal} BTCUSDT @ $${entryPrice} (SL dist $${slDist})`,
+      );
+    }
+  }
+
+  async simulateSignal(dto: SimulateSignalDto) {
+    const tick = this.market.getLatest();
+    const fallbackPrice = this.snapshot.closedBarClose?.toString() ?? '50000';
+    const side: Side = dto.side ?? (this.d1Macro.regime === 'BEAR' ? 'SHORT' : 'LONG');
+    const rawPrice = tick?.hasBook
+      ? side === 'LONG'
+        ? tick.bestAsk
+        : tick.bestBid
+      : fallbackPrice;
+    const entryPrice = fmtUsd(rawPrice);
+    const atr = this.snapshot.atr14 ?? Number((Number(entryPrice) * 0.012).toFixed(2));
+    const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));
+
+    const pos = await this.trading.openBotPosition({
+      rule: dto.rule ?? 'TURTLE_H4',
+      isSimulated: true,
+      side,
+      entryPrice,
+      slDistanceUsd: slDist,
+      tpDistanceUsd: null,
+      setupTag: `SIM · ${this.activeTimeframe.toUpperCase()} ไม้ฝึกซ้อม`,
+      entryNote: `[SIM ฝึกซ้อม] จำลองเปิดไม้ ${side} BTC ที่ $${entryPrice} (ไม่หักเงินในกระเป๋า Demo)`,
+    });
+
+    this.pushLog(
+      'TURTLE_H4',
+      'SIGNAL',
+      `[SIM ฝึกซ้อม] เปิดไม้จำลอง ${side} BTC ที่ $${entryPrice} (ไม่กระทบยอดเงิน Demo จริง)`,
+      `[SIM] Opened simulated ${side} BTC @ $${entryPrice}`,
+    );
+
+    return pos;
+  }
+
+  async runHistoricalReplay(days = 180): Promise<BtcReplayResult> {
+    const account = await this.trading.ensureAccount();
+    const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
+    const safeDays = Math.min(Math.max(days, 30), tf === '1h' ? 180 : 365);
+
+    const [bars, d1Bars] = await Promise.all([
+      this.market.getHistoricalBars(tf, safeDays),
+      this.market.getHistoricalBars('1d', safeDays + 80),
+    ]);
+
+    if (bars.length < 40) {
+      throw new BadRequestException(`ไม่สามารถดึงข้อมูลแท่งเทียน ${this.tfLabelTh(tf)} ย้อนหลังจาก Binance ได้ในขณะนี้`);
+    }
+
+    return runBtcHistoricalReplay(bars, d1Bars, {
+      timeframe: tf,
+      days: safeDays,
+      initialVaultThb: Number(account.initialVaultThb),
+      initialBotThb: Number(account.initialBotThb),
+      riskPerTradePct: Number(account.riskPerTradePct),
+      skimTriggerPct: Number(account.skimTriggerPct),
+      skimMode: account.skimMode,
+      maxDrawdownPct: Number(account.maxDrawdownPct),
+      costModel: account.costModel,
+      macroGuardEnabled: account.macroGuardEnabled,
+      usdThb: Number(this.market.getUsdThb()),
+    });
+  }
+
+  async getBotStatus() {
+    const account = await this.trading.ensureAccount();
+    const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
+    const ivSec = this.intervalSec(tf);
+    const tfTh = this.tfLabelTh(tf);
+    const tick = this.market.getLatest();
+    const openLiveCount = await this.prisma.position.count({
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, rule: 'TURTLE_H4' },
+    });
+
+    const nextCloseIso = this.snapshot.closedBarTime
+      ? new Date((this.snapshot.closedBarTime + ivSec * 2) * 1000).toISOString()
+      : null;
+
+    const turtleState = account.circuitBreakerTripped
+      ? 'CIRCUIT_BREAKER'
+      : !account.botEnabled || !account.turtleEnabled
+        ? 'PAUSED'
+        : openLiveCount >= MAX_CONCURRENT_TURTLE
+          ? 'IN_POSITION'
+          : 'WATCHING';
+
+    const curPrice = tick ? Number(tick.price) : this.snapshot.closedBarClose;
+    const hi20 = this.snapshot.donchianHigh20;
+    const lo20 = this.snapshot.donchianLow20;
+    const distToLongPct =
+      curPrice && hi20 ? Number((((hi20 - curPrice) / curPrice) * 100).toFixed(2)) : null;
+    const distToShortPct =
+      curPrice && lo20 ? Number((((curPrice - lo20) / curPrice) * 100).toFixed(2)) : null;
+
+    const nextBkkTime = nextCloseIso
+      ? new Date(nextCloseIso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+      : '—';
+
+    let plainStatusTh = 'กำลังเชื่อมต่อข้อมูลตลาด BTCUSDT...';
+    if (account.circuitBreakerTripped) {
+      plainStatusTh = 'หยุดทำงานอัตโนมัติเพราะขาดทุนสะสมถึงเกณฑ์ Circuit Breaker — ตรวจสอบพอร์ตก่อนกดเปิดใหม่';
+    } else if (!account.botEnabled || !account.turtleEnabled) {
+      plainStatusTh = 'บอทกำลังพักชั่วคราว (จะไม่เปิดไม้ใหม่ แต่ยังคอยเลื่อน SL/ปิดไม้ที่เปิดค้างอยู่ให้ตามปกติ)';
+    } else if (openLiveCount >= MAX_CONCURRENT_TURTLE) {
+      plainStatusTh = `โหมด ${tfTh} · กำลังถือไม้จริงอยู่ ${openLiveCount} ไม้ และจะเลื่อนจุดออกตามกำไรอัตโนมัติตอนปิดแท่งรอบ ${nextBkkTime} น.`;
+    } else if (this.skippedStaleSignalOnBoot) {
+      plainStatusTh = `โหมด ${tfTh} · แท่งก่อนหน้ามีสัญญาณ ${this.snapshot.signal} แต่เพิ่งเปิด/สลับโหมดจึงไม่ไล่ราคา — รอตรวจแท่งใหม่รอบ ${nextBkkTime} น.`;
+    } else if (this.d1Macro.regime === 'BULL' && hi20) {
+      plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาขึ้น (เน้นซื้อ LONG) · รอแท่ง ${tfTh} ปิดทะลุ $${hi20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
+    } else if (this.d1Macro.regime === 'BEAR' && lo20) {
+      plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาลง (เน้นขาย SHORT) · รอแท่ง ${tfTh} ปิดหลุด $${lo20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
+    } else {
+      plainStatusTh = `โหมด ${tfTh} · บอทกำลังเฝ้าตลาด BTCUSDT 24 ชม. (ตรวจสัญญาณรอบถัดไป ${nextBkkTime} น.)`;
+    }
+
+    return {
+      symbol: 'BTCUSDT',
+      strategyTimeframe: tf,
+      strategyName: `BTC Turtle ${tf.toUpperCase()} (Donchian 20/10) + D1 EMA50 Macro`,
+      botEnabled: account.botEnabled,
+      turtleEnabled: account.turtleEnabled,
+      macroGuardEnabled: account.macroGuardEnabled,
+      circuitBreakerTripped: account.circuitBreakerTripped,
+      hasBook: tick?.hasBook ?? false,
+      spreadBps: tick?.spreadBps ?? null,
+      plainStatusTh,
+      macro: this.d1Macro,
+      turtle: {
+        state: turtleState,
+        timeframe: tf,
+        openLivePositions: openLiveCount,
+        maxConcurrent: MAX_CONCURRENT_TURTLE,
+        donchianHigh20: hi20,
+        donchianLow20: lo20,
+        donchianHigh10: this.snapshot.donchianHigh10,
+        donchianLow10: this.snapshot.donchianLow10,
+        distToLongPct,
+        distToShortPct,
+        atr14: this.snapshot.atr14,
+        initialSlDistanceUsd:
+          this.snapshot.atr14 !== null ? Number((TURTLE_SL_ATR_MULT * this.snapshot.atr14).toFixed(2)) : null,
+        lastClosedBarTime: this.snapshot.closedBarTime
+          ? new Date(this.snapshot.closedBarTime * 1000).toISOString()
+          : null,
+        nextH4CloseAt: nextCloseIso,
+        signal: this.snapshot.signal,
+        skippedStaleSignalOnBoot: this.skippedStaleSignalOnBoot,
+        blockedByMacro: this.snapshot.blockedByMacro,
+        reasonTh: this.snapshot.reasonTh,
+      },
+      r1: {
+        state: turtleState,
+        buyLevel: hi20,
+        sellLevel: lo20,
+      },
+      logs: this.logs.slice(0, 25),
+    };
+  }
+}
