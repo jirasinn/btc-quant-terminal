@@ -106,6 +106,7 @@ export function computeTurtleH4Snapshot(
   macroGuardEnabled: boolean,
   nowMs = Date.now(),
   intervalSeconds = 4 * 3600,
+  allowShort = true,
 ): TurtleH4Snapshot {
   const tfLabel = intervalSeconds === 3600 ? '1 ชม.' : '4 ชม.';
   const closed = filterClosedBars(bars, intervalSeconds, nowMs);
@@ -154,7 +155,11 @@ export function computeTurtleH4Snapshot(
   let blockedByMacro = false;
   let reasonTh = `ราคาอยู่ในกรอบ Donchian 20 (รอปิดแท่ง ${tfLabel} ทะลุกรอบ)`;
 
-  if (rawSignal) {
+  if (rawSignal === 'SHORT' && !allowShort) {
+    signal = null;
+    blockedByMacro = false;
+    reasonTh = 'โหมด Spot ไม่รองรับการเปิดขาย (SHORT) — ข้ามสัญญาณตามแผน';
+  } else if (rawSignal) {
     if (macroGuardEnabled) {
       if (d1Macro.regime === 'INSUFFICIENT_DATA') {
         signal = null;

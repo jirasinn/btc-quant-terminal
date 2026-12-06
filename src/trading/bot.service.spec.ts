@@ -101,7 +101,11 @@ function createHarness(
       keys.add(key);
       return true;
     }),
+    releaseKey: jest.fn(async (key: string) => {
+      keys.delete(key);
+    }),
     hasKey: jest.fn(async (key: string) => keys.has(key)),
+    isReady: jest.fn(() => true),
   } as unknown as RedisService;
 
   const market = {
@@ -162,6 +166,8 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     const h = createHarness({ h4Bars: tfBars, d1Bars });
 
     await h.bot.refreshAndEvaluate();
+    expect(h.market.getRawKlines).toHaveBeenCalledWith('4h', 80, true);
+    expect(h.market.getRawKlines).toHaveBeenCalledWith('1d', 250, true);
     expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
     const call = (h.trading.openBotPosition as jest.Mock).mock.calls[0][0];
     expect(call.rule).toBe('TURTLE_H4');
@@ -229,7 +235,55 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     expect(status.turtle.skippedStaleSignalOnBoot).toBe(true);
   });
 
-  it('switches cleanly from 4h to 1h without chasing stale bars and exposes line-webhook-bot-go contract', async () => {
+  it('retries within 15m after transient hasBook=false or stale tick, and releases key on error', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec);
+    let tick = makeTick({ hasBook: false });
+    const h = createHarness({ h4Bars: tfBars, d1Bars });
+    (h.market.getLatest as jest.Mock).mockImplementation(() => tick);
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+
+    // Stale tick (>15s old) also retries later
+    tick = makeTick({ hasBook: true, updatedAt: new Date(Date.now() - 30_000).toISOString() });
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+
+    // First fresh attempt throws -> key released
+    tick = makeTick({ hasBook: true, updatedAt: new Date().toISOString() });
+    (h.trading.openBotPosition as jest.Mock).mockRejectedValueOnce(new Error('transient db error'));
+    await h.bot.refreshAndEvaluate();
+    expect(h.redis.releaseKey).toHaveBeenCalledTimes(1);
+
+    // Next attempt succeeds on same bar
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks SHORT breakout when account costModel is BINANCE_SPOT', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const endSec = nowSec - 120;
+    const tfBars = makeClosedBars(30, endSec, 4 * 3600, () => 90_000);
+    tfBars[tfBars.length - 1] = {
+      ...tfBars[tfBars.length - 1],
+      open: 89_900,
+      high: 90_000,
+      low: 88_000,
+      close: 88_200,
+    };
+    const bearD1 = makeClosedBars(65, endSec, 86_400, (i) => 110_000 - i * 350);
+    const h = createHarness({
+      account: { costModel: 'BINANCE_SPOT' },
+      h4Bars: tfBars,
+      d1Bars: bearD1,
+    });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+  });
+
+  it('boots cleanly on 1h without fake switch, and skips chasing stale bar on 4h->1h switch', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     const { tfBars, d1Bars } = freshBreakoutBars(nowSec, 3600);
     const h = createHarness({
@@ -238,10 +292,25 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
       d1Bars,
     });
 
+    // Fresh 1h boot opens immediately (not falsely blocked by tfSwitched)
     await h.bot.refreshAndEvaluate();
-    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
 
-    const status = await h.bot.getBotStatus();
+    // Live switch 4h -> 1h skips chasing bar
+    const hSwitch = createHarness({
+      account: { strategyTimeframe: '4h' },
+      h4Bars: makeClosedBars(30, nowSec - 120, 4 * 3600, () => 90_000),
+      d1Bars,
+    });
+    await hSwitch.bot.refreshAndEvaluate();
+    hSwitch.account.strategyTimeframe = '1h';
+    (hSwitch.market.getRawKlines as jest.Mock).mockImplementation(async (iv: '1h' | '4h' | '1d') =>
+      iv === '1d' ? d1Bars : tfBars,
+    );
+    await hSwitch.bot.refreshAndEvaluate();
+    expect(hSwitch.trading.openBotPosition).not.toHaveBeenCalled();
+
+    const status = await hSwitch.bot.getBotStatus();
     expect(status.strategyTimeframe).toBe('1h');
     expect(typeof status.macro.regime).toBe('string');
     expect(typeof status.r1.state).toBe('string');

@@ -351,6 +351,7 @@ export function runBtcHistoricalReplay(
     if (h4Bars[sigIdx].close > hi20) side = 'LONG';
     else if (h4Bars[sigIdx].close < lo20) side = 'SHORT';
     if (!side) continue;
+    if (side === 'SHORT' && opts.costModel === 'BINANCE_SPOT') continue;
 
     if (opts.macroGuardEnabled) {
       const dIdx = h4ToD1[i];
@@ -366,7 +367,9 @@ export function runBtcHistoricalReplay(
     const entry = bar.open;
     const riskUsd = TURTLE_SL_ATR_MULT * atr;
     const initialSl = side === 'LONG' ? entry - riskUsd : entry + riskUsd;
-    const riskThb = bot.mul(opts.riskPerTradePct).div(100);
+    const baseRiskThb = bot.mul(opts.riskPerTradePct).div(100);
+    const maxSpotRiskThb = bot.mul(riskUsd).div(entry);
+    const riskThb = opts.costModel === 'BINANCE_SPOT' ? Decimal.min(baseRiskThb, maxSpotRiskThb) : baseRiskThb;
 
     pos = {
       entryIdx: i,

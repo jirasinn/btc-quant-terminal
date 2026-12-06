@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-btcquant}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.prod}
@@ -17,7 +24,8 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    logging: *default-logging
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - btc_redisdata_prod:/data
     healthcheck:
@@ -30,6 +38,7 @@ services:
     build:
       context: .
       target: builder
+    logging: *default-logging
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
     command: ["npx", "prisma", "migrate", "deploy"]
@@ -43,6 +52,7 @@ services:
       context: .
       target: runner
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PORT: "3006"
       DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
@@ -74,6 +84,7 @@ services:
     build:
       context: https://github.com/jirasinn/line-webhook-bot-go.git#main
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PORT: "8080"
       NOTIFY_PORT: "8081"
@@ -85,7 +96,6 @@ services:
       GOLD_API_BASE_URL: http://btc-terminal:3006
       GOLD_API_KEY: ${BTC_API_KEY:?Set BTC_API_KEY in .env.prod}
       BOT_BRAND_NAME: "BTC QUANT BOT"
-      CARD_BUTTON_URL: "http://${DASHBOARD_BIND:-127.0.0.1}:3006"
     depends_on:
       btc-terminal:
         condition: service_healthy
@@ -97,6 +107,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2026.11.2
     restart: unless-stopped
+    logging: *default-logging
     command: ["tunnel", "--no-autoupdate", "--url", "http://line-bot:8080"]
     depends_on:
       - line-bot
@@ -105,6 +116,7 @@ services:
   portainer:
     image: portainer/portainer-ce:2.21.5-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "${DASHBOARD_BIND:-127.0.0.1}:9000:9000"
     volumes:

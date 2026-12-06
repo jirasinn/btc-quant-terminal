@@ -47,7 +47,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   private refreshTimer: NodeJS.Timeout | null = null;
   private refreshing = false;
 
-  private activeTimeframe: '1h' | '4h' = '4h';
+  private activeTimeframe: '1h' | '4h' | null = null;
   private d1Macro: D1MacroState = {
     regime: 'INSUFFICIENT_DATA',
     lastClosedClose: null,
@@ -128,7 +128,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   @OnEvent(BTC_TICK_EVENT)
   handleTick(_tick: BtcTick): void {
     if (this.snapshot.closedBarTime !== null) {
-      const iv = this.intervalSec(this.activeTimeframe);
+      const iv = this.intervalSec(this.activeTimeframe ?? '4h');
       const nextCloseSec = this.snapshot.closedBarTime + iv * 2 + 10;
       if (Math.floor(Date.now() / 1000) >= nextCloseSec && !this.refreshing) {
         void this.refreshAndEvaluate();
@@ -170,8 +170,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       const account = await this.trading.ensureAccount();
       const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
       const ivSec = this.intervalSec(tf);
-      const tfSwitched = tf !== this.activeTimeframe;
-      if (tfSwitched) {
+      const tfSwitched = this.activeTimeframe !== null && tf !== this.activeTimeframe;
+      if (this.activeTimeframe === null) {
+        this.activeTimeframe = tf;
+      } else if (tfSwitched) {
         this.activeTimeframe = tf;
         this.lastProcessedBarTime = null;
         this.skippedStaleSignalOnBoot = false;
@@ -184,12 +186,19 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       }
 
       const [tfBars, d1Bars] = await Promise.all([
-        this.market.getRawKlines(tf, 80),
-        this.market.getRawKlines('1d', 90),
+        this.market.getRawKlines(tf, 80, true),
+        this.market.getRawKlines('1d', 250, true),
       ]);
 
       this.d1Macro = computeD1MacroRegime(d1Bars);
-      this.snapshot = computeTurtleH4Snapshot(tfBars, this.d1Macro, account.macroGuardEnabled, Date.now(), ivSec);
+      this.snapshot = computeTurtleH4Snapshot(
+        tfBars,
+        this.d1Macro,
+        account.macroGuardEnabled,
+        Date.now(),
+        ivSec,
+        account.costModel !== 'BINANCE_SPOT',
+      );
 
       await this.maybeSendDailySummary();
 
@@ -231,8 +240,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       }
 
       this.skippedStaleSignalOnBoot = false;
-      this.lastProcessedBarTime = barTime;
-      await this.tryExecuteTurtleEntry(tf, barTime);
+      const handled = await this.tryExecuteTurtleEntry(tf, barTime);
+      const barAgeSec = Math.floor(Date.now() / 1000) - (barTime + ivSec);
+      if (handled || barAgeSec > 15 * 60) {
+        this.lastProcessedBarTime = barTime;
+      }
     } catch (err) {
       this.logger.warn(`refreshAndEvaluate failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -240,13 +252,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async tryExecuteTurtleEntry(tf: '1h' | '4h', barTime: number): Promise<void> {
+  async tryExecuteTurtleEntry(tf: '1h' | '4h', barTime: number): Promise<boolean> {
     const account = await this.trading.ensureAccount();
-    if (!account.botEnabled || !account.turtleEnabled || account.circuitBreakerTripped) return;
+    if (!account.botEnabled || !account.turtleEnabled || account.circuitBreakerTripped) return true;
 
     const signal = this.snapshot.signal;
     const atr = this.snapshot.atr14;
-    if (!signal || !atr || atr <= 0) return;
+    if (!signal || !atr || atr <= 0) return true;
 
     const tick = this.market.getLatest();
     if (!tick || !tick.hasBook) {
@@ -256,7 +268,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         `พบสัญญาณ ${signal} แต่ยังไม่ได้รับราคา Bid/Ask สดจาก Binance — ข้ามรอบนี้เพื่อความปลอดภัย`,
         `Skipped ${signal} signal: live order book (hasBook) unavailable`,
       );
-      return;
+      return false;
+    }
+
+    if (tick.updatedAt) {
+      const tickTs = Date.parse(tick.updatedAt);
+      if (!Number.isFinite(tickTs) || Date.now() - tickTs > 15_000) {
+        this.pushLog(
+          'TURTLE_H4',
+          'WARN',
+          `ราคาจาก Binance ค้างเกิน 15 วินาที — รอลองใหม่รอบถัดไปเพื่อความปลอดภัย`,
+          `Skipped ${signal} temporarily: stale Binance tick (>15s)`,
+        );
+        return false;
+      }
     }
 
     if (Number(tick.spreadBps) > MAX_ALLOWED_SPREAD_BPS) {
@@ -266,31 +291,45 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         `ส่วนต่างราคาซื้อ-ขาย (Spread) กว้างผิดปกติ (${tick.spreadBps} bps) — ข้ามสัญญาณ ${signal}`,
         `Skipped ${signal}: abnormal BTC spread ${tick.spreadBps} bps`,
       );
-      return;
+      return false;
     }
 
     const claimKey = `${TURTLE_BAR_KEY_PREFIX}${tf}:bar:${barTime}`;
     const claimed = await this.redis.acquireOnceKey(claimKey, 12 * 3600);
-    if (!claimed) return;
+    if (!claimed) {
+      return typeof this.redis.isReady === 'function' ? this.redis.isReady() : true;
+    }
 
     const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
     const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));
     const tfTag = tf === '1h' ? '1H Fast' : '4H Steady';
 
-    const opened = await this.trading.openBotPosition({
-      rule: 'TURTLE_H4',
-      isSimulated: false,
-      side: signal,
-      entryPrice,
-      slDistanceUsd: slDist,
-      tpDistanceUsd: null,
-      setupTag: `Turtle ${tfTag} · Donchian 20/10`,
-      entryNote: this.snapshot.reasonTh,
-      liveGuards: {
-        maxOpenSameRule: MAX_CONCURRENT_TURTLE,
-        forbidOppositeBotSide: true,
-      },
-    });
+    let opened: Awaited<ReturnType<TradingService['openBotPosition']>>;
+    try {
+      opened = await this.trading.openBotPosition({
+        rule: 'TURTLE_H4',
+        isSimulated: false,
+        side: signal,
+        entryPrice,
+        slDistanceUsd: slDist,
+        tpDistanceUsd: null,
+        setupTag: `Turtle ${tfTag} · Donchian 20/10`,
+        entryNote: this.snapshot.reasonTh,
+        liveGuards: {
+          maxOpenSameRule: MAX_CONCURRENT_TURTLE,
+          forbidOppositeBotSide: true,
+        },
+      });
+    } catch (err) {
+      await this.redis.releaseKey(claimKey);
+      this.pushLog(
+        'TURTLE_H4',
+        'WARN',
+        `เปิดไม้ ${signal} ไม่สำเร็จ (${err instanceof Error ? err.message : String(err)}) — คืนสิทธิ์แท่งเทียนแล้ว`,
+        `Failed to open ${signal}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
 
     if (opened) {
       this.pushLog(
@@ -300,6 +339,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         `Opened LIVE ${tfTag} ${signal} BTCUSDT @ $${entryPrice} (SL dist $${slDist})`,
       );
     }
+    return true;
   }
 
   async simulateSignal(dto: SimulateSignalDto) {
@@ -322,7 +362,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       entryPrice,
       slDistanceUsd: slDist,
       tpDistanceUsd: null,
-      setupTag: `SIM · ${this.activeTimeframe.toUpperCase()} ไม้ฝึกซ้อม`,
+      setupTag: `SIM · ${(this.activeTimeframe ?? '4h').toUpperCase()} ไม้ฝึกซ้อม`,
       entryNote: `[SIM ฝึกซ้อม] จำลองเปิดไม้ ${side} BTC ที่ $${entryPrice} (ไม่หักเงินในกระเป๋า Demo)`,
     });
 

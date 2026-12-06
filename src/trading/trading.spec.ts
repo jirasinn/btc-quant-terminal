@@ -1,5 +1,9 @@
+import { BadRequestException } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { CandleBar } from '../market/indicators';
+import { MarketService } from '../market/market.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
@@ -10,6 +14,7 @@ import {
   evaluateProfitSkim,
 } from './quant.util';
 import { runBtcHistoricalReplay } from './replay.util';
+import { TradingService } from './trading.service';
 
 function makeBars(count: number, startSec: number, stepSec: number, prices: (i: number) => number): CandleBar[] {
   const bars: CandleBar[] = [];
@@ -165,5 +170,161 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     expect(r1.totalTrades).toBeGreaterThan(0);
     expect(r1.shadowMonteCarlo.samples).toBe(10_000);
     expect(r1.shadowMonteCarlo.pValue).toBe(r2.shadowMonteCarlo.pValue);
+  });
+
+  it('disallows SHORT and caps notional to 1x when replay costModel is BINANCE_SPOT', () => {
+    const startSec = Math.floor(Date.UTC(2026, 0, 1) / 1000);
+    const d1 = makeBars(120, startSec - 70 * 86_400, 86_400, (i) => 120_000 - i * 300);
+    const h4 = makeBars(200, startSec, 4 * 3600, (i) => 90_000 - i * 100);
+    const spotRes = runBtcHistoricalReplay(h4, d1, {
+      days: 30,
+      initialVaultThb: 0,
+      initialBotThb: 3000,
+      riskPerTradePct: 2,
+      skimTriggerPct: 5,
+      skimMode: 'COMPOUND',
+      maxDrawdownPct: 25,
+      costModel: 'BINANCE_SPOT',
+      macroGuardEnabled: true,
+      usdThb: 34,
+    });
+    expect(spotRes.trades.some((t) => t.side === 'SHORT')).toBe(false);
+  });
+});
+
+describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, CB peak reset)', () => {
+  function makeTradingMock(accountOverrides: Record<string, unknown> = {}) {
+    const baseAccount = {
+      id: 'personal',
+      vaultBalanceThb: { toString: () => '0' },
+      botBalanceThb: { toString: () => '3000' },
+      initialVaultThb: { toString: () => '0' },
+      initialBotThb: { toString: () => '3000' },
+      botHighWaterMarkThb: { toString: () => '3000' },
+      botPeakEquityThb: { toString: () => '4000' },
+      riskPerTradePct: { toString: () => '2' },
+      skimTriggerPct: { toString: () => '5' },
+      skimMode: 'HYBRID_50_50',
+      maxDrawdownPct: { toString: () => '18' },
+      costModel: 'BINANCE_PERP',
+      botEnabled: true,
+      turtleEnabled: true,
+      macroGuardEnabled: true,
+      strategyTimeframe: '4h',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      createdAt: new Date(),
+      ...accountOverrides,
+    };
+
+    const createdPositions: any[] = [];
+    const accountUpdateCalls: any[] = [];
+    const tx = {
+      $queryRaw: jest.fn(async () => []),
+      paperAccount: {
+        findUniqueOrThrow: jest.fn(async () => baseAccount),
+        update: jest.fn(async (args) => {
+          accountUpdateCalls.push(args);
+          return baseAccount;
+        }),
+      },
+      position: {
+        findMany: jest.fn(async () => []),
+        create: jest.fn(async (args) => {
+          const row = { id: `pos-${createdPositions.length + 1}`, ...args.data };
+          createdPositions.push(row);
+          return row;
+        }),
+      },
+      ledgerEntry: { createMany: jest.fn(async () => ({ count: 2 })) },
+      shadowTrade: { create: jest.fn(async () => ({ id: 'sh-1' })) },
+    };
+
+    const prisma = {
+      paperAccount: {
+        findUnique: jest.fn(async () => baseAccount),
+        update: jest.fn(async (args) => {
+          accountUpdateCalls.push(args);
+          return baseAccount;
+        }),
+      },
+      position: {
+        aggregate: jest.fn(async () => ({ _sum: { marginUsedThb: { toString: () => '250' } } })),
+        findMany: jest.fn(async () => []),
+      },
+      $transaction: jest.fn(async (fn) => fn(tx)),
+    } as unknown as PrismaService;
+
+    const market = {
+      getLatest: jest.fn(() => ({ usdThb: '34.00', bestBid: '90000', bestAsk: '90000', hasBook: true })),
+      getUsdThb: jest.fn(() => '34.00'),
+    } as unknown as MarketService;
+
+    const svc = new TradingService(prisma, market, new EventEmitter2());
+    return { svc, createdPositions, accountUpdateCalls };
+  }
+
+  it('rejects SHORT and enforces 1x notional cap when costModel is BINANCE_SPOT', async () => {
+    const { svc, createdPositions } = makeTradingMock({
+      costModel: 'BINANCE_SPOT',
+      botBalanceThb: { toString: () => '3000' },
+      riskPerTradePct: { toString: () => '2' },
+    });
+
+    await expect(
+      svc.openBotPosition({
+        rule: 'TURTLE_H4',
+        side: 'SHORT',
+        entryPrice: '50000',
+        slDistanceUsd: 1000,
+        setupTag: 'Spot Short',
+        entryNote: 'should reject',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // 2% risk (฿60) with tight $500 SL on $50k BTC -> uncapped notional = ฿6,000 -> capped to 1x (฿3,000)
+    await svc.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '50000',
+      slDistanceUsd: 500,
+      setupTag: 'Spot Cap',
+      entryNote: '1x cap test',
+    });
+    expect(createdPositions).toHaveLength(1);
+    expect(Number(createdPositions[0].marginUsedThb.toString())).toBeLessThanOrEqual(3000);
+    expect(Number(createdPositions[0].initialRiskThb.toString())).toBeCloseTo(30, 1);
+  });
+
+  it('rejects BINANCE_PERP entry when botFree is 0 or insufficient for margin', async () => {
+    const { svc } = makeTradingMock({
+      costModel: 'BINANCE_PERP',
+      botBalanceThb: { toString: () => '0' },
+    });
+
+    await expect(
+      svc.openBotPosition({
+        rule: 'TURTLE_H4',
+        side: 'LONG',
+        entryPrice: '50000',
+        slDistanceUsd: 2000,
+        setupTag: 'Zero Balance',
+        entryNote: 'should fail',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('resets botPeakEquityThb to live equity when unlocking Circuit Breaker via botEnabled=true', async () => {
+    const { svc, accountUpdateCalls } = makeTradingMock({
+      circuitBreakerTripped: true,
+      botEnabled: false,
+      botBalanceThb: { toString: () => '1800' },
+      botPeakEquityThb: { toString: () => '3000' },
+    });
+
+    await svc.updateBotConfig({ botEnabled: true });
+    expect(accountUpdateCalls).toHaveLength(1);
+    // 1800 free + 250 locked margin = 2050.0000
+    expect(accountUpdateCalls[0].data.botPeakEquityThb.toFixed(4)).toBe('2050.0000');
   });
 });

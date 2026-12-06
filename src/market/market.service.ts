@@ -83,11 +83,14 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private fxTimer: NodeJS.Timeout | null = null;
+  private wsWatchdogTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
   private reconnectAttempt = 0;
   private connected = false;
+  private lastMessageAt = 0;
 
   private usdThb = '33.90';
+  private fxUpdatedAt: string | null = null;
   private bestBid: string | null = null;
   private bestAsk: string | null = null;
   private latestTick: BtcTick | null = null;
@@ -105,6 +108,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
 
     void this.refreshUsdThb();
     this.fxTimer = setInterval(() => void this.refreshUsdThb(), 10 * 60 * 1000);
+    this.wsWatchdogTimer = setInterval(() => this.checkWsHealth(), 15_000);
     this.connect();
   }
 
@@ -112,6 +116,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.fxTimer) clearInterval(this.fxTimer);
+    if (this.wsWatchdogTimer) clearInterval(this.wsWatchdogTimer);
     if (this.ws) {
       this.ws.removeAllListeners();
       this.ws.terminate();
@@ -128,8 +133,20 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     return this.usdThb;
   }
 
+  getFxUpdatedAt(): string | null {
+    return this.fxUpdatedAt;
+  }
+
   isConnected(): boolean {
     return this.connected;
+  }
+
+  isFeedHealthy(maxStaleMs = 60_000): boolean {
+    return this.connected && this.lastMessageAt > 0 && Date.now() - this.lastMessageAt <= maxStaleMs;
+  }
+
+  getLastTickAgeSec(): number | null {
+    return this.lastMessageAt > 0 ? Math.floor((Date.now() - this.lastMessageAt) / 1000) : null;
   }
 
   async getChartData(interval: SupportedInterval = '4h', limit = 160): Promise<ChartDataPayload> {
@@ -203,11 +220,11 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   /**
    * Fetches raw OHLCV candles for deterministic strategy evaluation (1h/4h for Turtle, 1d for D1 EMA50 Macro).
    */
-  async getRawKlines(interval: '1h' | '4h' | '1d', limit: number): Promise<CandleBar[]> {
+  async getRawKlines(interval: '1h' | '4h' | '1d', limit: number, bypassCache = false): Promise<CandleBar[]> {
     const safeLimit = Math.min(Math.max(limit, 20), 500);
     const cacheKey = `${PRIMARY_SYMBOL}:${interval}:${safeLimit}`;
     const cached = this.rawKlineCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (!bypassCache && cached && cached.expiresAt > Date.now()) {
       return cached.bars;
     }
 
@@ -216,7 +233,10 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     try {
       const url = `https://api.binance.com/api/v3/klines?symbol=${PRIMARY_SYMBOL}&interval=${interval}&limit=${safeLimit}`;
       const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) return cached?.bars ?? [];
+      if (!res.ok) {
+        this.logger.warn(`getRawKlines(${interval}, ${safeLimit}) HTTP ${res.status} — using ${cached ? 'stale cache' : 'empty'}`);
+        return cached?.bars ?? [];
+      }
 
       const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
       const bars: CandleBar[] = raw.map((k) => ({
@@ -231,7 +251,10 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
       const ttlMs = interval === '1d' ? 5 * 60_000 : 30_000;
       this.rawKlineCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, bars });
       return bars;
-    } catch {
+    } catch (err) {
+      this.logger.warn(
+        `getRawKlines(${interval}, ${safeLimit}) failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
       return cached?.bars ?? [];
     } finally {
       clearTimeout(timer);
@@ -312,15 +335,37 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     const t = setTimeout(() => controller.abort(), 5000);
     try {
       const res = await fetch('https://open.er-api.com/v6/latest/USD', { signal: controller.signal });
-      if (!res.ok) return;
+      if (!res.ok) {
+        this.logger.warn(`FX rate fetch HTTP ${res.status} — keeping ${this.usdThb}`);
+        return;
+      }
       const data = (await res.json()) as { rates?: { THB?: number } };
       if (data.rates?.THB && data.rates.THB > 10) {
         this.usdThb = data.rates.THB.toFixed(2);
+        this.fxUpdatedAt = new Date().toISOString();
       }
-    } catch {
-      // Keep fallback FX rate
+    } catch (err) {
+      this.logger.warn(
+        `FX rate fetch failed: ${err instanceof Error ? err.message : String(err)} — keeping ${this.usdThb}`,
+      );
     } finally {
       clearTimeout(t);
+    }
+  }
+
+  private checkWsHealth(): void {
+    if (this.shuttingDown || !this.ws) return;
+    if (this.ws.readyState === WebSocket.OPEN) {
+      if (this.lastMessageAt > 0 && Date.now() - this.lastMessageAt > 45_000) {
+        this.logger.warn('BTC WS stale >45s — terminating to reconnect');
+        this.ws.terminate();
+        return;
+      }
+      try {
+        this.ws.ping();
+      } catch {
+        // Ignore ping errors on closing socket
+      }
     }
   }
 
@@ -335,11 +380,17 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
 
     ws.on('open', () => {
       this.connected = true;
+      this.lastMessageAt = Date.now();
       this.reconnectAttempt = 0;
       this.logger.log('BTC live WebSocket connected');
     });
 
+    ws.on('pong', () => {
+      this.lastMessageAt = Date.now();
+    });
+
     ws.on('message', (raw: WebSocket.RawData) => {
+      this.lastMessageAt = Date.now();
       try {
         const frame = JSON.parse(raw.toString()) as BinanceCombinedFrame;
         const stream = frame.stream ?? '';

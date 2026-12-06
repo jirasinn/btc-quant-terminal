@@ -271,7 +271,7 @@ export class TradingService implements OnModuleInit {
   }
 
   async updateBotConfig(dto: UpdateBotConfigDto) {
-    await this.ensureAccount();
+    const account = await this.ensureAccount();
     const data: Prisma.PaperAccountUpdateInput = {};
 
     if (dto.botEnabled !== undefined) {
@@ -279,6 +279,16 @@ export class TradingService implements OnModuleInit {
       if (dto.botEnabled) {
         data.circuitBreakerTripped = false;
         data.circuitBreakerReason = null;
+        if (account.circuitBreakerTripped) {
+          const openMarginAgg = await this.prisma.position.aggregate({
+            where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+            _sum: { marginUsedThb: true },
+          });
+          const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(
+            openMarginAgg._sum.marginUsedThb?.toString() ?? '0',
+          );
+          data.botPeakEquityThb = new Prisma.Decimal(liveBotEquity.toFixed(4));
+        }
       }
     }
     if (dto.turtleEnabled !== undefined) data.turtleEnabled = dto.turtleEnabled;
@@ -486,20 +496,39 @@ export class TradingService implements OnModuleInit {
       const botEquityBase = botFree.plus(marginInUse);
       const riskPct = new Decimal(acc.riskPerTradePct.toString());
       const defaultRiskThb = Decimal.max(new Decimal('1'), botEquityBase.mul(riskPct).div(100));
-      const riskThb = params.explicitRiskThb
+      let riskThb = params.explicitRiskThb
         ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
         : defaultRiskThb;
-      const riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');
-      const quantityBtc = riskUsd.div(slDist);
+      let riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');
+      let quantityBtc = riskUsd.div(slDist);
+      let notionalThb = quantityBtc.mul(entry).mul(fx);
+      let marginNeeded = new Decimal(0);
 
-      // Paper margin lock: cap at 20% of free balance (or 5x notional leverage equivalent)
-      const notionalThb = quantityBtc.mul(entry).mul(fx);
-      const marginNeeded = isSimulated
-        ? new Decimal(0)
-        : Decimal.min(botFree, Decimal.max(riskThb.mul(2), notionalThb.div(5))).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      if (!isSimulated) {
+        if (acc.costModel === 'BINANCE_SPOT') {
+          if (params.side === 'SHORT') {
+            throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
+          }
+          if (botFree.lte(0)) {
+            throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+          }
+          if (notionalThb.gt(botFree)) {
+            quantityBtc = botFree.div(entry.mul(fx));
+            notionalThb = botFree;
+            riskUsd = quantityBtc.mul(slDist);
+            riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            marginNeeded = botFree.toDecimalPlaces(4, Decimal.ROUND_DOWN);
+          } else {
+            marginNeeded = notionalThb.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+          }
+        } else {
+          // Paper futures margin lock: max(2R, 5x notional leverage equivalent) without silent clamping
+          marginNeeded = Decimal.max(riskThb.mul(2), notionalThb.div(5)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        }
 
-      if (!isSimulated && botFree.lt(marginNeeded)) {
-        throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+        if (botFree.lte(0) || botFree.lt(marginNeeded)) {
+          throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+        }
       }
 
       const pos = await tx.position.create({
@@ -610,13 +639,14 @@ export class TradingService implements OnModuleInit {
       if (!next.moved) continue;
 
       const justLockedProfit = !pos.trailLocked && next.lockedInProfit;
-      await this.prisma.position.update({
-        where: { id: pos.id },
+      const updated = await this.prisma.position.updateMany({
+        where: { id: pos.id, status: 'OPEN' },
         data: {
           stopLoss: new Prisma.Decimal(next.newStopLoss.toFixed(2)),
           trailLocked: pos.trailLocked || next.lockedInProfit,
         },
       });
+      if (updated.count !== 1) continue;
       updatedCount++;
 
       if (justLockedProfit && account.notifyOnTrailLock) {
@@ -665,13 +695,13 @@ export class TradingService implements OnModuleInit {
     const fx = new Decimal(latest?.usdThb ?? this.market.getUsdThb());
 
     const result = await this.prisma.$transaction(async (tx) => {
-      // Lock Position first, then PaperAccount — single source of truth, zero Redis close lock
+      // Lock PaperAccount first, then Position — consistent lock order across all money txs
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM positions WHERE id = ${positionId} FOR UPDATE`;
       const pos = await tx.position.findUnique({ where: { id: positionId } });
       if (!pos) throw new NotFoundException('ไม่พบ Position ที่ต้องการปิด');
       if (pos.status !== 'OPEN') return null;
 
-      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
 
       const exitStr =
@@ -1012,6 +1042,10 @@ export class TradingService implements OnModuleInit {
   @OnEvent(BTC_TICK_EVENT)
   async handleLiveTick(tick: BtcTick): Promise<void> {
     if (!tick.hasBook || this.evaluating) return;
+    if (tick.updatedAt) {
+      const tickTs = Date.parse(tick.updatedAt);
+      if (!Number.isFinite(tickTs) || Date.now() - tickTs > 15_000) return;
+    }
     this.evaluating = true;
     try {
       const openPositions = await this.prisma.position.findMany({
@@ -1094,6 +1128,7 @@ export class TradingService implements OnModuleInit {
     const account = await this.ensureAccount();
     if (!force && !account.notifyDailySummary) return { ok: false, skipped: true };
     const state = await this.getAccountState();
+    const liveOpenCount = state.openPositions.filter((p) => !p.isSimulated).length;
     const res = await this.dispatchAlert(account, {
       event: 'DAILY_SUMMARY',
       title: 'สรุปพอร์ต BTC Quant ประจำวัน',
@@ -1102,7 +1137,7 @@ export class TradingService implements OnModuleInit {
       fields: [
         { name: 'ตู้เซฟ (Safe Vault)', value: `฿${state.account.vaultBalanceThb}` },
         { name: 'พอร์ตบอท (Bot Wallet)', value: `฿${state.account.botEquityThb}` },
-        { name: 'ไม้ที่เปิดอยู่', value: `${state.openPositions.length} ไม้` },
+        { name: 'ไม้ที่เปิดอยู่', value: `${liveOpenCount} ไม้` },
       ],
     });
     return { ok: res.ok, error: res.error };
@@ -1112,56 +1147,72 @@ export class TradingService implements OnModuleInit {
     account: PaperAccount,
     alert: WebhookAlertPayload,
   ): Promise<{ ok: boolean; error?: string }> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    try {
-      if (account.notifyChannel === 'LINE_BRIDGE') {
-        const url = resolveLineBridgeUrl();
-        const key = resolveNotifyApiKey(account.notifyApiKey);
-        const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
-        const res = await fetch(url, {
+    const attemptOnce = async (): Promise<{ ok: boolean; error?: string; retryable?: boolean }> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        if (account.notifyChannel === 'LINE_BRIDGE') {
+          const url = resolveLineBridgeUrl();
+          const key = resolveNotifyApiKey(account.notifyApiKey);
+          const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(key ? { 'X-Notify-Key': key } : {}),
+            },
+            body: JSON.stringify(buildLineBridgeBody(toUserId, alert)),
+            signal: controller.signal,
+          });
+          if (!res.ok) return { ok: false, error: `LINE Bridge HTTP ${res.status}`, retryable: res.status >= 500 };
+          return { ok: true };
+        }
+
+        if (account.notifyChannel === 'LINE_DIRECT') {
+          const token = account.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN || '';
+          const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
+          if (!token || !toUserId) return { ok: false, error: 'กรุณาใส่ LINE Channel Access Token และ User ID' };
+          const res = await fetch(LINE_PUSH_API_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(buildLineFlexPushBody(toUserId, alert)),
+            signal: controller.signal,
+          });
+          if (!res.ok) return { ok: false, error: `LINE Push API HTTP ${res.status}`, retryable: res.status >= 500 };
+          return { ok: true };
+        }
+
+        if (!account.notifyWebhookUrl) return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook URL' };
+        const res = await fetch(account.notifyWebhookUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(key ? { 'X-Notify-Key': key } : {}),
-          },
-          body: JSON.stringify(buildLineBridgeBody(toUserId, alert)),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildWebhookBody(account.notifyWebhookUrl, alert)),
           signal: controller.signal,
         });
-        if (!res.ok) return { ok: false, error: `LINE Bridge HTTP ${res.status}` };
+        if (!res.ok) return { ok: false, error: `Webhook HTTP ${res.status}`, retryable: res.status >= 500 };
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Network error', retryable: true };
+      } finally {
+        clearTimeout(timer);
       }
+    };
 
-      if (account.notifyChannel === 'LINE_DIRECT') {
-        const token = account.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN || '';
-        const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
-        if (!token || !toUserId) return { ok: false, error: 'กรุณาใส่ LINE Channel Access Token และ User ID' };
-        const res = await fetch(LINE_PUSH_API_URL, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(buildLineFlexPushBody(toUserId, alert)),
-          signal: controller.signal,
-        });
-        if (!res.ok) return { ok: false, error: `LINE Push API HTTP ${res.status}` };
-        return { ok: true };
-      }
+    const first = await attemptOnce();
+    if (first.ok) return { ok: true };
 
-      if (!account.notifyWebhookUrl) return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook URL' };
-      const res = await fetch(account.notifyWebhookUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildWebhookBody(account.notifyWebhookUrl, alert)),
-        signal: controller.signal,
-      });
-      if (!res.ok) return { ok: false, error: `Webhook HTTP ${res.status}` };
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
-    } finally {
-      clearTimeout(timer);
+    if (first.retryable) {
+      await new Promise((r) => setTimeout(r, 1_500));
+      const second = await attemptOnce();
+      if (second.ok) return { ok: true };
+      this.logger.warn(`dispatchAlert(${alert.event}) failed after retry: ${second.error}`);
+      return { ok: false, error: second.error };
     }
+
+    this.logger.warn(`dispatchAlert(${alert.event}) failed: ${first.error}`);
+    return { ok: false, error: first.error };
   }
 }
