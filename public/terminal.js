@@ -24,6 +24,15 @@
     return localStorage.getItem(API_KEY_STORAGE) || '';
   }
 
+  function escHtml(v) {
+    return String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function showToast(msg) {
     const el = $('toast');
     el.textContent = msg;
@@ -57,6 +66,101 @@
     return new Date(iso).toLocaleString('th-TH', {
       month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Bangkok',
     });
+  }
+
+  // ---------- Custom Confirm Modal (Anti-Misclick) ----------
+  function confirmAction({
+    title,
+    desc,
+    warn = '',
+    tone = 'info',
+    confirmText = 'ยืนยัน',
+    countdownSec = 0,
+  }) {
+    return new Promise((resolve) => {
+      const modal = $('confirmModal');
+      const badge = $('confirmBadge');
+      const titleEl = $('confirmTitle');
+      const descEl = $('confirmDesc');
+      const warnEl = $('confirmWarn');
+      const cancelBtn = $('confirmCancelBtn');
+      const okBtn = $('confirmOkBtn');
+
+      const badgeMap = {
+        danger: ['⚠️ ยืนยันคำสั่งสำคัญ', 'pill-bad'],
+        warn: ['🔔 ยืนยันการเปลี่ยนสถานะ', 'pill-amber'],
+        info: ['ยืนยันการทำรายการ', 'pill-blue'],
+      };
+      const [badgeText, badgeCls] = badgeMap[tone] || badgeMap.info;
+      badge.textContent = badgeText;
+      badge.className = `pill ${badgeCls}`;
+      titleEl.textContent = title;
+      descEl.textContent = desc;
+
+      if (warn) {
+        warnEl.textContent = warn;
+        warnEl.className = `confirm-warn ${tone === 'danger' ? 'danger' : ''}`;
+        warnEl.hidden = false;
+      } else {
+        warnEl.hidden = true;
+      }
+
+      okBtn.className = `btn btn-sm ${tone === 'danger' ? 'btn-danger' : 'btn-primary'}`;
+
+      let timer = null;
+      let left = countdownSec;
+      const syncCountdown = () => {
+        if (left > 0) {
+          okBtn.disabled = true;
+          okBtn.textContent = `${confirmText} (${left})`;
+        } else {
+          okBtn.disabled = false;
+          okBtn.textContent = confirmText;
+        }
+      };
+      syncCountdown();
+      if (left > 0) {
+        timer = setInterval(() => {
+          left -= 1;
+          syncCountdown();
+          if (left <= 0 && timer) {
+            clearInterval(timer);
+            timer = null;
+          }
+        }, 1000);
+      }
+
+      const cleanup = (result) => {
+        if (timer) clearInterval(timer);
+        modal.hidden = true;
+        okBtn.removeEventListener('click', onOk);
+        cancelBtn.removeEventListener('click', onCancel);
+        modal.removeEventListener('click', onBackdrop);
+        document.removeEventListener('keydown', onKey);
+        resolve(result);
+      };
+
+      const onOk = () => cleanup(true);
+      const onCancel = () => cleanup(false);
+      const onBackdrop = (e) => { if (e.target === modal) cleanup(false); };
+      const onKey = (e) => { if (e.key === 'Escape') cleanup(false); };
+
+      okBtn.addEventListener('click', onOk);
+      cancelBtn.addEventListener('click', onCancel);
+      modal.addEventListener('click', onBackdrop);
+      document.addEventListener('keydown', onKey);
+      modal.hidden = false;
+    });
+  }
+
+  async function withButtonLock(btn, fn) {
+    if (!btn) return fn();
+    btn.disabled = true;
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   // ---------- Theme ----------
@@ -205,10 +309,17 @@
   }
 
   // ---------- Account & Wallet ----------
+  const SKIM_LABELS = {
+    HYBRID_50_50: 'ครึ่ง-ครึ่ง',
+    SKIM_100: 'เข้าเซฟ 100%',
+    COMPOUND: 'ทบต้น 100%',
+  };
+
   function syncSettingsForm(a) {
     $('cfgTurtle').checked = a.turtleEnabled;
     $('cfgMacro').checked = a.macroGuardEnabled;
     $('cfgStrategyTf').value = a.strategyTimeframe || '4h';
+    if ($('cfgSkimMode')) $('cfgSkimMode').value = a.skimMode || 'HYBRID_50_50';
     $('cfgCostModel').value = a.costModel;
     $('cfgRiskPct').value = a.riskPerTradePct;
     $('cfgSkimPct').value = a.skimTriggerPct;
@@ -244,7 +355,7 @@
     const uPnl = Number(a.botUnrealizedPnlThb);
     const uEl = $('kpiUnrealized');
     uEl.textContent = `วิ่ง: ${uPnl >= 0 ? '+' : ''}฿${fmtNum(uPnl)}`;
-    uEl.className = `money-usd mono ${uPnl > 0 ? 'pos' : uPnl < 0 ? 'neg' : ''}`;
+    uEl.className = `pill mono ${uPnl > 0 ? 'pill-good' : uPnl < 0 ? 'pill-bad' : ''}`;
 
     $('kpiSkimPct').textContent = a.skimTriggerPct;
     $('kpiSkimTarget').textContent = `฿${fmtNum(a.skimTargetThb, 0)} (${a.skimProgressPct}%)`;
@@ -258,12 +369,13 @@
     $('cbBanner').hidden = !a.circuitBreakerTripped;
     if (a.circuitBreakerReason) $('cbReason').textContent = a.circuitBreakerReason;
 
-    document.querySelectorAll('.skim-bar-group .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.skim === a.skimMode);
-    });
-    document.querySelectorAll('.tf-strategy-bar .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.stf === (a.strategyTimeframe || '4h'));
-    });
+    if ($('heroTfBadge')) {
+      $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. เร็ว' : '🛡️ 4 ชม. นิ่ง';
+      $('heroTfBadge').className = `pill mono ${a.strategyTimeframe === '1h' ? 'pill-amber' : ''}`;
+    }
+    if ($('heroSkimBadge')) {
+      $('heroSkimBadge').textContent = `แบ่งกำไร: ${SKIM_LABELS[a.skimMode] || a.skimMode}`;
+    }
 
     if (!settingsHydrated || forceSyncForm) {
       syncSettingsForm(a);
@@ -275,6 +387,9 @@
 
   function renderOpenPositions(list) {
     $('openPosBadge').textContent = `${list.length} ไม้`;
+    const card = $('openPositionsCard');
+    if (card) card.classList.toggle('card-active-pos', list.some((p) => !p.isSimulated));
+
     const box = $('openPositionsList');
     if (!list.length) {
       box.innerHTML = '<div class="empty-state">ยังไม่มีไม้ที่เปิดอยู่ — บอทกำลังรอปิดแท่งทะลุกรอบตามแผนครับ</div>';
@@ -290,10 +405,11 @@
         ? '<span class="pill pill-amber">🧪 SIM</span>'
         : '<span class="pill pill-blue">● Demo จริง</span>';
       const lockBadge = p.trailLocked ? '<span class="pill pill-good">🔒 ล็อกกำไร</span>' : '';
+      const safeId = escHtml(p.id);
       const actions = p.isSimulated
-        ? `<button class="btn btn-good btn-xs" onclick="window.__simOut('${p.id}','TRAILING_EXIT')">ปิด +2.5R</button>
-           <button class="btn btn-danger-outline btn-xs" onclick="window.__simOut('${p.id}','STOP_LOSS')">ชน SL (-1R)</button>`
-        : `<button class="btn btn-outline btn-xs" onclick="window.__closePos('${p.id}')">ปิดไม้ด้วยมือ</button>`;
+        ? `<button class="btn btn-good btn-xs" onclick="window.__simOut('${safeId}','TRAILING_EXIT')">ปิด +2.5R</button>
+           <button class="btn btn-danger-outline btn-xs" onclick="window.__simOut('${safeId}','STOP_LOSS')">ชน SL (-1R)</button>`
+        : `<button class="btn btn-outline btn-xs" onclick="window.__closePos('${safeId}')">ปิดไม้ด้วยมือ</button>`;
 
       return `<div class="pos-item">
         <div class="pos-top">
@@ -311,7 +427,23 @@
   }
 
   window.__closePos = async (id) => {
-    if (!confirm('ยืนยันปิดไม้นี้ด้วยราคาตลาดตอนนี้?')) return;
+    const pos = (accountState?.openPositions || []).find((p) => p.id === id);
+    const uThb = pos ? Number(pos.unrealizedPnlThb) : 0;
+    const uR = pos ? Number(pos.unrealizedR) : 0;
+    const summary = pos
+      ? `ไม้ ${pos.side} BTC @ $${fmtNum(pos.entryPrice)}\nผลลัพธ์ตอนนี้: ${uThb >= 0 ? '+' : ''}฿${fmtNum(uThb)} (${uR >= 0 ? '+' : ''}${uR.toFixed(2)}R)`
+      : 'ต้องการปิดไม้นี้ด้วยราคาตลาดตอนนี้?';
+
+    const ok = await confirmAction({
+      title: 'ยืนยันปิดไม้ Demo จริงด้วยมือ?',
+      desc: summary,
+      warn: '⚠️ สูตรนี้กำไรหลักมาจากไม่กี่ไม้ใหญ่ การปิดไม้กลางเทรนด์อาจทำให้พลาดกำไรก้อนโต',
+      tone: 'danger',
+      confirmText: 'ยืนยันปิดไม้',
+      countdownSec: 2,
+    });
+    if (!ok) return;
+
     try {
       await api(`/api/trading/positions/${id}/close`, { method: 'POST' });
       showToast('ปิดไม้เรียบร้อยแล้ว');
@@ -337,7 +469,7 @@
 
     $('plainStatusText').textContent = s.plainStatusTh || 'กำลังเชื่อมต่อ...';
     const banner = $('statusBanner');
-    banner.className = 'status-banner ' + (
+    banner.className = 'card hero-card ' + (
       s.turtle.state === 'CIRCUIT_BREAKER' ? 'danger'
         : s.turtle.state === 'PAUSED' ? 'paused'
         : s.turtle.state === 'IN_POSITION' ? 'inpos'
@@ -369,12 +501,26 @@
 
     const distL = s.turtle.distToLongPct;
     const distS = s.turtle.distToShortPct;
-    $('hi20').textContent = s.turtle.donchianHigh20
-      ? `$${fmtNum(s.turtle.donchianHigh20)}${distL !== null ? ` (${distL >= 0 ? '+' : ''}${distL}%)` : ''}`
-      : '—';
-    $('lo20').textContent = s.turtle.donchianLow20
-      ? `$${fmtNum(s.turtle.donchianLow20)}${distS !== null ? ` (-${distS}%)` : ''}`
-      : '—';
+    $('hi20').textContent = s.turtle.donchianHigh20 ? `$${fmtNum(s.turtle.donchianHigh20)}` : '—';
+    $('lo20').textContent = s.turtle.donchianLow20 ? `$${fmtNum(s.turtle.donchianLow20)}` : '—';
+
+    if ($('distLongPill')) {
+      if (distL === null || distL === undefined) {
+        $('distLongPill').textContent = '—';
+      } else {
+        const dL = Number(distL);
+        $('distLongPill').textContent = dL >= 0 ? `อีก +${dL.toFixed(2)}%` : `ทะลุบน (${dL.toFixed(2)}%)`;
+      }
+    }
+    if ($('distShortPill')) {
+      if (distS === null || distS === undefined) {
+        $('distShortPill').textContent = '—';
+      } else {
+        const dS = Number(distS);
+        $('distShortPill').textContent = dS >= 0 ? `อีก -${dS.toFixed(2)}%` : `ทะลุล่าง (+${Math.abs(dS).toFixed(2)}%)`;
+      }
+    }
+
     $('don10').textContent = s.turtle.donchianLow10
       ? `$${fmtNum(s.turtle.donchianLow10)} / $${fmtNum(s.turtle.donchianHigh10)}`
       : '—';
@@ -388,8 +534,8 @@
 
     $('botLogs').innerHTML = (s.logs || []).map((l) => `
       <li>
-        <div class="log-meta"><span>${l.rule}</span><span>${fmtTime(l.at)}</span></div>
-        <div class="${l.level === 'SIGNAL' ? 'amber' : l.level === 'WARN' ? 'neg' : ''}">${l.messageTh}</div>
+        <div class="log-meta"><span>${escHtml(l.rule)}</span><span>${escHtml(fmtTime(l.at))}</span></div>
+        <div class="${l.level === 'SIGNAL' ? 'amber' : l.level === 'WARN' ? 'neg' : ''}">${escHtml(l.messageTh)}</div>
       </li>`).join('') || '<li class="hint">ยังไม่มีบันทึก</li>';
   }
 
@@ -436,11 +582,11 @@
       const r = Number(p.rMultiple || 0);
       const cls = r >= 0 ? 'pos' : 'neg';
       return `<tr>
-        <td data-label="เวลาปิด" class="mono">${fmtTime(p.closedAt)}</td>
+        <td data-label="เวลาปิด" class="mono">${escHtml(fmtTime(p.closedAt))}</td>
         <td data-label="ประเภท">${p.isSimulated ? '<span class="pill pill-amber">SIM</span>' : '<span class="pill pill-blue">Demo</span>'}</td>
-        <td data-label="ฝั่ง">${p.side}</td>
+        <td data-label="ฝั่ง">${escHtml(p.side)}</td>
         <td data-label="เข้า → ออก" class="mono">$${fmtNum(p.entryPrice)} → $${fmtNum(p.exitPrice)}</td>
-        <td data-label="เหตุผล">${reasonTh[p.closeReason] || p.closeReason || '—'}</td>
+        <td data-label="เหตุผล">${escHtml(reasonTh[p.closeReason] || p.closeReason || '—')}</td>
         <td data-label="สุทธิ" class="mono ${cls}">${Number(p.realizedPnlThb) >= 0 ? '+' : ''}฿${fmtNum(p.realizedPnlThb)}</td>
         <td data-label="R" class="mono ${cls}"><strong>${r >= 0 ? '+' : ''}${r.toFixed(2)}R</strong></td>
       </tr>`;
@@ -449,12 +595,12 @@
     $('ledgerBody').innerHTML = (j.ledgerEntries || []).map((e) => {
       const amt = Number(e.amountThb);
       return `<tr>
-        <td data-label="เวลา" class="mono">${fmtTime(e.createdAt)}</td>
-        <td data-label="บัญชี" class="mono">${e.wallet}</td>
-        <td data-label="รายการ">${e.type}</td>
+        <td data-label="เวลา" class="mono">${escHtml(fmtTime(e.createdAt))}</td>
+        <td data-label="บัญชี" class="mono">${escHtml(e.wallet)}</td>
+        <td data-label="รายการ">${escHtml(e.type)}</td>
         <td data-label="จำนวน" class="mono ${amt >= 0 ? 'pos' : 'neg'}">${amt >= 0 ? '+' : ''}฿${fmtNum(amt)}</td>
         <td data-label="คงเหลือ" class="mono">${e.balanceAfter !== null ? '฿' + fmtNum(e.balanceAfter) : '—'}</td>
-        <td data-label="รายละเอียด">${e.memo || ''}</td>
+        <td data-label="รายละเอียด">${escHtml(e.memo || '')}</td>
       </tr>`;
     }).join('');
   }
@@ -484,7 +630,7 @@
         mc.pValue < 0.05
           ? `✅ ผ่านเกณฑ์สถิติ (p=${mc.pValue}) — บอททำได้ ${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R ดีกว่าสุ่ม 10,000 รอบ (กลาง ${mc.randomMedianR}R)`
           : `ℹ️ ช่วง ${r.days} วัน (โหมด ${r.timeframe.toUpperCase()} · ${r.totalTrades} ไม้) ได้ p=${mc.pValue} — แนะนำเทียบโหมด 4 ชม. 365 วันด้วย`;
-      verdictBox.innerHTML = `<strong>สรุปผล (${r.days} วัน):</strong> ${vText}`;
+      verdictBox.innerHTML = `<strong>สรุปผล (${escHtml(r.days)} วัน):</strong> ${escHtml(vText)}`;
 
       $('replaySummary').innerHTML = `
         <div class="kpi-box"><span class="kpi-label">กำไรบอท (${r.totalTrades} ไม้)</span><strong class="kpi-val mono ${r.botQuant.totalR >= 0 ? 'pos' : 'neg'}">${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R</strong><span class="kpi-sub">PF ${r.botQuant.profitFactor ?? '—'} · WR ${r.botQuant.winRatePct}%</span></div>
@@ -497,6 +643,10 @@
       $('replayMeta').textContent =
         `${fmtTime(r.periodStart)} → ${fmtTime(r.periodEnd)} (${r.barsEvaluated} แท่ง ${r.timeframe.toUpperCase()}) · ค่าธรรมเนียม ${r.roundTripCostPct}%`;
 
+      if (replayChart) {
+        replayChart.remove();
+        replayChart = null;
+      }
       const box = $('replayEquityChart');
       box.innerHTML = '';
       if (window.LightweightCharts && r.equityCurve?.length) {
@@ -521,9 +671,24 @@
     }
   });
 
-  // ---------- Controls ----------
+  // ---------- Controls (Protected with Confirm Modals) ----------
   $('botMasterSwitch').addEventListener('change', async (e) => {
-    const next = e.target.checked;
+    const sw = e.target;
+    const next = sw.checked;
+    const ok = await confirmAction({
+      title: next ? 'ยืนยันเปิดบอททำงานอัตโนมัติ?' : 'ยืนยันหยุดบอทชั่วคราว?',
+      desc: next
+        ? 'บอทจะกลับมาสแกนกราฟทุกแท่งเทียนและเปิดไม้ใหม่อัตโนมัติตามสัญญาณ'
+        : 'บอทจะงดเปิดไม้ใหม่ชั่วคราว (แต่ยังคงเลื่อน Trailing Stop และปิดไม้เดิมที่ถืออยู่ให้ตามปกติ)',
+      tone: 'warn',
+      confirmText: next ? 'เปิดบอท' : 'หยุดบอท',
+    });
+    if (!ok) {
+      sw.checked = !next;
+      return;
+    }
+
+    sw.disabled = true;
     try {
       await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ botEnabled: next }) });
       showToast(next ? 'เปิดบอท BTC เรียบร้อยแล้ว' : 'หยุดบอทชั่วคราวเรียบร้อยแล้ว');
@@ -531,139 +696,221 @@
     } catch (err) {
       showToast(err.message);
       await loadAccount();
+    } finally {
+      sw.disabled = false;
     }
   });
 
   $('cbUnlockBtn').addEventListener('click', async () => {
-    await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ botEnabled: true }) });
-    showToast('ปลดล็อก Circuit Breaker แล้ว');
-    await refreshAll();
-  });
-
-  document.querySelectorAll('.skim-bar-group .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ skimMode: btn.dataset.skim }) });
-      showToast('เปลี่ยนโหมดแบ่งกำไรเรียบร้อย');
-      await loadAccount(true);
+    const btn = $('cbUnlockBtn');
+    const ok = await confirmAction({
+      title: 'ปลดล็อก Circuit Breaker และเปิดบอทใหม่?',
+      desc: 'ระบบจะล้างสถานะหยุดฉุกเฉินและรีเซ็ตจุดอ้างอิง Drawdown สูงสุดใหม่เป็นยอดพอร์ตปัจจุบัน เพื่อไม่ให้เบรกเกอร์ตัดซ้ำทันที',
+      tone: 'warn',
+      confirmText: 'ปลดล็อกเปิดบอท',
     });
-  });
+    if (!ok) return;
 
-  document.querySelectorAll('.tf-strategy-bar .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const stf = btn.dataset.stf;
-      await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ strategyTimeframe: stf }) });
-      showToast(stf === '1h' ? 'สลับเป็น ⚡ 1 ชม. เร็ว' : 'สลับเป็น 🛡️ 4 ชม. นิ่ง');
-      document.querySelectorAll('.tf-btn').forEach((b) => b.classList.toggle('active', b.dataset.tf === stf));
-      await loadAccount(true);
-      await loadBotStatus();
-      await loadChart(stf, true);
+    await withButtonLock(btn, async () => {
+      try {
+        await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ botEnabled: true }) });
+        showToast('ปลดล็อก Circuit Breaker แล้ว');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
     });
   });
 
   $('simLongBtn').addEventListener('click', async () => {
-    await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'LONG' }) });
-    showToast('เปิดไม้ SIM LONG แล้ว (ไม่หักเงิน Demo)');
-    await refreshAll();
+    await withButtonLock($('simLongBtn'), async () => {
+      try {
+        await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'LONG' }) });
+        showToast('เปิดไม้ SIM LONG แล้ว (ไม่หักเงิน Demo)');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
+
   $('simShortBtn').addEventListener('click', async () => {
-    await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'SHORT' }) });
-    showToast('เปิดไม้ SIM SHORT แล้ว (ไม่หักเงิน Demo)');
-    await refreshAll();
+    await withButtonLock($('simShortBtn'), async () => {
+      try {
+        await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'SHORT' }) });
+        showToast('เปิดไม้ SIM SHORT แล้ว (ไม่หักเงิน Demo)');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
+
   $('clearSimBtn').addEventListener('click', async () => {
-    const res = await api('/api/trading/positions/clear-simulated', { method: 'POST' });
-    showToast(`ล้างไม้ SIM แล้ว ${res.deletedCount} รายการ`);
-    await refreshAll();
+    await withButtonLock($('clearSimBtn'), async () => {
+      try {
+        const res = await api('/api/trading/positions/clear-simulated', { method: 'POST' });
+        showToast(`ล้างไม้ SIM แล้ว ${res.deletedCount} รายการ`);
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('transferBtn').addEventListener('click', async () => {
-    try {
-      await api('/api/trading/wallet/transfer', {
-        method: 'POST',
-        body: JSON.stringify({ direction: $('transferDir').value, amountThb: String($('transferAmt').value) }),
-      });
-      showToast('โอนเงินเรียบร้อย');
-      await refreshAll();
-    } catch (e) { showToast(e.message); }
+    const btn = $('transferBtn');
+    const dir = $('transferDir').value;
+    const amt = String($('transferAmt').value);
+    const dirLabel = dir === 'VAULT_TO_BOT' ? 'ตู้เซฟ → พอร์ตบอท' : 'พอร์ตบอท → ตู้เซฟ';
+    const ok = await confirmAction({
+      title: 'ยืนยันการโอนเงินระหว่างกระเป๋า?',
+      desc: `ทิศทาง: ${dirLabel}\nจำนวนเงิน: ฿${fmtNum(amt, 2)}`,
+      tone: 'info',
+      confirmText: 'ยืนยันโอนเงิน',
+    });
+    if (!ok) return;
+
+    await withButtonLock(btn, async () => {
+      try {
+        await api('/api/trading/wallet/transfer', {
+          method: 'POST',
+          body: JSON.stringify({ direction: dir, amountThb: amt }),
+        });
+        showToast('โอนเงินเรียบร้อย');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('depositBtn').addEventListener('click', async () => {
-    try {
-      await api('/api/trading/wallet/deposit', {
-        method: 'POST',
-        body: JSON.stringify({ amountThb: String($('depositAmt').value), splitHalfToBot: $('depositSplit').checked }),
-      });
-      showToast('เติมเงินจำลองเพิ่มเรียบร้อย');
-      await refreshAll();
-    } catch (e) { showToast(e.message); }
+    const btn = $('depositBtn');
+    const amt = String($('depositAmt').value);
+    const split = $('depositSplit').checked;
+    const ok = await confirmAction({
+      title: 'ยืนยันเติมเงินจำลองเพิ่ม?',
+      desc: `ยอดฝากเพิ่ม: ฿${fmtNum(amt, 2)}\n${split ? 'แบ่งครึ่ง 50/50 เข้าตู้เซฟและพอร์ตบอท' : 'เข้าตู้เซฟ 100% (Safe Vault)'}`,
+      tone: 'info',
+      confirmText: 'ยืนยันเติมเงิน',
+    });
+    if (!ok) return;
+
+    await withButtonLock(btn, async () => {
+      try {
+        await api('/api/trading/wallet/deposit', {
+          method: 'POST',
+          body: JSON.stringify({ amountThb: amt, splitHalfToBot: split }),
+        });
+        showToast('เติมเงินจำลองเพิ่มเรียบร้อย');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('resetBtn').addEventListener('click', async () => {
-    if (!confirm('ยืนยันรีเซ็ตบัญชี Demo เพื่อเริ่มนับวันที่ 1 ใหม่?')) return;
-    await api('/api/trading/account/reset', {
-      method: 'POST',
-      body: JSON.stringify({ vaultThb: String($('resetVault').value), botThb: String($('resetBot').value) }),
+    const btn = $('resetBtn');
+    const v = String($('resetVault').value);
+    const b = String($('resetBot').value);
+    const ok = await confirmAction({
+      title: 'ยืนยันรีเซ็ตบัญชี Demo ทั้งหมด?',
+      desc: `เริ่มนับวันที่ 1 ใหม่ด้วยยอด:\n• ตู้เซฟ (Safe Vault): ฿${fmtNum(v, 0)}\n• พอร์ตบอท (Bot Wallet): ฿${fmtNum(b, 0)}`,
+      warn: '⚠️ ประวัติไม้ที่ปิดแล้วและไม้ที่เปิดอยู่ทั้งหมดจะถูกล้างและเริ่มนับวันใหม่ทันที',
+      tone: 'danger',
+      confirmText: 'ล้างและรีเซ็ต',
+      countdownSec: 2,
     });
-    showToast('รีเซ็ตบัญชีใหม่เรียบร้อย');
-    await loadAccount(true);
-    await loadBotStatus();
+    if (!ok) return;
+
+    await withButtonLock(btn, async () => {
+      try {
+        await api('/api/trading/account/reset', {
+          method: 'POST',
+          body: JSON.stringify({ vaultThb: v, botThb: b }),
+        });
+        showToast('รีเซ็ตบัญชีใหม่เรียบร้อย');
+        await refreshAll();
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('saveBotCfgBtn').addEventListener('click', async () => {
-    try {
-      await api('/api/trading/bot/config', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          turtleEnabled: $('cfgTurtle').checked,
-          macroGuardEnabled: $('cfgMacro').checked,
-          strategyTimeframe: $('cfgStrategyTf').value,
-          costModel: $('cfgCostModel').value,
-          riskPerTradePct: Number($('cfgRiskPct').value),
-          skimTriggerPct: Number($('cfgSkimPct').value),
-          maxDrawdownPct: Number($('cfgMaxDd').value),
-        }),
-      });
-      showToast('บันทึกการตั้งค่าบอทเรียบร้อย');
-      await loadAccount(true);
-      await loadBotStatus();
-    } catch (e) { showToast(e.message); }
+    const btn = $('saveBotCfgBtn');
+    const stf = $('cfgStrategyTf').value;
+    const skimMode = $('cfgSkimMode').value;
+    const costModel = $('cfgCostModel').value;
+    const riskPct = Number($('cfgRiskPct').value);
+    const skimPct = Number($('cfgSkimPct').value);
+    const maxDd = Number($('cfgMaxDd').value);
+
+    const is1h = stf === '1h';
+    const ok = await confirmAction({
+      title: is1h ? 'คำเตือน: คุณกำลังเลือกโหมด ⚡ 1 ชม.' : 'ยืนยันบันทึกการตั้งค่าบอท?',
+      desc: `• รอบเทรด: ${is1h ? '1 ชม. เร็ว' : '4 ชม. นิ่ง'}\n• แบ่งกำไร: ${SKIM_LABELS[skimMode] || skimMode}\n• ตลาด: ${costModel === 'BINANCE_SPOT' ? 'Binance Spot (ซื้อขึ้นอย่างเดียว)' : 'Binance Futures (2 ทาง)'}\n• เสี่ยง/ไม้ ${riskPct}% · ตัดกำไร ${skimPct}% · เบรก ${maxDd}%`,
+      warn: is1h ? '⚠️ ผลเทสต์ 3 ปี โหมด 1 ชม. เคยยุบสูงสุด 53% และแพ้หนักในปีไซด์เวย์ ไม่แนะนำสำหรับเงินจริง' : '',
+      tone: is1h ? 'danger' : 'info',
+      confirmText: is1h ? 'เข้าใจความเสี่ยงและบันทึก' : 'บันทึกการตั้งค่า',
+      countdownSec: is1h ? 2 : 0,
+    });
+    if (!ok) return;
+
+    await withButtonLock(btn, async () => {
+      try {
+        await api('/api/trading/bot/config', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            turtleEnabled: $('cfgTurtle').checked,
+            macroGuardEnabled: $('cfgMacro').checked,
+            strategyTimeframe: stf,
+            skimMode,
+            costModel,
+            riskPerTradePct: riskPct,
+            skimTriggerPct: skimPct,
+            maxDrawdownPct: maxDd,
+          }),
+        });
+        showToast('บันทึกการตั้งค่าบอทเรียบร้อย');
+        document.querySelectorAll('.tf-btn').forEach((b) => b.classList.toggle('active', b.dataset.tf === stf));
+        await loadAccount(true);
+        await loadBotStatus();
+        await loadChart(stf, true);
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('saveNotifyBtn').addEventListener('click', async () => {
-    try {
-      const payload = {
-        notifyChannel: $('cfgNotifyChannel').value,
-        notifyOnOpen: $('chkNotifyOpen').checked,
-        notifyOnTrailLock: $('chkNotifyTrail').checked,
-        notifyOnClose: $('chkNotifyClose').checked,
-        notifyOnCircuitBreaker: $('chkNotifyCb').checked,
-        notifyDailySummary: $('chkNotifyDaily').checked,
-      };
-      if ($('cfgLineUserId').value.trim()) payload.lineUserId = $('cfgLineUserId').value.trim();
-      if ($('cfgLineToken').value.trim()) payload.lineChannelToken = $('cfgLineToken').value.trim();
-      if ($('cfgWebhookUrl').value.trim()) payload.notifyWebhookUrl = $('cfgWebhookUrl').value.trim();
-      await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify(payload) });
-      showToast('บันทึกการตั้งค่า LINE เรียบร้อย');
-      await loadAccount(true);
-    } catch (e) { showToast(e.message); }
+    const btn = $('saveNotifyBtn');
+    await withButtonLock(btn, async () => {
+      try {
+        const payload = {
+          notifyChannel: $('cfgNotifyChannel').value,
+          notifyOnOpen: $('chkNotifyOpen').checked,
+          notifyOnTrailLock: $('chkNotifyTrail').checked,
+          notifyOnClose: $('chkNotifyClose').checked,
+          notifyOnCircuitBreaker: $('chkNotifyCb').checked,
+          notifyDailySummary: $('chkNotifyDaily').checked,
+        };
+        if ($('cfgLineUserId').value.trim()) payload.lineUserId = $('cfgLineUserId').value.trim();
+        if ($('cfgLineToken').value.trim()) payload.lineChannelToken = $('cfgLineToken').value.trim();
+        if ($('cfgWebhookUrl').value.trim()) payload.notifyWebhookUrl = $('cfgWebhookUrl').value.trim();
+        await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify(payload) });
+        showToast('บันทึกการตั้งค่า LINE เรียบร้อย');
+        await loadAccount(true);
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('testNotifyBtn').addEventListener('click', async () => {
-    try {
-      await api('/api/trading/settings/test-webhook', {
-        method: 'POST',
-        body: JSON.stringify({ notifyChannel: $('cfgNotifyChannel').value }),
-      });
-      showToast('ส่งการ์ดทดสอบเข้า LINE สำเร็จ!');
-    } catch (e) { showToast(e.message); }
+    await withButtonLock($('testNotifyBtn'), async () => {
+      try {
+        await api('/api/trading/settings/test-webhook', {
+          method: 'POST',
+          body: JSON.stringify({ notifyChannel: $('cfgNotifyChannel').value }),
+        });
+        showToast('ส่งการ์ดทดสอบเข้า LINE สำเร็จ!');
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $('testDailyBtn').addEventListener('click', async () => {
-    try {
-      const r = await api('/api/trading/settings/send-daily-summary', { method: 'POST' });
-      if (r.ok) showToast('ส่งสรุปพอร์ตเข้า LINE เรียบร้อย!');
-      else showToast(r.error || 'ส่งไม่สำเร็จ');
-    } catch (e) { showToast(e.message); }
+    await withButtonLock($('testDailyBtn'), async () => {
+      try {
+        const r = await api('/api/trading/settings/send-daily-summary', { method: 'POST' });
+        if (r.ok) showToast('ส่งสรุปพอร์ตเข้า LINE เรียบร้อย!');
+        else showToast(r.error || 'ส่งไม่สำเร็จ');
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   // ---------- API Key Modal & Socket.IO ----------
