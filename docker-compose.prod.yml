@@ -35,9 +35,8 @@ services:
       retries: 12
 
   db-init:
-    build:
-      context: .
-      target: builder
+    image: ghcr.io/jirasinn/btc-quant-terminal:migrate
+    pull_policy: always
     logging: *default-logging
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
@@ -48,9 +47,8 @@ services:
     restart: "no"
 
   btc-terminal:
-    build:
-      context: .
-      target: runner
+    image: ghcr.io/jirasinn/btc-quant-terminal:latest
+    pull_policy: always
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -81,10 +79,13 @@ services:
       retries: 3
 
   line-bot:
-    build:
-      context: https://github.com/jirasinn/line-webhook-bot-go.git#main
+    image: ghcr.io/jirasinn/line-webhook-bot-go:latest
+    pull_policy: always
     restart: unless-stopped
     logging: *default-logging
+    ports:
+      # Localhost-only for permanent Tailscale Funnel HTTPS (sudo tailscale funnel --bg 8080)
+      - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
       NOTIFY_PORT: "8081"
