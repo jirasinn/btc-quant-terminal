@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -29,6 +30,7 @@ import {
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
+  applyVenueOrderFilters,
   computeBtcTradeCostsUsd,
   computeQuantStats,
   computeRatchetedTrailingStop,
@@ -223,6 +225,7 @@ export class TradingService implements OnModuleInit {
       account: {
         id: account.id,
         usdThb: fx.toFixed(2),
+        fxStale: typeof this.market.isFxStale === 'function' ? this.market.isFxStale() : false,
         vaultBalanceThb: vaultThb.toFixed(2),
         vaultBalanceUsd: fx.gt(0) ? vaultThb.div(fx).toFixed(2) : '0.00',
         botFreeBalanceThb: botFreeThb.toFixed(2),
@@ -271,46 +274,52 @@ export class TradingService implements OnModuleInit {
   }
 
   async updateBotConfig(dto: UpdateBotConfigDto) {
-    const account = await this.ensureAccount();
-    const data: Prisma.PaperAccountUpdateInput = {};
+    await this.ensureAccount();
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      const account = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+      const data: Prisma.PaperAccountUpdateInput = {};
 
-    if (dto.botEnabled !== undefined) {
-      data.botEnabled = dto.botEnabled;
-      if (dto.botEnabled) {
-        data.circuitBreakerTripped = false;
-        data.circuitBreakerReason = null;
-        if (account.circuitBreakerTripped) {
-          const openMarginAgg = await this.prisma.position.aggregate({
-            where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
-            _sum: { marginUsedThb: true },
-          });
-          const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(
-            openMarginAgg._sum.marginUsedThb?.toString() ?? '0',
-          );
-          data.botPeakEquityThb = new Prisma.Decimal(liveBotEquity.toFixed(4));
+      if (dto.botEnabled !== undefined) {
+        data.botEnabled = dto.botEnabled;
+        if (dto.botEnabled) {
+          data.circuitBreakerTripped = false;
+          data.circuitBreakerReason = null;
+          if (account.circuitBreakerTripped) {
+            const openMarginRows = await tx.position.findMany({
+              where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+              select: { marginUsedThb: true },
+            });
+            const lockedMargin = openMarginRows.reduce(
+              (sum, r) => sum.plus(r.marginUsedThb.toString()),
+              new Decimal(0),
+            );
+            const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(lockedMargin);
+            data.botPeakEquityThb = new Prisma.Decimal(liveBotEquity.toFixed(4));
+          }
         }
       }
-    }
-    if (dto.turtleEnabled !== undefined) data.turtleEnabled = dto.turtleEnabled;
-    if (dto.macroGuardEnabled !== undefined) data.macroGuardEnabled = dto.macroGuardEnabled;
-    if (dto.strategyTimeframe !== undefined) data.strategyTimeframe = dto.strategyTimeframe;
-    if (dto.skimMode !== undefined) data.skimMode = dto.skimMode;
-    if (dto.skimTriggerPct !== undefined) data.skimTriggerPct = new Prisma.Decimal(dto.skimTriggerPct);
-    if (dto.riskPerTradePct !== undefined) data.riskPerTradePct = new Prisma.Decimal(dto.riskPerTradePct);
-    if (dto.maxDrawdownPct !== undefined) data.maxDrawdownPct = new Prisma.Decimal(dto.maxDrawdownPct);
-    if (dto.costModel !== undefined) data.costModel = dto.costModel;
-    if (dto.notifyChannel !== undefined) data.notifyChannel = dto.notifyChannel;
-    if (dto.notifyWebhookUrl !== undefined) data.notifyWebhookUrl = dto.notifyWebhookUrl || null;
-    if (dto.lineUserId !== undefined) data.lineUserId = dto.lineUserId?.trim() || null;
-    if (dto.lineChannelToken !== undefined) data.lineChannelToken = dto.lineChannelToken?.trim() || null;
-    if (dto.notifyApiKey !== undefined) data.notifyApiKey = dto.notifyApiKey?.trim() || null;
-    if (dto.notifyOnOpen !== undefined) data.notifyOnOpen = dto.notifyOnOpen;
-    if (dto.notifyOnTrailLock !== undefined) data.notifyOnTrailLock = dto.notifyOnTrailLock;
-    if (dto.notifyOnClose !== undefined) data.notifyOnClose = dto.notifyOnClose;
-    if (dto.notifyOnCircuitBreaker !== undefined) data.notifyOnCircuitBreaker = dto.notifyOnCircuitBreaker;
-    if (dto.notifyDailySummary !== undefined) data.notifyDailySummary = dto.notifyDailySummary;
+      if (dto.turtleEnabled !== undefined) data.turtleEnabled = dto.turtleEnabled;
+      if (dto.macroGuardEnabled !== undefined) data.macroGuardEnabled = dto.macroGuardEnabled;
+      if (dto.strategyTimeframe !== undefined) data.strategyTimeframe = dto.strategyTimeframe;
+      if (dto.skimMode !== undefined) data.skimMode = dto.skimMode;
+      if (dto.skimTriggerPct !== undefined) data.skimTriggerPct = new Prisma.Decimal(dto.skimTriggerPct);
+      if (dto.riskPerTradePct !== undefined) data.riskPerTradePct = new Prisma.Decimal(dto.riskPerTradePct);
+      if (dto.maxDrawdownPct !== undefined) data.maxDrawdownPct = new Prisma.Decimal(dto.maxDrawdownPct);
+      if (dto.costModel !== undefined) data.costModel = dto.costModel;
+      if (dto.notifyChannel !== undefined) data.notifyChannel = dto.notifyChannel;
+      if (dto.notifyWebhookUrl !== undefined) data.notifyWebhookUrl = dto.notifyWebhookUrl || null;
+      if (dto.lineUserId !== undefined) data.lineUserId = dto.lineUserId?.trim() || null;
+      if (dto.lineChannelToken !== undefined) data.lineChannelToken = dto.lineChannelToken?.trim() || null;
+      if (dto.notifyApiKey !== undefined) data.notifyApiKey = dto.notifyApiKey?.trim() || null;
+      if (dto.notifyOnOpen !== undefined) data.notifyOnOpen = dto.notifyOnOpen;
+      if (dto.notifyOnTrailLock !== undefined) data.notifyOnTrailLock = dto.notifyOnTrailLock;
+      if (dto.notifyOnClose !== undefined) data.notifyOnClose = dto.notifyOnClose;
+      if (dto.notifyOnCircuitBreaker !== undefined) data.notifyOnCircuitBreaker = dto.notifyOnCircuitBreaker;
+      if (dto.notifyDailySummary !== undefined) data.notifyDailySummary = dto.notifyDailySummary;
 
-    await this.prisma.paperAccount.update({ where: { id: PERSONAL_ACCOUNT_ID }, data });
+      await tx.paperAccount.update({ where: { id: PERSONAL_ACCOUNT_ID }, data });
+    }, MONEY_TX_OPTIONS);
     return this.getAccountState();
   }
 
@@ -324,13 +333,22 @@ export class TradingService implements OnModuleInit {
       const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
       const vault = new Decimal(acc.vaultBalanceThb.toString());
       const bot = new Decimal(acc.botBalanceThb.toString());
+      const openMarginRows = await tx.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        select: { marginUsedThb: true },
+      });
+      const openMargin = openMarginRows.reduce(
+        (sum, r) => sum.plus(r.marginUsedThb.toString()),
+        new Decimal(0),
+      );
 
       if (dto.direction === 'VAULT_TO_BOT') {
         if (vault.lt(amount)) throw new BadRequestException('ยอดในตู้เซฟ (Safe Vault) ไม่พอ');
         const nextVault = vault.minus(amount);
         const nextBot = bot.plus(amount);
+        const eqAfter = nextBot.plus(openMargin);
         const nextHwm = new Decimal(acc.botHighWaterMarkThb.toString()).plus(amount);
-        const nextPeak = Decimal.max(new Decimal(acc.botPeakEquityThb.toString()).plus(amount), nextBot);
+        const nextPeak = Decimal.max(new Decimal(acc.botPeakEquityThb.toString()).plus(amount), eqAfter);
         await tx.paperAccount.update({
           where: { id: PERSONAL_ACCOUNT_ID },
           data: {
@@ -350,8 +368,11 @@ export class TradingService implements OnModuleInit {
         if (bot.lt(amount)) throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอ');
         const nextVault = vault.plus(amount);
         const nextBot = bot.minus(amount);
-        const nextHwm = Decimal.max(new Decimal(0), new Decimal(acc.botHighWaterMarkThb.toString()).minus(amount));
-        const nextPeak = Decimal.max(new Decimal(0), new Decimal(acc.botPeakEquityThb.toString()).minus(amount));
+        const eqBefore = bot.plus(openMargin);
+        const eqAfter = nextBot.plus(openMargin);
+        const scale = eqBefore.gt(0) ? Decimal.max(new Decimal(0), eqAfter).div(eqBefore) : new Decimal(0);
+        const nextHwm = new Decimal(acc.botHighWaterMarkThb.toString()).mul(scale);
+        const nextPeak = new Decimal(acc.botPeakEquityThb.toString()).mul(scale);
         await tx.paperAccount.update({
           where: { id: PERSONAL_ACCOUNT_ID },
           data: {
@@ -414,10 +435,17 @@ export class TradingService implements OnModuleInit {
     return this.getAccountState();
   }
 
+  private isFreshQuote(latest: BtcTick | null): latest is BtcTick {
+    if (!latest || !latest.hasBook) return false;
+    if (!latest.updatedAt) return false;
+    const ts = Date.parse(latest.updatedAt);
+    return Number.isFinite(ts) && Date.now() - ts <= 15_000;
+  }
+
   async openPosition(dto: OpenPositionDto) {
     const latest = this.market.getLatest();
-    if (!latest || !latest.hasBook) {
-      throw new BadRequestException('ยังไม่ได้รับราคา Bid/Ask สดจาก Binance — รอสักครู่แล้วลองใหม่');
+    if (!this.isFreshQuote(latest)) {
+      throw new ConflictException('ราคาสด Bid/Ask จาก Binance ขาดหายหรือค้างเกิน 15 วินาที — กรุณารอสักครู่');
     }
 
     const entryPrice = dto.side === 'LONG' ? latest.bestAsk : latest.bestBid;
@@ -469,6 +497,12 @@ export class TradingService implements OnModuleInit {
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
 
+      if (!isSimulated && params.rule !== 'MANUAL') {
+        if (!acc.botEnabled || !acc.turtleEnabled || acc.circuitBreakerTripped) {
+          return null;
+        }
+      }
+
       if (!isSimulated && params.liveGuards) {
         const openLive = await tx.position.findMany({
           where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
@@ -505,28 +539,39 @@ export class TradingService implements OnModuleInit {
       let marginNeeded = new Decimal(0);
 
       if (!isSimulated) {
+        if (acc.costModel === 'BINANCE_SPOT' && params.side === 'SHORT') {
+          throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
+        }
+        if (botFree.lte(0)) {
+          throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+        }
+
+        if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {
+          quantityBtc = botFree.div(entry.mul(fx));
+        }
+
+        const filtered = applyVenueOrderFilters(quantityBtc, entry, acc.costModel);
+        if (!filtered.executable) {
+          if (params.rule === 'MANUAL') {
+            throw new BadRequestException(filtered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
+          }
+          this.logger.warn(filtered.reasonTh || 'Order below exchange floor — skipping entry');
+          return null;
+        }
+
+        quantityBtc = filtered.qty;
+        notionalThb = quantityBtc.mul(entry).mul(fx);
+        riskUsd = quantityBtc.mul(slDist);
+        riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
         if (acc.costModel === 'BINANCE_SPOT') {
-          if (params.side === 'SHORT') {
-            throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
-          }
-          if (botFree.lte(0)) {
-            throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
-          }
-          if (notionalThb.gt(botFree)) {
-            quantityBtc = botFree.div(entry.mul(fx));
-            notionalThb = botFree;
-            riskUsd = quantityBtc.mul(slDist);
-            riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-            marginNeeded = botFree.toDecimalPlaces(4, Decimal.ROUND_DOWN);
-          } else {
-            marginNeeded = notionalThb.toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-          }
+          marginNeeded = Decimal.min(botFree, notionalThb).toDecimalPlaces(4, Decimal.ROUND_DOWN);
         } else {
           // Paper futures margin lock: max(2R, 5x notional leverage equivalent) without silent clamping
           marginNeeded = Decimal.max(riskThb.mul(2), notionalThb.div(5)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
         }
 
-        if (botFree.lte(0) || botFree.lt(marginNeeded)) {
+        if (botFree.lt(marginNeeded)) {
           throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
         }
       }
@@ -692,6 +737,11 @@ export class TradingService implements OnModuleInit {
 
   async closePosition(positionId: string, reason: CloseReason, explicitExitPrice?: string) {
     const latest = this.market.getLatest();
+    if (!explicitExitPrice && !this.isFreshQuote(latest)) {
+      throw new ConflictException(
+        'ราคาสดจาก Binance ขาดหายหรือค้างเกิน 15 วินาที — ปฏิเสธการปิดไม้เพื่อป้องกันราคาปลอม',
+      );
+    }
     const fx = new Decimal(latest?.usdThb ?? this.market.getUsdThb());
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -706,7 +756,7 @@ export class TradingService implements OnModuleInit {
 
       const exitStr =
         explicitExitPrice ??
-        (latest ? (pos.side === 'LONG' ? latest.bestBid : latest.bestAsk) : pos.entryPrice.toString());
+        (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
       const exitPrice = new Decimal(exitStr);
 
       const grossPnlUsd = computePositionPnl(pos.side, pos.entryPrice.toString(), exitStr, pos.quantity.toString());
@@ -752,14 +802,14 @@ export class TradingService implements OnModuleInit {
         const margin = new Decimal(pos.marginUsedThb.toString());
         const botFree = new Decimal(acc.botBalanceThb.toString());
         const botAfterRelease = botFree.plus(margin);
-        let botFinalFree = Decimal.max(new Decimal(0), botAfterRelease.plus(netPnlThb));
+        let botFinalFree = botAfterRelease.plus(netPnlThb);
         let vaultFinal = new Decimal(acc.vaultBalanceThb.toString());
 
         const closeLegs = buildPositionCloseLegs({
           marginThb: margin,
           grossPnlThb,
           costThb,
-          netPnlThb: botFinalFree.minus(botAfterRelease),
+          netPnlThb,
           botAfterRelease,
           botFinalFree,
           releaseMemo: `คืน Margin ปิดไม้ ${pos.side} BTC (${finalReason})`,
@@ -785,6 +835,9 @@ export class TradingService implements OnModuleInit {
           new Decimal(acc.skimTriggerPct.toString()),
           acc.skimMode,
         );
+        if (acc.skimMode === 'COMPOUND') {
+          nextHwm = skim.newHighWaterMarkThb;
+        }
         if (skim.triggered && botFinalFree.gte(skim.skimToVaultThb)) {
           skimmedThb = skim.skimToVaultThb;
           botFinalFree = botFinalFree.minus(skimmedThb);
@@ -808,7 +861,7 @@ export class TradingService implements OnModuleInit {
 
         const ddPct = nextPeak.gt(0) ? nextPeak.minus(botEquity).div(nextPeak).mul(100) : new Decimal(0);
         const maxDd = new Decimal(acc.maxDrawdownPct.toString());
-        if (!acc.circuitBreakerTripped && ddPct.gte(maxDd)) {
+        if (!acc.circuitBreakerTripped && (botFinalFree.lte(0) || ddPct.gte(maxDd))) {
           trippedNow = true;
         }
 
@@ -898,8 +951,8 @@ export class TradingService implements OnModuleInit {
       const diff = simShadow.side === 'LONG' ? exitPrice.minus(shEntry) : shEntry.minus(exitPrice);
       const cost = shEntry.plus(exitPrice).div(2).mul('0.001');
       const r = diff.minus(cost).div(new Decimal(simShadow.slDistanceUsd.toString()));
-      await this.prisma.shadowTrade.update({
-        where: { id: simShadow.id },
+      await this.prisma.shadowTrade.updateMany({
+        where: { id: simShadow.id, status: 'OPEN' },
         data: {
           status: 'CLOSED',
           exitPrice: new Prisma.Decimal(exitPrice.toFixed(2)),
@@ -1037,6 +1090,46 @@ export class TradingService implements OnModuleInit {
   }
 
   /**
+   * Checks 1m klines after boot or WebSocket reconnection so any stop-loss breached during downtime is reconciled.
+   */
+  async reconcileMissedStops(): Promise<number> {
+    const openPositions = await this.prisma.position.findMany({
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+    });
+    let closedCount = 0;
+
+    for (const pos of openPositions) {
+      if (!pos.stopLoss) continue;
+      try {
+        const sl = Number(pos.stopLoss.toString());
+        const bars = await this.market.get1mKlinesSince(pos.openedAt.getTime());
+        const openedSec = Math.floor(pos.openedAt.getTime() / 1000);
+
+        for (const bar of bars) {
+          if (bar.time <= openedSec) continue;
+          if (pos.side === 'LONG' && bar.low <= sl) {
+            const fill = bar.open <= sl ? bar.open : sl;
+            await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+            closedCount++;
+            break;
+          }
+          if (pos.side === 'SHORT' && bar.high >= sl) {
+            const fill = bar.open >= sl ? bar.open : sl;
+            await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+            closedCount++;
+            break;
+          }
+        }
+      } catch (err) {
+        this.logger.warn(
+          `reconcileMissedStops(${pos.id}) failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return closedCount;
+  }
+
+  /**
    * Monitors real-time BTC Bid/Ask ticks for Stop-Loss / Trailing Exit triggers on open positions & shadow trades.
    */
   @OnEvent(BTC_TICK_EVENT)
@@ -1052,15 +1145,19 @@ export class TradingService implements OnModuleInit {
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
       });
       for (const pos of openPositions) {
-        const execPrice = pos.side === 'LONG' ? tick.bestBid : tick.bestAsk;
-        const trigger = checkStopTrigger(
-          pos.side,
-          execPrice,
-          pos.stopLoss?.toString() ?? null,
-          pos.takeProfit?.toString() ?? null,
-        );
-        if (trigger) {
-          await this.closePosition(pos.id, trigger, execPrice);
+        try {
+          const execPrice = pos.side === 'LONG' ? tick.bestBid : tick.bestAsk;
+          const trigger = checkStopTrigger(
+            pos.side,
+            execPrice,
+            pos.stopLoss?.toString() ?? null,
+            pos.takeProfit?.toString() ?? null,
+          );
+          if (trigger) {
+            await this.closePosition(pos.id, trigger, execPrice);
+          }
+        } catch (err) {
+          this.logger.warn(`Position tick eval (${pos.id}) failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
@@ -1068,29 +1165,33 @@ export class TradingService implements OnModuleInit {
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
       });
       for (const sh of openShadows) {
-        const execPrice = sh.side === 'LONG' ? tick.bestBid : tick.bestAsk;
-        const trigger = checkStopTrigger(
-          sh.side,
-          execPrice,
-          sh.stopLoss.toString(),
-          sh.takeProfit?.toString() ?? null,
-        );
-        if (trigger) {
-          const entry = new Decimal(sh.entryPrice.toString());
-          const exit = new Decimal(execPrice);
-          const diff = sh.side === 'LONG' ? exit.minus(entry) : entry.minus(exit);
-          const cost = entry.plus(exit).div(2).mul('0.001');
-          const r = diff.minus(cost).div(new Decimal(sh.slDistanceUsd.toString()));
-          await this.prisma.shadowTrade.update({
-            where: { id: sh.id },
-            data: {
-              status: 'CLOSED',
-              exitPrice: new Prisma.Decimal(exit.toFixed(2)),
-              rMultiple: new Prisma.Decimal(r.toFixed(4)),
-              closeReason: sh.trailLocked && trigger === 'STOP_LOSS' ? 'TRAILING_EXIT' : trigger,
-              closedAt: new Date(),
-            },
-          });
+        try {
+          const execPrice = sh.side === 'LONG' ? tick.bestBid : tick.bestAsk;
+          const trigger = checkStopTrigger(
+            sh.side,
+            execPrice,
+            sh.stopLoss.toString(),
+            sh.takeProfit?.toString() ?? null,
+          );
+          if (trigger) {
+            const entry = new Decimal(sh.entryPrice.toString());
+            const exit = new Decimal(execPrice);
+            const diff = sh.side === 'LONG' ? exit.minus(entry) : entry.minus(exit);
+            const cost = entry.plus(exit).div(2).mul('0.001');
+            const r = diff.minus(cost).div(new Decimal(sh.slDistanceUsd.toString()));
+            await this.prisma.shadowTrade.updateMany({
+              where: { id: sh.id, status: 'OPEN' },
+              data: {
+                status: 'CLOSED',
+                exitPrice: new Prisma.Decimal(exit.toFixed(2)),
+                rMultiple: new Prisma.Decimal(r.toFixed(4)),
+                closeReason: sh.trailLocked && trigger === 'STOP_LOSS' ? 'TRAILING_EXIT' : trigger,
+                closedAt: new Date(),
+              },
+            });
+          }
+        } catch (err) {
+          this.logger.warn(`Shadow tick eval (${sh.id}) failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     } catch (err) {

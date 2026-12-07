@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { CandleBar } from '../market/indicators';
@@ -7,6 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
+  applyVenueOrderFilters,
   computeBtcTradeCostsUsd,
   computeD1MacroRegime,
   computeRatchetedTrailingStop,
@@ -190,6 +191,37 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     });
     expect(spotRes.trades.some((t) => t.side === 'SHORT')).toBe(false);
   });
+
+  it('produces deterministic regimeTimingNull, mtmMaxDrawdownR, and totalRWithoutTop5 in replay (P0-2)', () => {
+    const startSec = Math.floor(Date.UTC(2026, 0, 1) / 1000);
+    const d1 = makeBars(120, startSec - 70 * 86_400, 86_400, (i) => 70_000 + i * 250);
+    const h4 = makeBars(360, startSec, 4 * 3600, (i) => 80_000 + Math.sin(i / 8) * 1800 + i * 45);
+    const baseOpts = {
+      days: 50,
+      initialVaultThb: 0,
+      initialBotThb: 5000,
+      riskPerTradePct: 2,
+      skimTriggerPct: 5,
+      skimMode: 'COMPOUND' as const,
+      maxDrawdownPct: 25,
+      costModel: 'BINANCE_PERP' as const,
+      macroGuardEnabled: true,
+      usdThb: 34,
+    };
+    const r1 = runBtcHistoricalReplay(h4, d1, baseOpts);
+    const r2 = runBtcHistoricalReplay(h4, d1, baseOpts);
+    expect(r1.regimeTimingNull).toBeDefined();
+    expect(r1.regimeTimingNull.samples).toBe(2_000);
+    expect(r1.regimeTimingNull.pValue).toBe(r2.regimeTimingNull.pValue);
+    expect(typeof r1.botQuant.mtmMaxDrawdownR).toBe('number');
+    expect(typeof r1.botQuant.totalRWithoutTop5).toBe('number');
+  });
+
+  it('updates HWM in COMPOUND mode on winning replay trades (E-M6)', () => {
+    const res = evaluateProfitSkim(new Decimal('1200'), new Decimal('1000'), new Decimal('5'), 'COMPOUND');
+    expect(res.triggered).toBe(false);
+    expect(res.newHighWaterMarkThb.toFixed(2)).toBe('1200.00');
+  });
 });
 
 describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, CB peak reset)', () => {
@@ -258,6 +290,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     const market = {
       getLatest: jest.fn(() => ({ usdThb: '34.00', bestBid: '90000', bestAsk: '90000', hasBook: true })),
       getUsdThb: jest.fn(() => '34.00'),
+      isFxStale: jest.fn(() => false),
     } as unknown as MarketService;
 
     const svc = new TradingService(prisma, market, new EventEmitter2());
@@ -293,7 +326,224 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     });
     expect(createdPositions).toHaveLength(1);
     expect(Number(createdPositions[0].marginUsedThb.toString())).toBeLessThanOrEqual(3000);
-    expect(Number(createdPositions[0].initialRiskThb.toString())).toBeCloseTo(30, 1);
+    // Floored to Spot stepSize 0.00001 -> 0.00176 BTC * $500 SL * 34 THB = ฿29.92
+    expect(Number(createdPositions[0].initialRiskThb.toString())).toBeCloseTo(29.92, 2);
+  });
+
+  it('floors quantities by venue stepSize and skips/rejects sub-minimum orders without rounding up (E-H2)', async () => {
+    const perpTiny = applyVenueOrderFilters(new Decimal('0.00045'), new Decimal('50000'), 'BINANCE_PERP');
+    expect(perpTiny.executable).toBe(false);
+    const perpBelowNotional = applyVenueOrderFilters(new Decimal('0.0014'), new Decimal('48000'), 'BINANCE_PERP');
+    // Floored to 0.001 * $48,000 = $48 < $50 -> NOT rounded up to 0.002!
+    expect(perpBelowNotional.executable).toBe(false);
+    const spotValid = applyVenueOrderFilters(new Decimal('0.000459'), new Decimal('50000'), 'BINANCE_SPOT');
+    expect(spotValid.executable).toBe(true);
+    expect(spotValid.qty.toFixed(5)).toBe('0.00045');
+
+    // Automated BOT order on ฿3,000 PERP @ 2% risk ($48.8k BTC, $3,938 SL -> ~0.00045 BTC) skips gracefully (returns null)
+    const { svc } = makeTradingMock({
+      costModel: 'BINANCE_PERP',
+      botBalanceThb: { toString: () => '3000' },
+      riskPerTradePct: { toString: () => '2' },
+    });
+    const res = await svc.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'SHORT',
+      entryPrice: '48800',
+      slDistanceUsd: 3938,
+      setupTag: 'Too small for perp',
+      entryNote: 'should skip instead of upsizing',
+    });
+    expect(res).toBeNull();
+  });
+
+  it('rejects closePosition without explicitExitPrice when quote is missing or stale >15s (E-H1)', async () => {
+    const openPos = {
+      id: 'pos-stale',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: { toString: () => '90000' },
+      quantity: { toString: () => '0.002' },
+      marginUsedThb: { toString: () => '600' },
+      initialRiskUsd: { toString: () => '4' },
+      initialRiskThb: { toString: () => '136' },
+      stopLoss: { toString: () => '88000' },
+      trailLocked: false,
+    };
+
+    const { svc: svcNoTick } = makeTradingMock();
+    (svcNoTick as any).market.getLatest = jest.fn(() => null);
+    (svcNoTick as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      fn({
+        $queryRaw: jest.fn(async () => []),
+        position: { findUnique: jest.fn(async () => openPos) },
+        paperAccount: { findUniqueOrThrow: jest.fn(async () => ({ id: 'personal' })) },
+      }),
+    );
+    await expect(svcNoTick.closePosition('pos-stale', 'MANUAL')).rejects.toThrow(ConflictException);
+
+    const { svc: svcOldTick } = makeTradingMock();
+    (svcOldTick as any).market.getLatest = jest.fn(() => ({
+      usdThb: '34.00',
+      bestBid: '89000',
+      bestAsk: '89001',
+      hasBook: true,
+      updatedAt: new Date(Date.now() - 25_000).toISOString(),
+    }));
+    await expect(svcOldTick.closePosition('pos-stale', 'MANUAL')).rejects.toThrow(ConflictException);
+  });
+
+  it('re-checks circuitBreakerTripped inside locked transaction for automated rules (E-M4)', async () => {
+    const { svc } = makeTradingMock({
+      circuitBreakerTripped: true,
+      botEnabled: true,
+      botBalanceThb: { toString: () => '10000' },
+    });
+    const res = await svc.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      setupTag: 'CB Race',
+      entryNote: 'should abort inside lock',
+    });
+    expect(res).toBeNull();
+  });
+
+  it('scales peak and HWM proportionally on BOT_TO_VAULT withdrawal (E-M5)', async () => {
+    const { svc, accountUpdateCalls } = makeTradingMock({
+      botBalanceThb: { toString: () => '900' },
+      botPeakEquityThb: { toString: () => '1000' },
+      botHighWaterMarkThb: { toString: () => '1000' },
+    });
+    // Patch aggregate inside tx to have 0 locked margin -> eqBefore=900, withdraw 400 -> eqAfter=500 -> peak = 1000*(500/900) = 555.5556
+    const origTx = (svc as any).prisma.$transaction;
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      origTx(async (tx: any) => {
+        tx.position.aggregate = jest.fn(async () => ({ _sum: { marginUsedThb: null } }));
+        return fn(tx);
+      }),
+    );
+
+    await svc.transferWallet({ direction: 'BOT_TO_VAULT', amountThb: '400' });
+    const updateData = accountUpdateCalls[0].data;
+    expect(Number(updateData.botPeakEquityThb.toString())).toBeCloseTo(555.5556, 3);
+    expect(Number(updateData.botHighWaterMarkThb.toString())).toBeCloseTo(555.5556, 3);
+  });
+
+  it('records full loss in ledger without silent 0-clamping and trips CB, updating COMPOUND HWM on win (E-M6, E-M7)', async () => {
+    const accLoss = {
+      id: 'personal',
+      vaultBalanceThb: { toString: () => '1000' },
+      botBalanceThb: { toString: () => '100' },
+      botPeakEquityThb: { toString: () => '500' },
+      botHighWaterMarkThb: { toString: () => '500' },
+      skimTriggerPct: { toString: () => '5' },
+      skimMode: 'COMPOUND',
+      maxDrawdownPct: { toString: () => '18' },
+      costModel: 'BINANCE_PERP',
+      circuitBreakerTripped: false,
+      notifyOnClose: false,
+      notifyOnCircuitBreaker: false,
+      createdAt: new Date(),
+    };
+    const posLoss = {
+      id: 'pos-big-loss',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: { toString: () => '90000' },
+      quantity: { toString: () => '0.01' },
+      marginUsedThb: { toString: () => '200' },
+      initialRiskUsd: { toString: () => '10' },
+      initialRiskThb: { toString: () => '340' },
+      stopLoss: { toString: () => '89000' },
+      trailLocked: false,
+    };
+
+    const ledgerBatches: any[] = [];
+    const accountUpdates: any[] = [];
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      fn({
+        $queryRaw: jest.fn(async () => []),
+        position: {
+          findUnique: jest.fn(async () => posLoss),
+          update: jest.fn(async ({ data }: any) => ({ ...posLoss, ...data })),
+          findMany: jest.fn(async () => []),
+        },
+        paperAccount: {
+          findUniqueOrThrow: jest.fn(async () => accLoss),
+          update: jest.fn(async ({ data }: any) => accountUpdates.push(data)),
+        },
+        ledgerEntry: {
+          createMany: jest.fn(async ({ data }: any) => ledgerBatches.push(data)),
+        },
+      }),
+    );
+
+    // Exit at $70,000 -> -0.01 * $20,000 = -$200 USD (~ -฿6,800) exceeds free+margin (฿300)
+    await svc.closePosition('pos-big-loss', 'STOP_LOSS', '70000');
+    const pnlLegs = ledgerBatches[0].filter((l: any) => l.type === 'REALIZED_PNL' && l.wallet === 'BOT_FREE');
+    expect(Number(pnlLegs[0].amountThb.toString())).toBeLessThan(-3000);
+    expect(accountUpdates[0].circuitBreakerTripped).toBe(true);
+
+    // COMPOUND win updates botHighWaterMarkThb upward
+    ledgerBatches.length = 0;
+    accountUpdates.length = 0;
+    const accWin = { ...accLoss, botBalanceThb: { toString: () => '1000' }, botPeakEquityThb: { toString: () => '1000' }, botHighWaterMarkThb: { toString: () => '1000' } };
+    const posWin = { ...posLoss, quantity: { toString: () => '0.002' }, marginUsedThb: { toString: () => '100' } };
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      fn({
+        $queryRaw: jest.fn(async () => []),
+        position: {
+          findUnique: jest.fn(async () => posWin),
+          update: jest.fn(async ({ data }: any) => ({ ...posWin, ...data })),
+          findMany: jest.fn(async () => []),
+        },
+        paperAccount: {
+          findUniqueOrThrow: jest.fn(async () => accWin),
+          update: jest.fn(async ({ data }: any) => accountUpdates.push(data)),
+        },
+        ledgerEntry: {
+          createMany: jest.fn(async ({ data }: any) => ledgerBatches.push(data)),
+        },
+      }),
+    );
+    await svc.closePosition('pos-big-loss', 'TRAILING_EXIT', '95000');
+    expect(Number(accountUpdates[0].botHighWaterMarkThb.toString())).toBeGreaterThan(1100);
+  });
+
+  it('reconciles missed stop-losses across 1m downtime candles on boot/reconnect (E-M1)', async () => {
+    const openedAt = new Date(Date.UTC(2026, 11, 6, 12, 0, 0));
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-missed-sl',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '88000' },
+        openedAt,
+      },
+    ]);
+    (svc as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor(openedAt.getTime() / 1000) + 60, open: 89900, high: 90000, low: 89500, close: 89700, volume: 10 },
+      { time: Math.floor(openedAt.getTime() / 1000) + 120, open: 88200, high: 88300, low: 87400, close: 87800, volume: 20 },
+    ]);
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue(null);
+
+    const closedCount = await svc.reconcileMissedStops();
+    expect(closedCount).toBe(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-missed-sl', 'STOP_LOSS', '88000.00');
   });
 
   it('rejects BINANCE_PERP entry when botFree is 0 or insufficient for margin', async () => {
@@ -321,6 +571,13 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       botBalanceThb: { toString: () => '1800' },
       botPeakEquityThb: { toString: () => '3000' },
     });
+    const origTx = (svc as any).prisma.$transaction;
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      origTx(async (tx: any) => {
+        tx.position.findMany = jest.fn(async () => [{ marginUsedThb: { toString: () => '250' } }]);
+        return fn(tx);
+      }),
+    );
 
     await svc.updateBotConfig({ botEnabled: true });
     expect(accountUpdateCalls).toHaveLength(1);

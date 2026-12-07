@@ -25,8 +25,10 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
         spreadBps: '0.22',
         hasBook: true,
         usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
       }),
       getUsdThb: () => '34.00',
+      isFxStale: () => false,
       isConnected: () => true,
     } as unknown as MarketService;
 
@@ -39,7 +41,7 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
   });
 
   beforeEach(async () => {
-    await trading.resetAccount({ vaultThb: '1000', botThb: '1000', skimMode: 'HYBRID_50_50' });
+    await trading.resetAccount({ vaultThb: '1000', botThb: '10000', skimMode: 'HYBRID_50_50' });
   });
 
   it('prevents double-payout on concurrent closePosition calls via PostgreSQL FOR UPDATE', async () => {
@@ -97,17 +99,18 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
   });
 
   it('does not create fake Drawdown when Profit Skim moves gains to Safe Vault', async () => {
-    // Open a +6R winning trade (risk ฿10 -> +฿60 -> crosses +5% skim threshold of ฿1,050)
+    // Open a +7R winning trade (risk ฿300 -> +฿2,100 -> crosses +5% skim threshold of ฿10,500)
     const pos = await trading.openBotPosition({
       rule: 'TURTLE_H4',
       side: 'LONG',
       entryPrice: '90000',
       slDistanceUsd: 1000,
+      explicitRiskThb: '300',
       setupTag: 'Skim DD Test',
       entryNote: 'Verify skim does not cause fake drawdown',
     });
     expect(pos).not.toBeNull();
-    // Move price +$7000 (+7R ~ +฿70 gross -> > +5% skim trigger -> skims ~฿35 to Safe Vault)
+    // Move price +$7000 (+7R ~ +฿1,900 net on 0.008 BTC -> > +5% skim trigger -> skims to Safe Vault)
     await trading.closePosition(pos!.id, 'TRAILING_EXIT', '97000');
 
     const state = await trading.getAccountState();

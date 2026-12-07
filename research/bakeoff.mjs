@@ -373,7 +373,7 @@ function summarize(trades, roundTripCostPct, endIdx) {
   };
 }
 
-// ---------- Define 4 Clean Classic BTC Strategies ----------
+// ---------- Define 5 Clean Classic BTC Strategies ----------
 const strategies = [
   {
     name: 'S1a: Donchian 48H Breakout + D1 EMA50 + Fixed 2R (Long+Short)',

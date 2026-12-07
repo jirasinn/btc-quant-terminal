@@ -72,7 +72,10 @@ export interface BtcReplayResult {
   buyAndHoldPct: number;
   totalTrades: number;
   botQuant: QuantStatsSummary;
+  /** Secondary null: same entry bars, random LONG vs SHORT (tests D1 directional alignment only). */
   shadowMonteCarlo: ShadowMonteCarloSummary;
+  /** Primary null (P0-2): preserves D1 macro direction, randomizes non-overlapping entry timing (2,000 runs). */
+  regimeTimingNull: ShadowMonteCarloSummary;
   walletSummary: {
     initialTotalThb: number;
     finalVaultThb: number;
@@ -158,6 +161,16 @@ export function runBtcHistoricalReplay(
       pValue: 1,
       verdict: 'NOISE',
     },
+    regimeTimingNull: {
+      samples: 2000,
+      seed: 20261207,
+      botTotalR: 0,
+      randomMedianR: 0,
+      randomP05R: 0,
+      randomP95R: 0,
+      pValue: 1,
+      verdict: 'NOISE',
+    },
     walletSummary: {
       initialTotalThb: opts.initialVaultThb + opts.initialBotThb,
       finalVaultThb: opts.initialVaultThb,
@@ -226,6 +239,9 @@ export function runBtcHistoricalReplay(
   const rawTradeMeta: Array<{ entryIdx: number; side: Side; riskUsd: number; netR: number }> = [];
   const rList: number[] = [];
   const costRList: number[] = [];
+  let realizedEqR = 0;
+  let peakMtmEqR = 0;
+  let mtmMaxDdR = 0;
   const equityCurve: ReplayEquityPoint[] = [
     {
       time: h4Bars[startIdx].time,
@@ -268,6 +284,9 @@ export function runBtcHistoricalReplay(
       new Decimal(opts.skimTriggerPct),
       opts.skimMode,
     );
+    if (opts.skimMode === 'COMPOUND') {
+      hwm = skim.newHighWaterMarkThb;
+    }
     if (skim.triggered) {
       bot = bot.minus(skim.skimToVaultThb);
       vault = vault.plus(skim.skimToVaultThb);
@@ -277,6 +296,10 @@ export function runBtcHistoricalReplay(
       // Adjust peak by the skimmed amount so moving profit to Safe Vault never registers as drawdown
       peakBot = Decimal.max(bot, peakBot.minus(skim.skimToVaultThb));
     }
+
+    realizedEqR += netR;
+    if (realizedEqR > peakMtmEqR) peakMtmEqR = realizedEqR;
+    if (peakMtmEqR - realizedEqR > mtmMaxDdR) mtmMaxDdR = peakMtmEqR - realizedEqR;
 
     trades.push({
       index: trades.length + 1,
@@ -320,18 +343,35 @@ export function runBtcHistoricalReplay(
         const reason: CloseReason = pos.trailed ? 'TRAILING_EXIT' : 'STOP_LOSS';
         closeSim(pos, bar, exitPrice, reason);
         pos = null;
-      } else if (i >= TURTLE_EXIT_LOOKBACK) {
-        if (pos.side === 'LONG') {
-          const dLo = donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
-          if (dLo > pos.sl) {
-            pos.sl = dLo;
-            pos.trailed = true;
-          }
-        } else {
-          const dHi = donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
-          if (dHi < pos.sl) {
-            pos.sl = dHi;
-            pos.trailed = true;
+      } else {
+        const worstPrice = pos.side === 'LONG' ? bar.low : bar.high;
+        const bestPrice = pos.side === 'LONG' ? bar.high : bar.low;
+        const worstFloatR =
+          ((pos.side === 'LONG' ? worstPrice - pos.entry : pos.entry - worstPrice) -
+            ((pos.entry + worstPrice) / 2) * costRate) /
+          pos.riskUsd;
+        const bestFloatR =
+          ((pos.side === 'LONG' ? bestPrice - pos.entry : pos.entry - bestPrice) -
+            ((pos.entry + bestPrice) / 2) * costRate) /
+          pos.riskUsd;
+        if (realizedEqR + bestFloatR > peakMtmEqR) peakMtmEqR = realizedEqR + bestFloatR;
+        if (peakMtmEqR - (realizedEqR + worstFloatR) > mtmMaxDdR) {
+          mtmMaxDdR = peakMtmEqR - (realizedEqR + worstFloatR);
+        }
+
+        if (i >= TURTLE_EXIT_LOOKBACK) {
+          if (pos.side === 'LONG') {
+            const dLo = donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
+            if (dLo > pos.sl) {
+              pos.sl = dLo;
+              pos.trailed = true;
+            }
+          } else {
+            const dHi = donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
+            if (dHi < pos.sl) {
+              pos.sl = dHi;
+              pos.trailed = true;
+            }
           }
         }
       }
@@ -394,7 +434,7 @@ export function runBtcHistoricalReplay(
   }
 
   // 10,000-run Seeded Random-Direction Test (same entry bars, coin-flip LONG vs SHORT)
-  const simOpposite = (entryIdx: number, side: Side, riskUsd: number): number => {
+  const simWithExit = (entryIdx: number, side: Side, riskUsd: number): { netR: number; exitIdx: number } => {
     const entry = h4Bars[entryIdx].open;
     let sl = side === 'LONG' ? entry - riskUsd : entry + riskUsd;
     for (let i = entryIdx; i < h4Bars.length; i++) {
@@ -402,11 +442,11 @@ export function runBtcHistoricalReplay(
       if (side === 'LONG') {
         if (bar.open <= sl) {
           const cost = ((entry + bar.open) / 2) * costRate;
-          return (bar.open - entry - cost) / riskUsd;
+          return { netR: (bar.open - entry - cost) / riskUsd, exitIdx: i };
         }
         if (bar.low <= sl) {
           const cost = ((entry + sl) / 2) * costRate;
-          return (sl - entry - cost) / riskUsd;
+          return { netR: (sl - entry - cost) / riskUsd, exitIdx: i };
         }
         if (i >= TURTLE_EXIT_LOOKBACK) {
           sl = Math.max(sl, donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK));
@@ -414,11 +454,11 @@ export function runBtcHistoricalReplay(
       } else {
         if (bar.open >= sl) {
           const cost = ((entry + bar.open) / 2) * costRate;
-          return (entry - bar.open - cost) / riskUsd;
+          return { netR: (entry - bar.open - cost) / riskUsd, exitIdx: i };
         }
         if (bar.high >= sl) {
           const cost = ((entry + sl) / 2) * costRate;
-          return (entry - sl - cost) / riskUsd;
+          return { netR: (entry - sl - cost) / riskUsd, exitIdx: i };
         }
         if (i >= TURTLE_EXIT_LOOKBACK) {
           sl = Math.min(sl, donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK));
@@ -427,10 +467,13 @@ export function runBtcHistoricalReplay(
     }
     const lastClose = h4Bars[h4Bars.length - 1].close;
     const cost = ((entry + lastClose) / 2) * costRate;
-    return ((side === 'LONG' ? lastClose - entry : entry - lastClose) - cost) / riskUsd;
+    return { netR: ((side === 'LONG' ? lastClose - entry : entry - lastClose) - cost) / riskUsd, exitIdx: h4Bars.length - 1 };
   };
 
-  const botQuant = computeQuantStats(rList, costRList);
+  const botQuant = {
+    ...computeQuantStats(rList, costRList),
+    mtmMaxDrawdownR: Number(mtmMaxDdR.toFixed(2)),
+  };
   const SAMPLES = 10_000;
   const SEED = 20261204;
   let shadowMonteCarlo: ShadowMonteCarloSummary = {
@@ -446,8 +489,8 @@ export function runBtcHistoricalReplay(
 
   if (rawTradeMeta.length > 0) {
     const pairs: Array<[number, number]> = rawTradeMeta.map((m) => [
-      m.side === 'LONG' ? m.netR : simOpposite(m.entryIdx, 'LONG', m.riskUsd),
-      m.side === 'SHORT' ? m.netR : simOpposite(m.entryIdx, 'SHORT', m.riskUsd),
+      m.side === 'LONG' ? m.netR : simWithExit(m.entryIdx, 'LONG', m.riskUsd).netR,
+      m.side === 'SHORT' ? m.netR : simWithExit(m.entryIdx, 'SHORT', m.riskUsd).netR,
     ]);
     const rng = mulberry32(SEED);
     const totals = new Float64Array(SAMPLES);
@@ -474,6 +517,88 @@ export function runBtcHistoricalReplay(
     };
   }
 
+  // Primary Null (P0-2): Regime-preserving random entry timing (2,000 runs, deterministic)
+  const REGIME_SAMPLES = 2_000;
+  const REGIME_SEED = 20261207;
+  let regimeTimingNull: ShadowMonteCarloSummary = {
+    samples: REGIME_SAMPLES,
+    seed: REGIME_SEED,
+    botTotalR: botQuant.totalR,
+    randomMedianR: 0,
+    randomP05R: 0,
+    randomP95R: 0,
+    pValue: 1,
+    verdict: 'NOISE',
+  };
+
+  if (rawTradeMeta.length > 0) {
+    interface CandidateSim {
+      idx: number;
+      netR: number;
+      exitIdx: number;
+    }
+    const candidates: CandidateSim[] = [];
+    const macroRng = mulberry32(REGIME_SEED + 99);
+    for (let i = startIdx; i < h4Bars.length; i++) {
+      const atr = atrByTime.get(h4Bars[i - 1].time);
+      if (!atr || atr <= 0) continue;
+      let side: Side | null = null;
+      if (opts.macroGuardEnabled) {
+        const dIdx = h4ToD1[i];
+        if (dIdx < D1_MACRO_EMA_PERIOD) continue;
+        const d1Bar = d1Bars[dIdx];
+        const d1Ema = d1EmaByTime.get(d1Bar.time);
+        if (d1Ema === undefined) continue;
+        side = d1Bar.close > d1Ema ? 'LONG' : 'SHORT';
+      } else {
+        side = macroRng() < 0.5 ? 'LONG' : 'SHORT';
+      }
+      if (side === 'SHORT' && opts.costModel === 'BINANCE_SPOT') continue;
+      const out = simWithExit(i, side, TURTLE_SL_ATR_MULT * atr);
+      candidates.push({ idx: i, netR: out.netR, exitIdx: out.exitIdx });
+    }
+
+    if (candidates.length > 0) {
+      const rng = mulberry32(REGIME_SEED);
+      const totals = new Float64Array(REGIME_SAMPLES);
+      const targetTrades = rawTradeMeta.length;
+      let geCount = 0;
+
+      for (let s = 0; s < REGIME_SAMPLES; s++) {
+        let sumR = 0;
+        let picked = 0;
+        let nextFreeBar = -1;
+        for (let c = 0; c < candidates.length && picked < targetTrades; c++) {
+          const cand = candidates[c];
+          if (cand.idx <= nextFreeBar) continue;
+          const remainingEligible = candidates.length - c;
+          const need = targetTrades - picked;
+          const pTake = Math.min(0.95, need / Math.max(1, remainingEligible));
+          if (rng() < pTake) {
+            sumR += cand.netR;
+            picked++;
+            nextFreeBar = cand.exitIdx;
+          }
+        }
+        totals[s] = sumR;
+        if (sumR >= botQuant.totalR) geCount++;
+      }
+
+      totals.sort();
+      const pValue = Number(((geCount + 1) / (REGIME_SAMPLES + 1)).toFixed(4));
+      regimeTimingNull = {
+        samples: REGIME_SAMPLES,
+        seed: REGIME_SEED,
+        botTotalR: botQuant.totalR,
+        randomMedianR: Number(totals[Math.floor(REGIME_SAMPLES * 0.5)].toFixed(2)),
+        randomP05R: Number(totals[Math.floor(REGIME_SAMPLES * 0.05)].toFixed(2)),
+        randomP95R: Number(totals[Math.floor(REGIME_SAMPLES * 0.95)].toFixed(2)),
+        pValue,
+        verdict: pValue < 0.05 ? 'SIGNIFICANT' : pValue < 0.15 ? 'BORDERLINE' : 'NOISE',
+      };
+    }
+  }
+
   const startPrice = h4Bars[startIdx].open;
   const endPrice = h4Bars[h4Bars.length - 1].close;
   const buyAndHoldPct = startPrice > 0 ? Number((((endPrice - startPrice) / startPrice) * 100).toFixed(2)) : 0;
@@ -496,6 +621,7 @@ export function runBtcHistoricalReplay(
     totalTrades: trades.length,
     botQuant,
     shadowMonteCarlo,
+    regimeTimingNull,
     walletSummary: {
       initialTotalThb,
       finalVaultThb: Number(vault.toFixed(2)),
@@ -512,9 +638,9 @@ export function runBtcHistoricalReplay(
       exit: `2.0x Wilder ATR(14) initial SL ratcheted via closed ${tfLabel} Donchian 10 channel; gap-open honored`,
       cost: `${(costRate * 100).toFixed(2)}% round-trip (${opts.costModel})`,
       knownLimitations: [
-        '8h perpetual funding rate is not modelled',
-        'No partial fills, liquidation engine, or API latency modelled',
-        'Historical replay verifies strategy mechanics — validate with 2+ weeks live Paper Forward-Test',
+        'All replay results are in-sample simulations; 8h perpetual funding rate, stop slippage, and lot/min-notional filters are excluded here',
+        'Top-5 trades typically contribute more than total net R (tail concentration)',
+        'Use pre-registered forward-testing (FORWARD_TEST.md, >=50-100 live trades) rather than short 14-day snapshots',
       ],
     },
     equityCurve,

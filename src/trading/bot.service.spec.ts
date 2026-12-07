@@ -123,6 +123,7 @@ function createHarness(
     ensureAccount: jest.fn(async () => account),
     openBotPosition: jest.fn(async (p) => ({ id: 'pos-1', ...p })),
     ratchetTrailingStops: jest.fn(async () => 0),
+    reconcileMissedStops: jest.fn(async () => 0),
     sendDailySummary: jest.fn(async () => opts.sendSummaryResult ?? { ok: true }),
   } as unknown as TradingService;
 
@@ -355,5 +356,19 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     await hOk.bot.refreshAndEvaluate();
     expect(hOk.trading.sendDailySummary).toHaveBeenCalledTimes(1);
     expect(hOk.keys.has('btcqt:daily-summary:2026-12-04')).toBe(true);
+  });
+
+  it('guards daily summary in-memory so Redis outage in strict mode cannot spam 180x/night (E-M3)', async () => {
+    jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 4, 14, 30, 0));
+    const hStrictDown = createHarness({
+      acquireOnceResult: false, // simulates STRICT_REDIS_LOCKS=true when Redis is down
+      sendSummaryResult: { ok: true },
+    });
+    (hStrictDown.redis.hasKey as jest.Mock).mockResolvedValue(false);
+
+    await hStrictDown.bot.refreshAndEvaluate();
+    await hStrictDown.bot.refreshAndEvaluate();
+    await hStrictDown.bot.refreshAndEvaluate();
+    expect(hStrictDown.trading.sendDailySummary).toHaveBeenCalledTimes(1);
   });
 });

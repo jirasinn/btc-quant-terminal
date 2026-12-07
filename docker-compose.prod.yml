@@ -103,16 +103,6 @@ services:
       redis:
         condition: service_healthy
 
-  # Free HTTPS tunnel for LINE Webhook (/webhook ONLY on :8080).
-  # Internal /api/notify (:8081) is NEVER exposed publicly.
-  cloudflared:
-    image: cloudflare/cloudflared:2026.11.2
-    restart: unless-stopped
-    logging: *default-logging
-    command: ["tunnel", "--no-autoupdate", "--url", "http://line-bot:8080"]
-    depends_on:
-      - line-bot
-
   # Private Click-to-Manage Web Dashboard for Docker (open http://<tailscale-ip>:9000)
   portainer:
     image: portainer/portainer-ce:2.21.5-alpine

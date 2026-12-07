@@ -266,7 +266,7 @@
         <div class="card-head">
           <div>
             <span class="eyebrow">FORWARD-TEST TRACKER</span>
-            <h2>ผล Demo จริง (เป้าหมาย 14 วัน)</h2>
+            <h2>ผล Demo จริง (เป้าระยะยาว ≥ 50 ไม้)</h2>
             <p id="demoProgressText" class="hint">กำลังโหลดข้อมูล...</p>
           </div>
           <span id="ledgerAuditBadge" class="pill pill-good mono">✅ สมดุล ฿0.0000</span>
@@ -278,8 +278,8 @@
         </div>
         <div class="progress-block">
           <div class="progress-head">
-            <span>ความคืบหน้าเวลาเดินบอท Demo</span>
-            <strong id="demoDaysLabel" class="mono">0 / 14 วัน</strong>
+            <span>ความคืบหน้าจำนวนไม้จริง (ดูเกณฑ์เต็มใน FORWARD_TEST.md)</span>
+            <strong id="demoDaysLabel" class="mono">0 / 50 ไม้</strong>
           </div>
           <div class="progress-track"><div id="demoBar" class="progress-fill" style="width:0%"></div></div>
         </div>
@@ -292,7 +292,7 @@
           <div class="kpi-box"><span class="kpi-label">อัตราชนะ (Win Rate)</span><strong id="jWr" class="kpi-val mono">0%</strong><span class="kpi-sub">ปกติ 30–40%</span></div>
           <div class="kpi-box"><span class="kpi-label">Profit Factor</span><strong id="jPf" class="kpi-val mono">—</strong><span class="kpi-sub">&gt; 1.3 ดี</span></div>
           <div class="kpi-box"><span class="kpi-label">Max Drawdown</span><strong id="jDd" class="kpi-val mono">0.00R</strong><span class="kpi-sub">ยิ่งต่ำยิ่งนิ่ง</span></div>
-          <div class="kpi-box"><span class="kpi-label">Shadow (สวนทาง)</span><strong id="jShadowR" class="kpi-val mono">0.00R</strong><span id="jShadowSub" class="kpi-sub">บอทต้องสูงกว่า</span></div>
+          <div class="kpi-box"><span class="kpi-label">Shadow (สวนทาง)</span><strong id="jShadowR" class="kpi-val mono">0.00R</strong><span id="jShadowSub" class="kpi-sub">เทียบทิศตรงข้าม</span></div>
         </div>
       </div>
 
@@ -339,7 +339,7 @@
             <select id="replayDays" class="compact-select" style="flex:1">
               <option value="90">ย้อนหลัง 90 วัน (3 เดือน)</option>
               <option value="180" selected>ย้อนหลัง 180 วัน (6 เดือน)</option>
-              <option value="365">ย้อนหลัง 365 วัน (1 ปี · เฉพาะโหมด 4 ชม.)</option>
+              <option value="365">ย้อนหลัง 365 วัน (1 ปี · ตัวอย่างสั้น ยังไม่พอยืนยันสถิติ)</option>
             </select>
             <button id="runReplayBtn" class="btn btn-primary btn-sm">▶ รันทดสอบ</button>
           </div>
@@ -383,8 +383,8 @@
           <div class="field">
             <span>ความเร็วรอบเทรด</span>
             <select id="cfgStrategyTf">
-              <option value="4h">🛡️ 4 ชม. นิ่ง (~4 ไม้/เดือน · พิสูจน์ 3 ปี DD ต่ำ)</option>
-              <option value="1h">⚡ 1 ชม. เร็ว (~13 ไม้/เดือน · แกว่งแรงกว่า)</option>
+              <option value="4h">🛡️ 4 ชม. นิ่ง (~3.6 ไม้/เดือน)</option>
+              <option value="1h">⚡ 1 ชม. (Experimental — งานวิจัยไม่ผ่าน)</option>
             </select>
           </div>
           <div class="field">
@@ -407,7 +407,7 @@
             <div class="field"><span>ตัดกำไร (%)</span><input id="cfgSkimPct" type="number" step="1" min="1" max="50" /></div>
             <div class="field"><span>เบรก DD (%)</span><input id="cfgMaxDd" type="number" step="1" min="3" max="50" /></div>
           </div>
-          <p class="hint">แผน ฿5,000 แนะนำ: โหมด <b>4 ชม.</b> · เสี่ยง <b>2%</b> · ตัดกำไร <b>5%</b> · เบรก <b>18–25%</b></p>
+          <p class="hint">ขั้นต่ำกระดานจริง: <b>Binance Futures</b> (`0.001 BTC / $50`) @ 2% ควรมี Bot <b>≥ ฿10,000</b> · <b>Binance Spot</b> (`$5`) เล่น <b>฿3,000–฿5,000</b> ได้ (ขาขึ้นอย่างเดียว)</p>
           <button id="saveBotCfgBtn" class="btn btn-primary btn-sm">บันทึกการตั้งค่าบอท</button>
         </div>
 
@@ -487,8 +487,8 @@
               <tr><td data-label="คำศัพท์"><b>Safe Vault</b></td><td data-label="แปลเป็นภาษาคน">ตู้เซฟเก็บกำไรที่ตัดออกมาแล้ว บอทห้ามแตะ</td><td data-label="แบบไหนดี?">ค่อยๆ โตขึ้นเรื่อยๆ</td></tr>
               <tr><td data-label="คำศัพท์"><b>Drawdown (DD)</b></td><td data-label="แปลเป็นภาษาคน">ยอดลดลงจากจุดสูงสุดที่เคยทำได้</td><td data-label="แบบไหนดี?">ต่ำกว่า 18% คือนิ่ง</td></tr>
               <tr><td data-label="คำศัพท์"><b>Donchian 20 / 10</b></td><td data-label="แปลเป็นภาษาคน">กรอบเข้า (20 แท่ง) / จุดเลื่อนออก (10 แท่ง)</td><td data-label="แบบไหนดี?">เส้นส้มเข้า · เส้นฟ้าออก</td></tr>
-              <tr><td data-label="คำศัพท์"><b>Shadow Trade</b></td><td data-label="แปลเป็นภาษาคน">ไม้ที่ระบบแอบเปิดสวนทางบอทไว้เทียบ</td><td data-label="แบบไหนดี?">Bot R สูงกว่า Shadow = มีแต้มต่อ</td></tr>
-              <tr><td data-label="คำศัพท์"><b>p-value</b></td><td data-label="แปลเป็นภาษาคน">โอกาสที่ผลกำไรเกิดจากการฟลุ๊ก (สุ่ม 10,000 รอบ)</td><td data-label="แบบไหนดี?">น้อยกว่า `0.05` เชื่อถือได้</td></tr>
+              <tr><td data-label="คำศัพท์"><b>Shadow Trade</b></td><td data-label="แปลเป็นภาษาคน">ไม้จำลองเปิดสวนทางบอทไว้ดูเปรียบเทียบในเวลานั้น</td><td data-label="แบบไหนดี?">ข้อมูลอ้างอิงเพิ่ม (ไม่ใช่บทพิสูจน์)</td></tr>
+              <tr><td data-label="คำศัพท์"><b>p-value (Regime Timing)</b></td><td data-label="แปลเป็นภาษาคน">ค่าเทียบว่าถ้าเข้ามั่วๆ ในเทรนด์เดียวกัน 2,000 รอบ จะได้ ≥ ของจริงกี่เปอร์เซ็นต์ (in-sample)</td><td data-label="แบบไหนดี?">ต้องต่ำกว่า 0.05 หลังหักจำนวนครั้งที่ลอง</td></tr>
             </tbody>
           </table>
         </div>

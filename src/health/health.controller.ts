@@ -36,14 +36,16 @@ export class HealthController {
     const lastTickAgeSec = this.market.getLastTickAgeSec();
     const feedOk = !streamEnabled || uptimeSec < 60 || wsHealthy;
     const healthy = dbOk && feedOk;
+    const status = !dbOk ? 'down' : !feedOk ? 'degraded' : wsHealthy || !streamEnabled ? 'ok' : 'warming';
 
     return res.status(healthy ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).json({
-      status: healthy ? (wsHealthy || !streamEnabled ? 'ok' : 'warming') : 'down',
+      status,
       uptimeSec,
       database: dbOk ? 'up' : 'down',
       redis: redisMode,
       marketWs: wsConnected ? (wsHealthy ? 'connected' : 'stale') : 'disconnected',
       lastTickAgeSec,
+      fxStale: this.market.isFxStale(),
       timestamp: new Date().toISOString(),
     });
   }

@@ -19,6 +19,7 @@ import {
 } from './indicators';
 
 export const BTC_TICK_EVENT = 'btc.tick';
+export const BTC_WS_RECONNECTED_EVENT = 'btc.ws.reconnected';
 
 export interface BtcTick {
   symbol: string;
@@ -87,7 +88,9 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   private shuttingDown = false;
   private reconnectAttempt = 0;
   private connected = false;
-  private lastMessageAt = 0;
+  private hasConnectedOnce = false;
+  private lastDataAt = 0;
+  private lastPongAt = 0;
 
   private usdThb = '33.90';
   private fxUpdatedAt: string | null = null;
@@ -137,16 +140,60 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     return this.fxUpdatedAt;
   }
 
+  isFxStale(maxAgeMs = 24 * 3600_000): boolean {
+    if (!this.fxUpdatedAt) return true;
+    const ts = Date.parse(this.fxUpdatedAt);
+    return !Number.isFinite(ts) || Date.now() - ts > maxAgeMs;
+  }
+
   isConnected(): boolean {
     return this.connected;
   }
 
   isFeedHealthy(maxStaleMs = 60_000): boolean {
-    return this.connected && this.lastMessageAt > 0 && Date.now() - this.lastMessageAt <= maxStaleMs;
+    return this.connected && this.lastDataAt > 0 && Date.now() - this.lastDataAt <= maxStaleMs;
   }
 
   getLastTickAgeSec(): number | null {
-    return this.lastMessageAt > 0 ? Math.floor((Date.now() - this.lastMessageAt) / 1000) : null;
+    return this.lastDataAt > 0 ? Math.floor((Date.now() - this.lastDataAt) / 1000) : null;
+  }
+
+  /**
+   * Fetches 1m candles starting from `startTimeMs` for downtime/restart stop-loss reconciliation.
+   */
+  async get1mKlinesSince(startTimeMs: number, limit = 1000): Promise<CandleBar[]> {
+    const safeLimit = Math.min(Math.max(limit, 10), 1000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const qs = new URLSearchParams({
+        symbol: PRIMARY_SYMBOL,
+        interval: '1m',
+        startTime: String(Math.max(0, Math.floor(startTimeMs))),
+        limit: String(safeLimit),
+      });
+      const res = await fetch(`https://api.binance.com/api/v3/klines?${qs.toString()}`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        this.logger.warn(`get1mKlinesSince HTTP ${res.status}`);
+        return [];
+      }
+      const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
+      return raw.map((k) => ({
+        time: Math.floor(k[0] / 1000),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5]),
+      }));
+    } catch (err) {
+      this.logger.warn(`get1mKlinesSince failed: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async getChartData(interval: SupportedInterval = '4h', limit = 160): Promise<ChartDataPayload> {
@@ -353,10 +400,14 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  handleWsPong(): void {
+    this.lastPongAt = Date.now();
+  }
+
   private checkWsHealth(): void {
     if (this.shuttingDown || !this.ws) return;
     if (this.ws.readyState === WebSocket.OPEN) {
-      if (this.lastMessageAt > 0 && Date.now() - this.lastMessageAt > 45_000) {
+      if (this.lastDataAt > 0 && Date.now() - this.lastDataAt > 45_000) {
         this.logger.warn('BTC WS stale >45s — terminating to reconnect');
         this.ws.terminate();
         return;
@@ -379,18 +430,22 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     this.ws = ws;
 
     ws.on('open', () => {
+      const reconnected = this.hasConnectedOnce;
+      this.hasConnectedOnce = true;
       this.connected = true;
-      this.lastMessageAt = Date.now();
+      this.lastDataAt = Date.now();
       this.reconnectAttempt = 0;
       this.logger.log('BTC live WebSocket connected');
+      if (reconnected) {
+        this.events.emit(BTC_WS_RECONNECTED_EVENT);
+      }
     });
 
     ws.on('pong', () => {
-      this.lastMessageAt = Date.now();
+      this.handleWsPong();
     });
 
     ws.on('message', (raw: WebSocket.RawData) => {
-      this.lastMessageAt = Date.now();
       try {
         const frame = JSON.parse(raw.toString()) as BinanceCombinedFrame;
         const stream = frame.stream ?? '';
@@ -400,6 +455,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
         if (stream.endsWith('@bookTicker')) {
           const bk = payload as BinanceBookTicker;
           if (bk.b && bk.a) {
+            this.lastDataAt = Date.now();
             this.bestBid = bk.b;
             this.bestAsk = bk.a;
             if (this.latestTick) {
@@ -422,6 +478,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
 
         const d = payload as BinanceMiniTicker;
         if (!d?.c) return;
+        this.lastDataAt = Date.now();
         const open = new Decimal(d.o || '0');
         const close = new Decimal(d.c);
         const pct = open.gt(0) ? close.minus(open).div(open).mul(100).toFixed(2) : '0.00';

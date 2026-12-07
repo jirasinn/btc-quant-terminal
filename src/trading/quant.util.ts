@@ -15,6 +15,52 @@ export const COST_MODEL_ROUND_TRIP_RATE: Record<CostModel, number> = {
   BINANCE_SPOT: 0.002, // 0.20% round-trip (0.10% each side: standard Spot taker)
 };
 
+export const VENUE_ORDER_FILTERS: Record<
+  CostModel,
+  { stepSize: number; minQty: number; minNotionalUsd: number; precision: number }
+> = {
+  BINANCE_PERP: { stepSize: 0.001, minQty: 0.001, minNotionalUsd: 50, precision: 3 },
+  BINANCE_SPOT: { stepSize: 0.00001, minQty: 0.00001, minNotionalUsd: 5, precision: 5 },
+};
+
+export interface VenueFilterResult {
+  executable: boolean;
+  qty: Decimal;
+  notionalUsd: Decimal;
+  reasonTh?: string;
+}
+
+/**
+ * Floors BTC quantity down to exchange stepSize and verifies minQty & MIN_NOTIONAL.
+ * Never rounds up (prevents hidden risk blowup on micro bankrolls).
+ */
+export function applyVenueOrderFilters(
+  rawQtyBtc: Decimal,
+  entryPriceUsd: Decimal,
+  costModel: CostModel,
+): VenueFilterResult {
+  const filter = VENUE_ORDER_FILTERS[costModel] ?? VENUE_ORDER_FILTERS.BINANCE_PERP;
+  const zero = new Decimal(0);
+  if (rawQtyBtc.lte(0) || entryPriceUsd.lte(0)) {
+    return { executable: false, qty: zero, notionalUsd: zero, reasonTh: 'ขนาดไม้เป็นศูนย์' };
+  }
+
+  const step = new Decimal(filter.stepSize);
+  const qty = rawQtyBtc.div(step).toDecimalPlaces(0, Decimal.ROUND_DOWN).mul(step);
+  const notionalUsd = qty.mul(entryPriceUsd);
+
+  if (qty.lt(filter.minQty) || notionalUsd.lt(filter.minNotionalUsd)) {
+    return {
+      executable: false,
+      qty: zero,
+      notionalUsd,
+      reasonTh: `ขนาดไม้หลังปัดลง (${qty.toFixed(filter.precision)} BTC ≈ $${notionalUsd.toFixed(2)}) ต่ำกว่าขั้นต่ำ ${costModel} (${filter.minQty} BTC / $${filter.minNotionalUsd}) — ข้ามเพื่อคุมความเสี่ยง`,
+    };
+  }
+
+  return { executable: true, qty, notionalUsd };
+}
+
 export interface D1MacroState {
   regime: 'BULL' | 'BEAR' | 'INSUFFICIENT_DATA';
   lastClosedClose: number | null;
@@ -58,6 +104,8 @@ export interface QuantStatsSummary {
   maxWinStreak: number;
   maxLossStreak: number;
   avgCostR: number;
+  mtmMaxDrawdownR: number;
+  totalRWithoutTop5: number;
 }
 
 /**
@@ -327,6 +375,8 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
       maxWinStreak: 0,
       maxLossStreak: 0,
       avgCostR: 0,
+      mtmMaxDrawdownR: 0,
+      totalRWithoutTop5: 0,
     };
   }
 
@@ -363,6 +413,8 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
 
   const avgCostR =
     costRs.length > 0 ? costRs.reduce((a, b) => a + b, 0) / costRs.length : 0;
+  const sortedDesc = [...rMultiples].sort((a, b) => b - a);
+  const totalRWithoutTop5 = sortedDesc.slice(5).reduce((a, b) => a + b, 0);
 
   return {
     totalTrades,
@@ -379,5 +431,7 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
     maxWinStreak,
     maxLossStreak,
     avgCostR: Number(avgCostR.toFixed(3)),
+    mtmMaxDrawdownR: Number(maxDdR.toFixed(2)),
+    totalRWithoutTop5: Number(totalRWithoutTop5.toFixed(2)),
   };
 }

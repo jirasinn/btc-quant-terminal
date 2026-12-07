@@ -1,0 +1,199 @@
+{
+  "generatedAt": "2026-12-07T07:39:12.775Z",
+  "reproduceCommand": "node research/oos-validate.mjs",
+  "frozenRule": "H4 Donchian(20/10) + D1 EMA(50) Macro + 2.0*ATR(14) SL (ZERO tuning)",
+  "windows": {
+    "inSample": {
+      "start": "2023-12-15T00:00:00.000Z",
+      "end": "2026-12-04T20:00:00.000Z",
+      "calendar2026BtcPct": -39.7,
+      "trailing365dBtcPct": -42.6
+    },
+    "oos2019_2023": {
+      "start": "2019-01-01T00:00:00.000Z",
+      "end": "2023-11-30T23:59:59.000Z"
+    }
+  },
+  "checksums": {
+    "btcusdt_4h_3y": "36de94938a8560ab",
+    "btcusdt_4h_2019_2023": "040b9c3baba0e896",
+    "btcusdt_perp_4h_3y": "5f1ab9a73c537dde",
+    "ethusdt_4h_3y": "b89ecb5427e1bfaf",
+    "solusdt_4h_3y": "5cf918ecfc569985"
+  },
+  "inSample_BTC_010pct": {
+    "barsEvaluated": 6512,
+    "trades": 131,
+    "wins": 41,
+    "winRatePct": 31.3,
+    "totalR": 40.07,
+    "totalRWithoutTop5": -6.83,
+    "expectancyR": 0.306,
+    "profitFactor": 1.64,
+    "maxDdClosedR": 7.78,
+    "maxDdMtmR": 12.83,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -7.92,
+      96.07
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.1029,
+      "medianR": 21.61,
+      "p95R": 44.97
+    },
+    "byYearR": {
+      "2023": 0.19,
+      "2024": 18.5,
+      "2025": 5.71,
+      "2026": 15.67
+    }
+  },
+  "inSample_BTC_020pct_stopSlip": {
+    "barsEvaluated": 6512,
+    "trades": 131,
+    "wins": 41,
+    "winRatePct": 31.3,
+    "totalR": 32.01,
+    "totalRWithoutTop5": -14.47,
+    "expectancyR": 0.244,
+    "profitFactor": 1.47,
+    "maxDdClosedR": 8.96,
+    "maxDdMtmR": 14.51,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -15.77,
+      87.82
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.1384,
+      "medianR": 16.44,
+      "p95R": 39.71
+    },
+    "byYearR": {
+      "2023": 0.14,
+      "2024": 16.08,
+      "2025": 2.75,
+      "2026": 13.01
+    }
+  },
+  "inSample_BTC_Perp_RealFunding": {
+    "barsEvaluated": 6516,
+    "trades": 130,
+    "wins": 39,
+    "winRatePct": 30,
+    "totalR": 30.94,
+    "totalRWithoutTop5": -11.5,
+    "expectancyR": 0.238,
+    "profitFactor": 1.48,
+    "maxDdClosedR": 8.13,
+    "maxDdMtmR": 14.75,
+    "fundingCostR": 1.53,
+    "fundingIntervals": 1120,
+    "bootTotalR95CI": [
+      -15.26,
+      84.38
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.2974,
+      "medianR": 23.52,
+      "p95R": 46.28
+    },
+    "byYearR": {
+      "2023": 0.09,
+      "2024": 14.47,
+      "2025": 3.86,
+      "2026": 12.51
+    }
+  },
+  "oos_BTC_2019_2023": {
+    "barsEvaluated": 10765,
+    "trades": 220,
+    "wins": 75,
+    "winRatePct": 34.1,
+    "totalR": 89.88,
+    "totalRWithoutTop5": 14.52,
+    "expectancyR": 0.409,
+    "profitFactor": 1.79,
+    "maxDdClosedR": 10.36,
+    "maxDdMtmR": 14.33,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      12.9,
+      177.13
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.025,
+      "medianR": 47.22,
+      "p95R": 84.23
+    },
+    "byYearR": {
+      "2019": 34.6,
+      "2020": 26.08,
+      "2021": 6.31,
+      "2022": -3.06,
+      "2023": 25.97
+    }
+  },
+  "oos_ETH_3Y": {
+    "barsEvaluated": 6516,
+    "trades": 144,
+    "wins": 40,
+    "winRatePct": 27.8,
+    "totalR": 17.64,
+    "totalRWithoutTop5": -23.94,
+    "expectancyR": 0.122,
+    "profitFactor": 1.23,
+    "maxDdClosedR": 13.63,
+    "maxDdMtmR": 17.33,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -27.38,
+      75.77
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.6862,
+      "medianR": 25.16,
+      "p95R": 49.67
+    },
+    "byYearR": {
+      "2023": -1.09,
+      "2024": -1.38,
+      "2025": 9.77,
+      "2026": 10.33
+    }
+  },
+  "oos_SOL_3Y": {
+    "barsEvaluated": 6516,
+    "trades": 152,
+    "wins": 46,
+    "winRatePct": 30.3,
+    "totalR": 19.71,
+    "totalRWithoutTop5": -17.98,
+    "expectancyR": 0.13,
+    "profitFactor": 1.27,
+    "maxDdClosedR": 8.67,
+    "maxDdMtmR": 12.34,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -22.95,
+      70.12
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.2589,
+      "medianR": 10.83,
+      "p95R": 32.85
+    },
+    "byYearR": {
+      "2023": 5.26,
+      "2024": 1.79,
+      "2025": -1.53,
+      "2026": 14.21
+    }
+  }
+}

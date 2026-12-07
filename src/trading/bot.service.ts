@@ -8,7 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { Side } from '@prisma/client';
-import { BTC_TICK_EVENT, BtcTick, MarketService } from '../market/market.service';
+import { BTC_TICK_EVENT, BTC_WS_RECONNECTED_EVENT, BtcTick, MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { SimulateSignalDto } from './dto/trading.dto';
@@ -70,6 +70,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
   private lastProcessedBarTime: number | null = null;
   private skippedStaleSignalOnBoot = false;
+  private dailySummarySentDate: string | null = null;
+  private dailySummaryRetryUntil = 0;
   private readonly logs: BotDecisionLog[] = [];
 
   constructor(
@@ -88,11 +90,17 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     this.pushLog(
       'SYSTEM',
       'INFO',
-      'เริ่มระบบบอท BTC Turtle (1H/4H) + D1 EMA50 อัตโนมัติ',
+      'เริ่มระบบบอท BTC Turtle (H4 + D1 EMA50 · 1H Experimental) อัตโนมัติ',
       'BTC Turtle + D1 Macro engine started',
     );
+    void this.trading.reconcileMissedStops();
     void this.refreshAndEvaluate();
     this.refreshTimer = setInterval(() => void this.refreshAndEvaluate(), 60_000);
+  }
+
+  @OnEvent(BTC_WS_RECONNECTED_EVENT)
+  handleWsReconnected(): void {
+    void this.trading.reconcileMissedStops();
   }
 
   onModuleDestroy(): void {
@@ -142,13 +150,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     if (bkkNow.getUTCHours() < 21) return;
 
     const bkkDateKey = bkkNow.toISOString().slice(0, 10);
-    const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
-    if (await this.redis.hasKey(doneKey)) return;
+    if (this.dailySummarySentDate === bkkDateKey) return;
+    if (Date.now() < this.dailySummaryRetryUntil) return;
+    if (await this.redis.hasKey(`${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`)) {
+      this.dailySummarySentDate = bkkDateKey;
+      return;
+    }
     if (await this.redis.hasKey(DAILY_SUMMARY_RETRY_KEY)) return;
 
     const account = await this.trading.ensureAccount();
     if (!account.notifyDailySummary) return;
 
+    // In-memory claim before send prevents 180x/night spam when Redis fails closed under STRICT_REDIS_LOCKS
+    this.dailySummarySentDate = bkkDateKey;
+    const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
     const res = await this.trading.sendDailySummary(false);
     if (res.ok) {
       await this.redis.acquireOnceKey(doneKey, 36 * 3600);
@@ -159,6 +174,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         `Sent daily summary for ${bkkDateKey}`,
       );
     } else if (!res.skipped) {
+      this.dailySummarySentDate = null;
+      this.dailySummaryRetryUntil = Date.now() + 300_000;
       await this.redis.acquireOnceKey(DAILY_SUMMARY_RETRY_KEY, 300);
     }
   }
@@ -180,7 +197,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         this.pushLog(
           'SYSTEM',
           'INFO',
-          `สลับโหมดบอทเป็น ${tf === '1h' ? '⚡ 1 ชม. เร็ว (~13 ไม้/เดือน)' : '🛡️ 4 ชม. นิ่ง (~4 ไม้/เดือน)'} เรียบร้อย`,
+          `สลับโหมดบอทเป็น ${tf === '1h' ? '⚡ 1 ชม. (Experimental — งานวิจัยไม่ผ่าน)' : '🛡️ 4 ชม. นิ่ง (~3.6 ไม้/เดือน)'} เรียบร้อย`,
           `Switched active strategy timeframe to ${tf}`,
         );
       }
@@ -379,7 +396,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   async runHistoricalReplay(days = 180): Promise<BtcReplayResult> {
     const account = await this.trading.ensureAccount();
     const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
-    const safeDays = Math.min(Math.max(days, 30), tf === '1h' ? 180 : 365);
+    const safeDays = Math.min(Math.max(days, 30), 365);
 
     const [bars, d1Bars] = await Promise.all([
       this.market.getHistoricalBars(tf, safeDays),

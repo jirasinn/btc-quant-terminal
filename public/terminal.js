@@ -370,7 +370,7 @@
     if (a.circuitBreakerReason) $('cbReason').textContent = a.circuitBreakerReason;
 
     if ($('heroTfBadge')) {
-      $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. เร็ว' : '🛡️ 4 ชม. นิ่ง';
+      $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. (Experimental)' : '🛡️ 4 ชม. นิ่ง';
       $('heroTfBadge').className = `pill mono ${a.strategyTimeframe === '1h' ? 'pill-amber' : ''}`;
     }
     if ($('heroSkimBadge')) {
@@ -407,9 +407,9 @@
       const lockBadge = p.trailLocked ? '<span class="pill pill-good">🔒 ล็อกกำไร</span>' : '';
       const safeId = escHtml(p.id);
       const actions = p.isSimulated
-        ? `<button class="btn btn-good btn-xs" onclick="window.__simOut('${safeId}','TRAILING_EXIT')">ปิด +2.5R</button>
-           <button class="btn btn-danger-outline btn-xs" onclick="window.__simOut('${safeId}','STOP_LOSS')">ชน SL (-1R)</button>`
-        : `<button class="btn btn-outline btn-xs" onclick="window.__closePos('${safeId}')">ปิดไม้ด้วยมือ</button>`;
+        ? `<button class="btn btn-good btn-xs" data-action="sim" data-id="${safeId}" data-outcome="TRAILING_EXIT">ปิด +2.5R</button>
+           <button class="btn btn-danger-outline btn-xs" data-action="sim" data-id="${safeId}" data-outcome="STOP_LOSS">ชน SL (-1R)</button>`
+        : `<button class="btn btn-outline btn-xs" data-action="close" data-id="${safeId}">ปิดไม้ด้วยมือ</button>`;
 
       return `<div class="pos-item">
         <div class="pos-top">
@@ -460,6 +460,17 @@
       await refreshAll();
     } catch (e) { showToast(e.message); }
   };
+
+  // Delegated position action handler (avoids inline onclick string interpolation)
+  $('openPositionsList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const action = btn.dataset.action;
+    const id = btn.dataset.id;
+    if (!id) return;
+    if (action === 'close') void window.__closePos(id);
+    else if (action === 'sim') void window.__simOut(id, btn.dataset.outcome);
+  });
 
   // ---------- Bot Status ----------
   async function loadBotStatus() {
@@ -545,15 +556,16 @@
     const j = await api(`/api/trading/journal?mode=${mode}`);
     const fp = j.forwardTestProgress;
     $('navTradeCount').textContent = String(fp.liveClosedTrades);
+    const fwdDaysText = `${fp.daysRunning} วัน (${fp.liveClosedTrades} / 50 ไม้เป้าหมาย)`;
     $('demoProgressText').textContent =
-      `เริ่ม ${fmtTime(fp.startedAt)} · ปิดไม้ Demo จริงไปแล้ว ${fp.liveClosedTrades} ไม้`;
-    $('demoDaysLabel').textContent = `${fp.daysRunning} / ${fp.targetDays} วัน`;
-    $('demoBar').style.width = `${Math.min(100, (fp.daysRunning / fp.targetDays) * 100)}%`;
+      `เริ่ม ${fmtTime(fp.startedAt)} · เดินระบบแล้ว ${fp.daysRunning} วัน · ปิดไม้ Demo จริง ${fp.liveClosedTrades} ไม้`;
+    $('demoDaysLabel').textContent = fwdDaysText;
+    $('demoBar').style.width = `${Math.min(100, (fp.liveClosedTrades / 50) * 100)}%`;
 
     $('demoAdvice').textContent =
-      fp.daysRunning < 14
-        ? '💡 ปล่อยให้ VPS รันเก็บผลต่อเนื่องครบอย่างน้อย 14 วัน แล้วค่อยมาวิเคราะห์ผลจริงร่วมกันครับ'
-        : '✅ ครบ 14 วันแล้ว! พร้อมนำผลไปประเมินเทียบกับ Shadow Trade และ Replay';
+      fp.liveClosedTrades < 50
+        ? '💡 ที่ความถี่ ~3.6 ไม้/เดือน ต้องเก็บตัวอย่าง ≥ 50–100 ไม้ (~1–2 ปี) ตามเกณฑ์ FORWARD_TEST.md จึงจะประเมินจริงได้'
+        : '✅ ครบ ≥ 50 ไม้ตามเกณฑ์ pre-registered แล้ว! พร้อมตรวจเทียบกับเกณฑ์ใน FORWARD_TEST.md';
 
     const la = j.ledgerAudit;
     const badge = $('ledgerAuditBadge');
@@ -621,23 +633,26 @@
     btn.textContent = 'กำลังคำนวณ...';
     try {
       const r = await api(`/api/trading/replay?days=${days}`, { method: 'POST' });
-      const mc = r.shadowMonteCarlo;
+      const mc = r.regimeTimingNull || r.shadowMonteCarlo;
       const w = r.walletSummary;
+      const top5Excl = r.botQuant.totalRWithoutTop5 ?? r.botQuant.totalR;
+      const mtmDd = r.botQuant.mtmMaxDrawdownR ?? r.botQuant.maxDrawdownR;
 
       const verdictBox = $('replayVerdict');
       verdictBox.hidden = false;
       const vText =
-        mc.pValue < 0.05
-          ? `✅ ผ่านเกณฑ์สถิติ (p=${mc.pValue}) — บอททำได้ ${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R ดีกว่าสุ่ม 10,000 รอบ (กลาง ${mc.randomMedianR}R)`
-          : `ℹ️ ช่วง ${r.days} วัน (โหมด ${r.timeframe.toUpperCase()} · ${r.totalTrades} ไม้) ได้ p=${mc.pValue} — แนะนำเทียบโหมด 4 ชม. 365 วันด้วย`;
-      verdictBox.innerHTML = `<strong>สรุปผล (${escHtml(r.days)} วัน):</strong> ${escHtml(vText)}`;
+        `ผลย้อนหลัง ${r.days} วัน (in-sample, โหมด ${r.timeframe.toUpperCase()} · ${r.totalTrades} ไม้): ` +
+        `ได้ ${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R (ไม่รวม Top-5 เหลือ ${top5Excl >= 0 ? '+' : ''}${top5Excl}R) · ` +
+        `Regime-Timing Null p=${mc.pValue} (กลาง ${mc.randomMedianR}R, P95 ${mc.randomP95R}R) → ` +
+        `${mc.pValue < 0.05 ? 'ค่าดิบ < 0.05 (ยังต้องตรวจหลังหัก multiple-testing)' : 'NOISE (ยังไม่ต่างจากเข้าแบบสุ่มในเทรนด์เดียวกัน)'}`;
+      verdictBox.innerHTML = `<strong>ผลทดสอบ (In-Sample):</strong> ${escHtml(vText)}`;
 
       $('replaySummary').innerHTML = `
-        <div class="kpi-box"><span class="kpi-label">กำไรบอท (${r.totalTrades} ไม้)</span><strong class="kpi-val mono ${r.botQuant.totalR >= 0 ? 'pos' : 'neg'}">${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R</strong><span class="kpi-sub">PF ${r.botQuant.profitFactor ?? '—'} · WR ${r.botQuant.winRatePct}%</span></div>
-        <div class="kpi-box"><span class="kpi-label">p-value (10,000 รอบ)</span><strong class="kpi-val mono ${mc.pValue < 0.05 ? 'pos' : 'amber'}">${mc.pValue}</strong><span class="kpi-sub">สุ่มกลาง ${mc.randomMedianR}R</span></div>
+        <div class="kpi-box"><span class="kpi-label">กำไรบอท (${r.totalTrades} ไม้)</span><strong class="kpi-val mono ${r.botQuant.totalR >= 0 ? 'pos' : 'neg'}">${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R</strong><span class="kpi-sub">ตัด Top-5 เหลือ ${top5Excl >= 0 ? '+' : ''}${top5Excl}R · WR ${r.botQuant.winRatePct}%</span></div>
+        <div class="kpi-box"><span class="kpi-label">Timing Null p (2,000 รอบ)</span><strong class="kpi-val mono ${mc.pValue < 0.05 ? 'pos' : 'amber'}">${mc.pValue}</strong><span class="kpi-sub">กลาง ${mc.randomMedianR}R (ทิศสุ่ม p=${r.shadowMonteCarlo?.pValue ?? '—'})</span></div>
         <div class="kpi-box"><span class="kpi-label">เงินรวมตอนจบ</span><strong class="kpi-val mono">฿${fmtNum(w.finalTotalThb, 0)}</strong><span class="kpi-sub">${w.netReturnPct >= 0 ? '+' : ''}${w.netReturnPct}%</span></div>
         <div class="kpi-box"><span class="kpi-label">ตัดเก็บเข้าเซฟ</span><strong class="kpi-val mono pos">฿${fmtNum(w.totalSkimmedToVaultThb, 0)}</strong><span class="kpi-sub">${w.skimCount} ครั้ง</span></div>
-        <div class="kpi-box"><span class="kpi-label">ถือ BTC เฉยๆ</span><strong class="kpi-val mono ${r.buyAndHoldPct >= 0 ? 'pos' : 'neg'}">${r.buyAndHoldPct >= 0 ? '+' : ''}${r.buyAndHoldPct}%</strong><span class="kpi-sub">Bot DD ${w.maxBotDrawdownPct}%</span></div>
+        <div class="kpi-box"><span class="kpi-label">MTM MaxDD (R)</span><strong class="kpi-val mono">${mtmDd}R</strong><span class="kpi-sub">Bot DD ${w.maxBotDrawdownPct}% · BTC ${r.buyAndHoldPct >= 0 ? '+' : ''}${r.buyAndHoldPct}%</span></div>
       `;
 
       $('replayMeta').textContent =
