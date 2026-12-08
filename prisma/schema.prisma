@@ -150,11 +150,34 @@ model Position {
   openedAt         DateTime       @default(now()) @map("opened_at")
   closedAt         DateTime?      @map("closed_at")
 
-  account          PaperAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  account          PaperAccount        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  stopEvents       PositionStopEvent[]
 
   @@index([status, symbol])
   @@index([accountId, closedAt(sort: Desc)])
   @@map("positions")
+}
+
+model PositionStopEvent {
+  id                String   @id @default(cuid())
+  positionId        String   @map("position_id")
+  stopLoss          Decimal  @map("stop_loss") @db.Decimal(18, 8)
+  stopClientOrderId String?  @map("stop_client_order_id")
+  effectiveFrom     DateTime @map("effective_from")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  position          Position @relation(fields: [positionId], references: [id], onDelete: Cascade)
+
+  @@index([positionId, effectiveFrom(sort: Asc), createdAt(sort: Asc)])
+  @@map("position_stop_events")
+}
+
+model RuntimeState {
+  key       String   @id
+  at        DateTime
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("runtime_state")
 }
 
 model LedgerEntry {

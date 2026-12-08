@@ -53,6 +53,7 @@ export interface BinanceSpotOrderRaw {
   clientOrderId: string;
   transactTime?: number;
   price?: string;
+  stopPrice?: string;
   origQty: string;
   executedQty: string;
   cummulativeQuoteQty?: string;
@@ -96,6 +97,10 @@ export interface OpenExchangeOrder {
   stopPrice: string;
   status: string;
 }
+
+export type QueryOrderResult =
+  | { kind: 'found'; order: BinanceSpotOrderRaw }
+  | { kind: 'not_found' };
 
 export interface ReconciliationReport {
   mode: ExecutionMode;
@@ -635,8 +640,8 @@ export class ExecutionAdapterService {
     );
   }
 
-  async queryOrderByClientId(symbol: string, clientOrderId: string): Promise<BinanceSpotOrderRaw | null> {
-    if (!this.isExchangeMode()) return null;
+  async queryOrderByClientId(symbol: string, clientOrderId: string): Promise<QueryOrderResult> {
+    if (!this.isExchangeMode()) return { kind: 'not_found' };
     const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
 
     const params = new URLSearchParams({
@@ -652,14 +657,20 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    if (res.status === 404 || res.status === 400) return null;
-    const { json, rawText } = await this.safeReadJson<BinanceSpotOrderRaw>(res);
-    if (!res.ok || !json) {
-      throw new BadRequestException(
-        `Failed to query order ${clientOrderId} (${res.status}): ${rawText.slice(0, 100)}`,
-      );
+    const { json, rawText } = await this.safeReadJson<
+      BinanceSpotOrderRaw & { code?: number; msg?: string }
+    >(res);
+
+    if (res.ok && json) {
+      return { kind: 'found', order: json };
     }
-    return json;
+    if (json?.code === -2013) {
+      return { kind: 'not_found' };
+    }
+
+    throw new BadRequestException(
+      `Failed to query order ${clientOrderId} (${res.status} / code=${json?.code ?? 'non-json'}): ${json?.msg ?? (rawText.slice(0, 100) || 'Failed')}`,
+    );
   }
 
   async getExchangeBalances(): Promise<{ mode: ExecutionMode; balances: ExchangeBalanceEntry[] }> {

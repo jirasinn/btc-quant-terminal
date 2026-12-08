@@ -54,6 +54,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BotService.name);
   private refreshTimer: NodeJS.Timeout | null = null;
   private refreshing = false;
+  private destroyed = false;
 
   private activeTimeframe: '1h' | '4h' | null = null;
   private d1Macro: D1MacroState = {
@@ -102,27 +103,49 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       'เริ่มระบบบอท BTC Turtle (H4 + D1 EMA50 · 1H Experimental) อัตโนมัติ',
       'BTC Turtle + D1 Macro engine started',
     );
-    void this.trading.reconcileMissedStops();
-    if (typeof this.trading.reconcileExchangeState === 'function') {
-      void this.trading
-        .reconcileExchangeState()
-        .catch((err) =>
+    this.trading.markGapPending();
+    void this.trading
+      .runRecoveryCycle()
+      .catch((err) =>
+        this.logger.error(
+          `Boot recovery failed: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      )
+      .finally(() => {
+        if (this.destroyed) return;
+        void this.refreshAndEvaluate().catch((err) =>
           this.logger.warn(
-            `Initial exchange reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+            `Initial refreshAndEvaluate failed: ${err instanceof Error ? err.message : String(err)}`,
           ),
         );
-    }
-    void this.refreshAndEvaluate();
-    this.refreshTimer = setInterval(() => void this.refreshAndEvaluate(), 60_000);
+        this.refreshTimer = setInterval(
+          () =>
+            void this.refreshAndEvaluate().catch((err) =>
+              this.logger.warn(
+                `Periodic refreshAndEvaluate failed: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            ),
+          60_000,
+        );
+      });
   }
 
   @OnEvent(BTC_WS_RECONNECTED_EVENT)
   handleWsReconnected(): void {
-    void this.trading.reconcileMissedStops();
+    this.trading.markGapPending();
+    void this.trading.runRecoveryCycle().catch((err) =>
+      this.logger.error(
+        `WS open/reconnect recovery failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
   }
 
   onModuleDestroy(): void {
-    if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.destroyed = true;
+    if (this.refreshTimer) {
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+    }
   }
 
   private intervalSec(tf: '1h' | '4h'): number {

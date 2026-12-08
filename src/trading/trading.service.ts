@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
   OnModuleInit,
   Optional,
 } from '@nestjs/common';
@@ -33,10 +34,12 @@ import {
   BinanceSpotOrderRaw,
   buildDeterministicClientOrderId,
   checkSpotStopLossMinNotional,
+  computeStopLossLimitPrice,
   evaluateReconciliationDrift,
   ExecutionAdapterService,
   parseBinanceSpotOrderResponse,
   PlaceStopLossRequest,
+  QueryOrderResult,
   ReconciliationReport,
   SpotOrderExecutionResult,
 } from './execution.adapter';
@@ -83,9 +86,19 @@ export interface OpenBotPositionParams {
 export const MONEY_TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
 
 @Injectable()
-export class TradingService implements OnModuleInit {
+export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TradingService.name);
   private evaluating = false;
+  private opsChain: Promise<void> = Promise.resolve();
+  private gapPending = false;
+  private gapGen = 0;
+  private recoveryRunning = false;
+  private rerunRequested = false;
+  private reconcileFailureAlerted = false;
+  private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconcileRetryAttempt = 0;
+  private lastEvaluatedTickAt: Date | null = null;
+  private lastWatermarkFlushMs = 0;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -104,6 +117,54 @@ export class TradingService implements OnModuleInit {
         where: { id: PERSONAL_ACCOUNT_ID },
         data: { costModel: 'BINANCE_SPOT' },
       });
+    }
+  }
+
+  onModuleDestroy(): void {
+    if (this.reconcileRetryTimer) {
+      clearTimeout(this.reconcileRetryTimer);
+      this.reconcileRetryTimer = null;
+    }
+  }
+
+  markGapPending(): void {
+    this.gapPending = true;
+    this.gapGen += 1;
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const startedMs = Date.now();
+    const run = this.opsChain.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        const elapsedMs = Date.now() - startedMs;
+        if (elapsedMs > 60_000) {
+          this.logger.warn(`Serialized operation took ${elapsedMs}ms`);
+        }
+      }
+    });
+    this.opsChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async runRecoveryCycle(): Promise<void> {
+    if (this.recoveryRunning) {
+      this.rerunRequested = true;
+      return;
+    }
+    this.recoveryRunning = true;
+    try {
+      do {
+        this.rerunRequested = false;
+        await this.reconcileMissedStops();
+        await this.reconcileExchangeState();
+      } while (this.rerunRequested);
+    } finally {
+      this.recoveryRunning = false;
     }
   }
 
@@ -746,6 +807,18 @@ export class TradingService implements OnModuleInit {
           },
         });
 
+        const initialSlClientId = buildDeterministicClientOrderId('sl', pos.id, 'SELL');
+        if (pos.stopLoss != null) {
+          await tx.positionStopEvent.create({
+            data: {
+              positionId: pos.id,
+              stopLoss: pos.stopLoss,
+              stopClientOrderId: initialSlClientId,
+              effectiveFrom: pos.openedAt,
+            },
+          });
+        }
+
         if (!isSimulated && marginNeeded.gt(0)) {
           const nextBotFree = botFree.minus(marginNeeded);
           await tx.paperAccount.update({
@@ -866,98 +939,117 @@ export class TradingService implements OnModuleInit {
    * after a new H4 candle closes.
    */
   async ratchetTrailingStops(donchianHigh10: number, donchianLow10: number): Promise<number> {
-    const account = await this.ensureAccount();
-    const openTurtle = await this.prisma.position.findMany({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', rule: 'TURTLE_H4' },
-    });
-
-    let updatedCount = 0;
-    for (const pos of openTurtle) {
-      const next = computeRatchetedTrailingStop(
-        pos.side,
-        pos.stopLoss?.toString() ?? null,
-        pos.entryPrice.toString(),
-        donchianHigh10,
-        donchianLow10,
-      );
-      if (!next.moved) continue;
-
-      const prevSlClientIds = this.getPositionStopOrderClientIds(pos);
-      const justLockedProfit = !pos.trailLocked && next.lockedInProfit;
-      const updated = await this.prisma.position.updateMany({
-        where: { id: pos.id, status: 'OPEN' },
-        data: {
-          stopLoss: new Prisma.Decimal(next.newStopLoss.toFixed(2)),
-          trailLocked: pos.trailLocked || next.lockedInProfit,
-        },
+    return this.runSerialized(async () => {
+      const account = await this.ensureAccount();
+      const openTurtle = await this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', rule: 'TURTLE_H4' },
       });
-      if (updated.count !== 1) continue;
-      updatedCount++;
 
-      if (!pos.isSimulated && pos.side === 'LONG' && this.execution?.isExchangeMode()) {
-        try {
-          await this.cancelPositionStopOrders(pos.symbol, prevSlClientIds);
-          await this.placeStopLossWithRetry({
-            symbol: pos.symbol,
-            quantityBtc: new Decimal(pos.quantity.toString()).toFixed(5),
-            stopPriceUsd: next.newStopLoss.toFixed(2),
-            clientOrderId: buildDeterministicClientOrderId(
-              'tsl',
-              `${pos.id.slice(-10)}_${next.newStopLoss.toFixed(0)}`,
-              'SELL',
-            ),
+      let updatedCount = 0;
+      for (const pos of openTurtle) {
+        const next = computeRatchetedTrailingStop(
+          pos.side,
+          pos.stopLoss?.toString() ?? null,
+          pos.entryPrice.toString(),
+          donchianHigh10,
+          donchianLow10,
+        );
+        if (!next.moved) continue;
+
+        const prevSlClientIds = await this.getPositionStopOrderClientIds(pos);
+        const justLockedProfit = !pos.trailLocked && next.lockedInProfit;
+        const newStopStr = next.newStopLoss.toFixed(2);
+        const newSlClientId = buildDeterministicClientOrderId(
+          'tsl',
+          `${pos.id.slice(-10)}_${new Decimal(newStopStr).toFixed(0)}`,
+          'SELL',
+        );
+        const ratchetAt = new Date();
+
+        const didUpdate = await this.prisma.$transaction(async (tx) => {
+          const updated = await tx.position.updateMany({
+            where: { id: pos.id, status: 'OPEN' },
+            data: {
+              stopLoss: new Prisma.Decimal(newStopStr),
+              trailLocked: pos.trailLocked || next.lockedInProfit,
+            },
           });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.error(`Failed to replace trailing SL on Binance for ${pos.id}: ${msg}`);
-          await this.tripUnprotectedStopBreaker(
-            account,
-            '⚠️ อัปเดต Server-side Trailing SL ไม่สำเร็จ!',
-            `Position ${pos.id} อาจไม่มี SL ค้างบน Binance: ${msg}`,
-            `อัปเดต Trailing SL ไม่สำเร็จสำหรับไม้ ${pos.id}`,
-          );
+          if (updated.count !== 1) return false;
+          await tx.positionStopEvent.create({
+            data: {
+              positionId: pos.id,
+              stopLoss: new Prisma.Decimal(newStopStr),
+              stopClientOrderId: newSlClientId,
+              effectiveFrom: ratchetAt,
+            },
+          });
+          return true;
+        }, MONEY_TX_OPTIONS);
+
+        if (!didUpdate) continue;
+        updatedCount++;
+
+        if (!pos.isSimulated && pos.side === 'LONG' && this.execution?.isExchangeMode()) {
+          try {
+            await this.cancelPositionStopOrders(pos.symbol, prevSlClientIds);
+            await this.placeStopLossWithRetry({
+              symbol: pos.symbol,
+              quantityBtc: new Decimal(pos.quantity.toString()).toFixed(5),
+              stopPriceUsd: newStopStr,
+              clientOrderId: newSlClientId,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.error(`Failed to replace trailing SL on Binance for ${pos.id}: ${msg}`);
+            await this.tripUnprotectedStopBreaker(
+              account,
+              '⚠️ อัปเดต Server-side Trailing SL ไม่สำเร็จ!',
+              `Position ${pos.id} อาจไม่มี SL ค้างบน Binance: ${msg}`,
+              `อัปเดต Trailing SL ไม่สำเร็จสำหรับไม้ ${pos.id}`,
+            );
+          }
+        }
+
+        if (justLockedProfit && account.notifyOnTrailLock) {
+          const simPrefix = pos.isSimulated ? '[SIM] ' : '';
+          void this.dispatchAlert(account, {
+            event: 'TRAIL_LOCKED',
+            title: `${simPrefix}ล็อกกำไร Trailing Stop (${pos.side} BTC)`,
+            description: 'Donchian 10 เลื่อนจุดออกพ้นราคาทุนแล้ว — ไม้นี้ไม่ขาดทุนแน่นอน',
+            color: 'gold',
+            fields: [
+              { name: 'ราคาเข้า', value: `$${Number(pos.entryPrice).toFixed(2)}` },
+              { name: 'Trailing SL ใหม่', value: `$${next.newStopLoss.toFixed(2)}` },
+            ],
+          });
         }
       }
 
-      if (justLockedProfit && account.notifyOnTrailLock) {
-        const simPrefix = pos.isSimulated ? '[SIM] ' : '';
-        void this.dispatchAlert(account, {
-          event: 'TRAIL_LOCKED',
-          title: `${simPrefix}ล็อกกำไร Trailing Stop (${pos.side} BTC)`,
-          description: 'Donchian 10 เลื่อนจุดออกพ้นราคาทุนแล้ว — ไม้นี้ไม่ขาดทุนแน่นอน',
-          color: 'gold',
-          fields: [
-            { name: 'ราคาเข้า', value: `$${Number(pos.entryPrice).toFixed(2)}` },
-            { name: 'Trailing SL ใหม่', value: `$${next.newStopLoss.toFixed(2)}` },
-          ],
-        });
+      // Also ratchet open ShadowTrades with the same Donchian 10 channel
+      const openShadows = await this.prisma.shadowTrade.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+      });
+      for (const sh of openShadows) {
+        const next = computeRatchetedTrailingStop(
+          sh.side,
+          sh.stopLoss.toString(),
+          sh.entryPrice.toString(),
+          donchianHigh10,
+          donchianLow10,
+        );
+        if (next.moved) {
+          await this.prisma.shadowTrade.update({
+            where: { id: sh.id },
+            data: {
+              stopLoss: new Prisma.Decimal(next.newStopLoss.toFixed(2)),
+              trailLocked: sh.trailLocked || next.lockedInProfit,
+            },
+          });
+        }
       }
-    }
 
-    // Also ratchet open ShadowTrades with the same Donchian 10 channel
-    const openShadows = await this.prisma.shadowTrade.findMany({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
+      return updatedCount;
     });
-    for (const sh of openShadows) {
-      const next = computeRatchetedTrailingStop(
-        sh.side,
-        sh.stopLoss.toString(),
-        sh.entryPrice.toString(),
-        donchianHigh10,
-        donchianLow10,
-      );
-      if (next.moved) {
-        await this.prisma.shadowTrade.update({
-          where: { id: sh.id },
-          data: {
-            stopLoss: new Prisma.Decimal(next.newStopLoss.toFixed(2)),
-            trailLocked: sh.trailLocked || next.lockedInProfit,
-          },
-        });
-      }
-    }
-
-    return updatedCount;
   }
 
   async closePosition(positionId: string, reason: CloseReason, explicitExitPrice?: string) {
@@ -974,13 +1066,13 @@ export class TradingService implements OnModuleInit {
       const prePos = await this.prisma.position.findUnique({ where: { id: positionId } });
       if (prePos && prePos.status === 'OPEN' && !prePos.isSimulated && prePos.side === 'LONG') {
         const refExit = explicitExitPrice ?? latest!.bestBid;
-        const slClientIds = this.getPositionStopOrderClientIds(prePos);
+        const slClientIds = await this.getPositionStopOrderClientIds(prePos);
         let filledSlOrder: BinanceSpotOrderRaw | null = null;
         if (typeof this.execution.queryOrderByClientId === 'function') {
           for (const cid of slClientIds) {
-            const found = await this.execution.queryOrderByClientId(prePos.symbol, cid);
-            if (found && found.status === 'FILLED' && new Decimal(found.executedQty || '0').gt(0)) {
-              filledSlOrder = found;
+            const res = await this.execution.queryOrderByClientId(prePos.symbol, cid);
+            if (res.kind === 'found' && res.order.status === 'FILLED' && new Decimal(res.order.executedQty || '0').gt(0)) {
+              filledSlOrder = res.order;
               break;
             }
           }
@@ -1018,6 +1110,43 @@ export class TradingService implements OnModuleInit {
       }
     }
 
+    return this.settlePositionInDb(
+      positionId,
+      reason,
+      settledExitPrice ?? (latest ? latest.bestBid : undefined),
+      fx,
+      latest,
+    );
+  }
+
+  /**
+   * Settles a position in the DB from an already-executed exchange SL fill.
+   * Never calls executeSpotOrder or cancel* on the exchange.
+   */
+  private async settleFromExchangeFill(
+    pos: { id: string; symbol: string; stopLoss?: Prisma.Decimal | null },
+    filledOrder: BinanceSpotOrderRaw,
+  ) {
+    const fx = new Decimal(this.market.getUsdThb());
+    const refPrice = pos.stopLoss ? pos.stopLoss.toString() : '0';
+    const parsed = parseBinanceSpotOrderResponse(
+      filledOrder,
+      refPrice,
+      'SELL',
+      0,
+      this.execution?.getMode() ?? 'BINANCE_TESTNET',
+    );
+    return this.settlePositionInDb(pos.id, 'STOP_LOSS', parsed.avgFillPriceUsd, fx, null);
+  }
+
+  private async settlePositionInDb(
+    positionId: string,
+    reason: CloseReason,
+    explicitExitPrice: string | undefined,
+    fx: Decimal,
+    latest: BtcTick | null,
+  ) {
+
     const result = await this.prisma.$transaction(async (tx) => {
       // Lock PaperAccount first, then Position — consistent lock order across all money txs
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
@@ -1029,7 +1158,7 @@ export class TradingService implements OnModuleInit {
       const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
 
       const exitStr =
-        settledExitPrice ??
+        explicitExitPrice ??
         (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
       const exitPrice = new Decimal(exitStr);
 
@@ -1369,43 +1498,249 @@ export class TradingService implements OnModuleInit {
   }
 
   /**
-   * Checks 1m klines after boot or WebSocket reconnection so any stop-loss breached during downtime is reconciled.
+   * Reconciles missed stop-losses after boot or WebSocket open/reconnection.
+   * - Serialized via `runSerialized` with `reconcileExchangeState` and `ratchetTrailingStops`.
+   * - Exchange mode: NEVER fetches 1m klines and NEVER calls `closePosition`/SELL; queries all
+   *   stored SL clientOrderIds from `position_stop_events` and settles via `settleFromExchangeFill`.
+   * - PAPER mode: paginates 1m klines over `[gapStart, scanEnd]` and compares each bar against the
+   *   stop in force at `barOpenMs` (`bar.time * 1000`).
    */
   async reconcileMissedStops(): Promise<number> {
-    const openPositions = await this.prisma.position.findMany({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
-    });
+    return this.runSerialized(() => this.reconcileMissedStopsInternal());
+  }
+
+  private async reconcileMissedStopsInternal(): Promise<number> {
     let closedCount = 0;
+    let failed = false;
+    let needsRetry = false;
+    let failureReason = '';
+    const startGen = this.gapGen;
+    const scanEnd = new Date();
 
-    for (const pos of openPositions) {
-      if (!pos.stopLoss) continue;
-      try {
-        const sl = Number(pos.stopLoss.toString());
-        const bars = await this.market.get1mKlinesSince(pos.openedAt.getTime());
-        const openedSec = Math.floor(pos.openedAt.getTime() / 1000);
+    try {
+      const gapStart = await this.readWatermark();
+      const openPositions = await this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        include: {
+          stopEvents: {
+            orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }],
+          },
+        },
+      });
 
-        for (const bar of bars) {
-          if (bar.time <= openedSec) continue;
-          if (pos.side === 'LONG' && bar.low <= sl) {
-            const fill = bar.open <= sl ? bar.open : sl;
-            await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
-            closedCount++;
-            break;
-          }
-          if (pos.side === 'SHORT' && bar.high >= sl) {
-            const fill = bar.open >= sl ? bar.open : sl;
-            await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
-            closedCount++;
-            break;
+      const isExchange = Boolean(this.execution?.isExchangeMode());
+
+      if (isExchange) {
+        for (const pos of openPositions) {
+          if (pos.side !== 'LONG') continue;
+          try {
+            const res = await this.reconcileExchangePositionStop(pos);
+            if (res.closed) closedCount++;
+            if (res.needsRetry) needsRetry = true;
+          } catch (err) {
+            failed = true;
+            const msg = err instanceof Error ? err.message : String(err);
+            failureReason = msg;
+            this.logger.warn(`reconcileMissedStops(${pos.id}) failed: ${msg}`);
           }
         }
+      } else {
+        // PAPER mode: compute single shared minScanStartMs and fetch 1m klines once
+        const paperPlans: Array<{
+          pos: (typeof openPositions)[number];
+          stopEvents: Array<{ stopLoss: Prisma.Decimal | Decimal; effectiveFrom: Date }>;
+          scanStartMs: number;
+        }> = [];
+        let minScanStartMs = Infinity;
+
+        for (const pos of openPositions) {
+          const stopEvents = await this.loadPositionStopEventsAsc(pos);
+          if (stopEvents.length === 0) continue;
+          const posScanStartMs = gapStart
+            ? Math.max(pos.openedAt.getTime(), gapStart.getTime())
+            : pos.openedAt.getTime();
+          if (posScanStartMs < minScanStartMs) minScanStartMs = posScanStartMs;
+          paperPlans.push({ pos, stopEvents, scanStartMs: posScanStartMs });
+        }
+
+        if (paperPlans.length > 0) {
+          const bars = await this.market.get1mKlinesSince(minScanStartMs, scanEnd.getTime());
+          for (const { pos, stopEvents, scanStartMs } of paperPlans) {
+            try {
+              const openedSec = Math.floor(pos.openedAt.getTime() / 1000);
+              for (const bar of bars) {
+                const barOpenMs = bar.time * 1000;
+                if (bar.time <= openedSec || barOpenMs < scanStartMs) continue;
+                // Spanning bar rule: evaluate against the stop in force at barOpenMs
+                const activeStop = this.resolveStopAtBarOpen(stopEvents, barOpenMs);
+                if (!activeStop) continue;
+
+                const sl = Number(activeStop.stopLoss.toString());
+                if (pos.side === 'LONG' && bar.low <= sl) {
+                  const fill = bar.open <= sl ? bar.open : sl;
+                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+                  closedCount++;
+                  break;
+                }
+                if (pos.side === 'SHORT' && bar.high >= sl) {
+                  const fill = bar.open >= sl ? bar.open : sl;
+                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+                  closedCount++;
+                  break;
+                }
+              }
+            } catch (err) {
+              failed = true;
+              const msg = err instanceof Error ? err.message : String(err);
+              failureReason = msg;
+              this.logger.warn(`reconcileMissedStops(${pos.id}) failed: ${msg}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      failed = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      failureReason = msg;
+      this.logger.warn(`reconcileMissedStops failed: ${msg}`);
+    }
+
+    if (!failed && !needsRetry) {
+      try {
+        await this.writeWatermark(scanEnd);
+        if (this.gapGen === startGen) {
+          this.gapPending = false;
+        }
+        this.reconcileFailureAlerted = false;
+        this.reconcileRetryAttempt = 0;
+        if (this.reconcileRetryTimer) {
+          clearTimeout(this.reconcileRetryTimer);
+          this.reconcileRetryTimer = null;
+        }
       } catch (err) {
-        this.logger.warn(
-          `reconcileMissedStops(${pos.id}) failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        failed = true;
+        failureReason = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`reconcileMissedStops writeWatermark failed: ${failureReason}`);
       }
     }
+
+    if (failed || needsRetry) {
+      this.gapPending = true;
+      this.scheduleReconcileRetry();
+      if (failed && !this.reconcileFailureAlerted) {
+        this.reconcileFailureAlerted = true;
+        try {
+          const acc = await this.ensureAccount();
+          await this.dispatchAlert(acc, {
+            event: 'CIRCUIT_BREAKER',
+            title: '⚠️ กู้คืน Stop-Loss ช่วง Downtime ไม่สำเร็จ',
+            description: `reconcileMissedStops ล้มเหลว (${failureReason || 'unknown'}) — ระบบจะลองใหม่อัตโนมัติ`,
+            color: 'bad',
+          });
+        } catch {
+          // Best-effort deduped failure alert
+        }
+      }
+    }
+
     return closedCount;
+  }
+
+  private async reconcileExchangePositionStop(pos: {
+    id: string;
+    symbol: string;
+    quantity: Prisma.Decimal;
+    stopLoss?: Prisma.Decimal | null;
+    stopEvents?: Array<{
+      stopLoss: Prisma.Decimal | Decimal;
+      stopClientOrderId?: string | null;
+      effectiveFrom: Date;
+    }>;
+  }): Promise<{ closed: boolean; needsRetry: boolean }> {
+    const slIds = await this.getPositionStopOrderClientIds(pos);
+    if (slIds.length === 0 || typeof this.execution?.queryOrderByClientId !== 'function') {
+      if (!(await this.isPositionStillOpen(pos.id))) return { closed: false, needsRetry: false };
+      const acc = await this.ensureAccount();
+      await this.tripUnprotectedStopBreaker(
+        acc,
+        '🚨 ไม่พบประวัติ Stop-Loss บน Exchange',
+        `Position ${pos.id} ไม่มี stopClientOrderId สำหรับตรวจสอบ`,
+        `ไม่พบ SL clientOrderId ของไม้ ${pos.id}`,
+      );
+      return { closed: false, needsRetry: false };
+    }
+
+    let activeNewOrder: BinanceSpotOrderRaw | null = null;
+    for (const cid of slIds) {
+      const res = await this.execution.queryOrderByClientId(pos.symbol, cid);
+      if (res.kind !== 'found') continue;
+      const ord = res.order;
+      const execQty = new Decimal(ord.executedQty || '0');
+      const origQty = new Decimal(ord.origQty || '0');
+
+      if (ord.status === 'FILLED' && execQty.gt(0)) {
+        await this.settleFromExchangeFill(pos, ord);
+        return { closed: true, needsRetry: false };
+      }
+
+      if (
+        ord.status === 'PARTIALLY_FILLED' ||
+        ((ord.status === 'CANCELED' || ord.status === 'EXPIRED') &&
+          execQty.gt(0) &&
+          origQty.gt(0) &&
+          execQty.lt(origQty))
+      ) {
+        if (!(await this.isPositionStillOpen(pos.id))) return { closed: false, needsRetry: false };
+        const acc = await this.ensureAccount();
+        await this.tripUnprotectedStopBreaker(
+          acc,
+          '🚨 Stop-Loss ถูกจับคู่บางส่วน (PARTIALLY_FILLED)',
+          `Order ${ord.clientOrderId} ฟิลล์ ${execQty.toFixed(5)}/${origQty.toFixed(5)} BTC — หยุดบอทเพื่อตรวจสอบ`,
+          `SL order ${ord.clientOrderId} PARTIALLY_FILLED`,
+        );
+        return { closed: false, needsRetry: false };
+      }
+
+      if (ord.status === 'NEW' && !activeNewOrder) {
+        activeNewOrder = ord;
+      }
+    }
+
+    if (activeNewOrder) {
+      const latest = this.market.getLatest();
+      if (!this.isFreshQuote(latest)) {
+        return { closed: false, needsRetry: true };
+      }
+      const limitPrice =
+        activeNewOrder.price && new Decimal(activeNewOrder.price).gt(0)
+          ? new Decimal(activeNewOrder.price)
+          : new Decimal(
+              computeStopLossLimitPrice(
+                activeNewOrder.stopPrice || pos.stopLoss?.toString() || '0',
+              ),
+            );
+      if (limitPrice.gt(0) && new Decimal(latest.bestBid).lt(limitPrice)) {
+        if (!(await this.isPositionStillOpen(pos.id))) return { closed: false, needsRetry: false };
+        const acc = await this.ensureAccount();
+        await this.tripUnprotectedStopBreaker(
+          acc,
+          '🚨 ราคาทะลุ Limit ของ STOP_LOSS_LIMIT แล้ว!',
+          `Bid $${latest.bestBid} ต่ำกว่า Limit $${limitPrice.toFixed(2)} ของ ${activeNewOrder.clientOrderId} — ออเดอร์อาจไม่ฟิลล์`,
+          `Gapped STOP_LOSS_LIMIT (${activeNewOrder.clientOrderId})`,
+        );
+      }
+      return { closed: false, needsRetry: false };
+    }
+
+    if (!(await this.isPositionStillOpen(pos.id))) return { closed: false, needsRetry: false };
+    const acc = await this.ensureAccount();
+    await this.tripUnprotectedStopBreaker(
+      acc,
+      '🚨 ไม่พบคำสั่ง Stop-Loss ที่เปิดอยู่บน Binance!',
+      `Position ${pos.id} ไม่มี SL ค้างบนกระดาน (not_found/canceled)`,
+      `ไม่พบ SL บนกระดานสำหรับไม้ ${pos.id}`,
+    );
+    return { closed: false, needsRetry: false };
   }
 
   /**
@@ -1413,6 +1748,10 @@ export class TradingService implements OnModuleInit {
    * and open protective stop orders. Trips circuit breaker fail-closed if drift or missing SL is found.
    */
   async reconcileExchangeState(): Promise<ReconciliationReport> {
+    return this.runSerialized(() => this.reconcileExchangeStateInternal());
+  }
+
+  private async reconcileExchangeStateInternal(): Promise<ReconciliationReport> {
     const checkedAt = new Date().toISOString();
     if (!this.execution?.isExchangeMode()) {
       const skippedReport: ReconciliationReport = {
@@ -1552,12 +1891,13 @@ export class TradingService implements OnModuleInit {
   @OnEvent(BTC_TICK_EVENT)
   async handleLiveTick(tick: BtcTick): Promise<void> {
     if (!tick.hasBook || this.evaluating) return;
-    if (tick.updatedAt) {
-      const tickTs = Date.parse(tick.updatedAt);
-      if (!Number.isFinite(tickTs) || Date.now() - tickTs > 15_000) return;
-    }
+    const tickTs = tick.updatedAt ? Date.parse(tick.updatedAt) : NaN;
+    if (!Number.isFinite(tickTs) || Date.now() - tickTs > 15_000) return;
+
     this.evaluating = true;
+    let allEvaluatedOk = true;
     try {
+      const skipExchangeLive = this.gapPending && Boolean(this.execution?.isExchangeMode());
       const openPositions = await this.prisma.position.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
       });
@@ -1570,10 +1910,12 @@ export class TradingService implements OnModuleInit {
             pos.stopLoss?.toString() ?? null,
             pos.takeProfit?.toString() ?? null,
           );
+          if (skipExchangeLive && !pos.isSimulated && trigger !== 'TAKE_PROFIT') continue;
           if (trigger) {
             await this.closePosition(pos.id, trigger, execPrice);
           }
         } catch (err) {
+          allEvaluatedOk = false;
           this.logger.warn(`Position tick eval (${pos.id}) failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
@@ -1609,6 +1951,13 @@ export class TradingService implements OnModuleInit {
           }
         } catch (err) {
           this.logger.warn(`Shadow tick eval (${sh.id}) failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (allEvaluatedOk) {
+        this.lastEvaluatedTickAt = new Date(tickTs);
+        if (!this.gapPending && Date.now() - this.lastWatermarkFlushMs >= 30_000) {
+          this.lastWatermarkFlushMs = Date.now();
+          await this.writeWatermark(this.lastEvaluatedTickAt).catch(() => undefined);
         }
       }
     } catch (err) {
@@ -1734,11 +2083,40 @@ export class TradingService implements OnModuleInit {
     return { ok: false, error: first.error };
   }
 
-  private getPositionStopOrderClientIds(pos: {
+  private async isPositionStillOpen(positionId: string): Promise<boolean> {
+    const fresh = await this.prisma.position.findUnique({
+      where: { id: positionId },
+      select: { status: true },
+    });
+    return fresh?.status === 'OPEN';
+  }
+
+  private async getPositionStopOrderClientIds(pos: {
     id: string;
     stopLoss?: Prisma.Decimal | Decimal | null;
-  }): string[] {
+    stopEvents?: Array<{ stopClientOrderId?: string | null }>;
+  }): Promise<string[]> {
     const ids: string[] = [];
+    const rows = await this.prisma.positionStopEvent.findMany({
+      where: { positionId: pos.id },
+      orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
+      select: { stopClientOrderId: true },
+    });
+    for (const row of rows) {
+      if (row.stopClientOrderId && !ids.includes(row.stopClientOrderId)) {
+        ids.push(row.stopClientOrderId);
+      }
+    }
+    if (ids.length > 0) return ids;
+
+    if (pos.stopEvents?.length) {
+      for (let i = pos.stopEvents.length - 1; i >= 0; i--) {
+        const cid = pos.stopEvents[i]?.stopClientOrderId;
+        if (cid && !ids.includes(cid)) ids.push(cid);
+      }
+      if (ids.length > 0) return ids;
+    }
+
     if (pos.stopLoss !== undefined && pos.stopLoss !== null) {
       const slRounded = new Decimal(pos.stopLoss.toString()).toFixed(0);
       ids.push(buildDeterministicClientOrderId('tsl', `${pos.id.slice(-10)}_${slRounded}`, 'SELL'));
@@ -1748,6 +2126,76 @@ export class TradingService implements OnModuleInit {
       ids.push(initialId);
     }
     return ids;
+  }
+
+  private async loadPositionStopEventsAsc(pos: {
+    id: string;
+    stopLoss?: Prisma.Decimal | Decimal | null;
+    openedAt: Date;
+    stopEvents?: Array<{ stopLoss: Prisma.Decimal | Decimal; effectiveFrom: Date }>;
+  }): Promise<Array<{ stopLoss: Prisma.Decimal | Decimal; effectiveFrom: Date }>> {
+    if (pos.stopEvents && pos.stopEvents.length > 0) {
+      return pos.stopEvents;
+    }
+    const rows = await this.prisma.positionStopEvent.findMany({
+      where: { positionId: pos.id },
+      orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }],
+    });
+    if (rows.length > 0) return rows;
+
+    this.logger.error(`Position ${pos.id} has no position_stop_events — skipping kline stop replay`);
+    return [];
+  }
+
+  private resolveStopAtBarOpen(
+    stopEventsAsc: Array<{ stopLoss: Prisma.Decimal | Decimal; effectiveFrom: Date }>,
+    barOpenMs: number,
+  ): { stopLoss: Prisma.Decimal | Decimal; effectiveFrom: Date } | null {
+    if (stopEventsAsc.length === 0) return null;
+    if (barOpenMs < stopEventsAsc[0].effectiveFrom.getTime()) return null;
+    let active = stopEventsAsc[0];
+    for (const ev of stopEventsAsc) {
+      if (ev.effectiveFrom.getTime() <= barOpenMs) {
+        active = ev;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+
+  private async readWatermark(): Promise<Date | null> {
+    const row = await this.prisma.runtimeState.findUnique({
+      where: { key: 'last_processed_tick_at' },
+    });
+    return row?.at ?? null;
+  }
+
+  private async writeWatermark(at: Date): Promise<void> {
+    const cur = await this.prisma.runtimeState.findUnique({
+      where: { key: 'last_processed_tick_at' },
+    });
+    if (cur?.at && cur.at.getTime() >= at.getTime()) {
+      return;
+    }
+    await this.prisma.runtimeState.upsert({
+      where: { key: 'last_processed_tick_at' },
+      create: { key: 'last_processed_tick_at', at },
+      update: { at },
+    });
+  }
+
+  private scheduleReconcileRetry(): void {
+    if (this.reconcileRetryTimer) return;
+    const delayMs = Math.min(60_000, 5_000 * Math.pow(2, Math.min(this.reconcileRetryAttempt, 4)));
+    this.reconcileRetryAttempt += 1;
+    this.reconcileRetryTimer = setTimeout(() => {
+      this.reconcileRetryTimer = null;
+      void this.runRecoveryCycle().catch((err) =>
+        this.logger.warn(`Scheduled recovery retry failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }, delayMs);
+    this.reconcileRetryTimer.unref?.();
   }
 
   private async cancelPositionStopOrders(symbol: string, clientOrderIds: string[]): Promise<void> {
@@ -1769,18 +2217,26 @@ export class TradingService implements OnModuleInit {
       } catch (err) {
         lastErr = err;
         if (typeof this.execution?.queryOrderByClientId === 'function') {
-          const existing = await this.execution
-            .queryOrderByClientId(req.symbol, req.clientOrderId)
-            .catch(() => null);
-          if (existing && (existing.status === 'NEW' || existing.status === 'PARTIALLY_FILLED')) {
-            return {
-              mode: this.execution.getMode(),
-              exchangeOrderId: String(existing.orderId),
-              clientOrderId: existing.clientOrderId,
-              stopPriceUsd: req.stopPriceUsd,
-              limitPriceUsd: req.stopPriceUsd,
-              status: existing.status,
-            };
+          try {
+            const lookup: QueryOrderResult = await this.execution.queryOrderByClientId(
+              req.symbol,
+              req.clientOrderId,
+            );
+            if (
+              lookup.kind === 'found' &&
+              (lookup.order.status === 'NEW' || lookup.order.status === 'PARTIALLY_FILLED')
+            ) {
+              return {
+                mode: this.execution.getMode(),
+                exchangeOrderId: String(lookup.order.orderId),
+                clientOrderId: lookup.order.clientOrderId,
+                stopPriceUsd: req.stopPriceUsd,
+                limitPriceUsd: req.stopPriceUsd,
+                status: lookup.order.status,
+              };
+            }
+          } catch {
+            // Query threw (-1021 / 5xx / timeout) — do not assume order exists; proceed to retry
           }
         }
         if (attempt < maxAttempts) {

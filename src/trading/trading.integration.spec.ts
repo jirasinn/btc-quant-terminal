@@ -2,6 +2,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { buildDeterministicClientOrderId } from './execution.adapter';
 import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
 const RUN_INTEGRATION =
@@ -131,5 +132,156 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     await expect(
       prisma.$executeRaw`UPDATE ledger_entries SET amount_thb = 999 WHERE id = ${existing.id}`,
     ).rejects.toThrow(/append-only/);
+  });
+
+  it('writes position_stop_events atomically on open & ratchet, and keeps runtime_state watermark monotonic', async () => {
+    await prisma.runtimeState.deleteMany();
+
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      setupTag: 'StopEvent Integration',
+      entryNote: 'Verify stop event tx',
+    });
+    expect(pos).not.toBeNull();
+
+    const initialEvents = await prisma.positionStopEvent.findMany({
+      where: { positionId: pos!.id },
+      orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }],
+    });
+    expect(initialEvents).toHaveLength(1);
+    expect(new Decimal(initialEvents[0].stopLoss.toString()).toFixed(2)).toBe('88500.00');
+    expect(initialEvents[0].stopClientOrderId).toBe(
+      buildDeterministicClientOrderId('sl', pos!.id, 'SELL'),
+    );
+
+    const updated = await trading.ratchetTrailingStops(95000.0, 89200.5);
+    expect(updated).toBe(1);
+
+    const afterEvents = await prisma.positionStopEvent.findMany({
+      where: { positionId: pos!.id },
+      orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }],
+    });
+    expect(afterEvents).toHaveLength(2);
+    expect(new Decimal(afterEvents[1].stopLoss.toString()).toFixed(2)).toBe('89200.50');
+    expect(afterEvents[1].stopClientOrderId).toBe(
+      buildDeterministicClientOrderId('tsl', `${pos!.id.slice(-10)}_89201`, 'SELL'),
+    );
+
+    const writer = trading as unknown as { writeWatermark(at: Date): Promise<void> };
+    const t2 = new Date('2026-12-08T12:05:00.000Z');
+    const t1 = new Date('2026-12-08T12:00:00.000Z');
+    await writer.writeWatermark(t2);
+    const rowAfterT2 = await prisma.runtimeState.findUnique({
+      where: { key: 'last_processed_tick_at' },
+    });
+    expect(rowAfterT2?.at.toISOString()).toBe(t2.toISOString());
+
+    await writer.writeWatermark(t1);
+    const rowAfterT1 = await prisma.runtimeState.findUnique({
+      where: { key: 'last_processed_tick_at' },
+    });
+    expect(rowAfterT1?.at.toISOString()).toBe(t2.toISOString());
+  });
+
+  it('migration seed SQL produces exact sl_ and tsl_ clientOrderIds matching TypeScript builder', async () => {
+    const posTrailed = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      setupTag: 'Seed Trailed',
+      entryNote: 'Pre-migration trailed position',
+    });
+    const posUntrailed = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      setupTag: 'Seed Untrailed',
+      entryNote: 'Pre-migration untrailed position',
+    });
+    expect(posTrailed).not.toBeNull();
+    expect(posUntrailed).not.toBeNull();
+
+    await prisma.position.update({
+      where: { id: posTrailed!.id },
+      data: { stopLoss: '95000.50' },
+    });
+
+    await prisma.positionStopEvent.deleteMany();
+    await prisma.runtimeState.deleteMany();
+
+    await prisma.$executeRawUnsafe(`
+      INSERT INTO "position_stop_events" ("id", "position_id", "stop_loss", "stop_client_order_id", "effective_from", "created_at")
+      SELECT
+          gen_random_uuid()::text,
+          p."id",
+          p."stop_loss",
+          LEFT('sl_' || LEFT(regexp_replace(p."id", '[^a-zA-Z0-9_-]', '', 'g'), 24) || '_S', 36),
+          NOW(),
+          NOW()
+      FROM "positions" p
+      WHERE p."status" = 'OPEN' AND p."stop_loss" IS NOT NULL;
+    `);
+
+    await prisma.$executeRawUnsafe(`
+      INSERT INTO "position_stop_events" ("id", "position_id", "stop_loss", "stop_client_order_id", "effective_from", "created_at")
+      SELECT
+          gen_random_uuid()::text,
+          p."id",
+          p."stop_loss",
+          LEFT(
+              'tsl_' ||
+              LEFT(
+                  RIGHT(regexp_replace(p."id", '[^a-zA-Z0-9_-]', '', 'g'), 10) || '_' ||
+                  ROUND(p."stop_loss")::bigint::text,
+                  24
+              ) || '_S',
+              36
+          ),
+          NOW(),
+          NOW()
+      FROM "positions" p
+      WHERE p."status" = 'OPEN'
+        AND p."stop_loss" IS NOT NULL
+        AND p."initial_stop_loss" IS NOT NULL
+        AND p."stop_loss" IS DISTINCT FROM p."initial_stop_loss";
+    `);
+
+    await prisma.$executeRawUnsafe(`
+      INSERT INTO "runtime_state" ("key", "at", "updated_at")
+      VALUES ('last_processed_tick_at', NOW(), NOW())
+      ON CONFLICT ("key") DO NOTHING;
+    `);
+
+    const trailedEvents = await prisma.positionStopEvent.findMany({
+      where: { positionId: posTrailed!.id },
+    });
+    const trailedIds = trailedEvents.map((e) => e.stopClientOrderId).sort();
+    const expectedTrailedIds = [
+      buildDeterministicClientOrderId('sl', posTrailed!.id, 'SELL'),
+      buildDeterministicClientOrderId(
+        'tsl',
+        `${posTrailed!.id.slice(-10)}_${new Decimal('95000.50').toFixed(0)}`,
+        'SELL',
+      ),
+    ].sort();
+    expect(trailedIds).toEqual(expectedTrailedIds);
+
+    const untrailedEvents = await prisma.positionStopEvent.findMany({
+      where: { positionId: posUntrailed!.id },
+    });
+    expect(untrailedEvents).toHaveLength(1);
+    expect(untrailedEvents[0].stopClientOrderId).toBe(
+      buildDeterministicClientOrderId('sl', posUntrailed!.id, 'SELL'),
+    );
+
+    const wm = await prisma.runtimeState.findUnique({
+      where: { key: 'last_processed_tick_at' },
+    });
+    expect(wm?.at).toBeInstanceOf(Date);
   });
 });
