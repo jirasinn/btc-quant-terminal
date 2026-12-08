@@ -22,6 +22,15 @@ export const BTC_TICK_EVENT = 'btc.tick';
 export const BTC_WS_RECONNECTED_EVENT = 'btc.ws.reconnected';
 export const BTC_KLINE_CLOSED_EVENT = 'btc.kline.closed';
 
+export class KlineFetchError extends Error {
+  readonly status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'KlineFetchError';
+    this.status = status;
+  }
+}
+
 export interface BtcKlineClosedEvent {
   symbol: string;
   interval: '1h' | '4h';
@@ -177,41 +186,103 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Fetches 1m candles starting from `startTimeMs` for downtime/restart stop-loss reconciliation.
+   * Fetches 1m candles across `[startTimeMs, endTimeMs]` with pagination (`limit=1000`)
+   * and bounded retries. Throws `KlineFetchError` on failure (never returns `[]` silently).
    */
-  async get1mKlinesSince(startTimeMs: number, limit = 1000): Promise<CandleBar[]> {
-    const safeLimit = Math.min(Math.max(limit, 10), 1000);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    try {
-      const qs = new URLSearchParams({
-        symbol: PRIMARY_SYMBOL,
-        interval: '1m',
-        startTime: String(Math.max(0, Math.floor(startTimeMs))),
-        limit: String(safeLimit),
-      });
-      const res = await fetch(`https://api.binance.com/api/v3/klines?${qs.toString()}`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        this.logger.warn(`get1mKlinesSince HTTP ${res.status}`);
-        return [];
+  async get1mKlinesSince(
+    startTimeMs: number,
+    endTimeMs = Date.now(),
+    maxPages = 20,
+  ): Promise<CandleBar[]> {
+    const start = Math.max(0, Math.floor(startTimeMs));
+    const end = Math.max(start, Math.floor(endTimeMs));
+    const all: CandleBar[] = [];
+    let cursor = start;
+    let pages = 0;
+
+    while (cursor <= end && pages < maxPages) {
+      pages++;
+      const batch = await this.fetch1mKlinePageWithRetry(cursor, end);
+      if (batch.length === 0) break;
+
+      for (const bar of batch) {
+        if (all.length === 0 || bar.time > all[all.length - 1].time) {
+          all.push(bar);
+        }
       }
-      const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
-      return raw.map((k) => ({
-        time: Math.floor(k[0] / 1000),
-        open: Number(k[1]),
-        high: Number(k[2]),
-        low: Number(k[3]),
-        close: Number(k[4]),
-        volume: Number(k[5]),
-      }));
-    } catch (err) {
-      this.logger.warn(`get1mKlinesSince failed: ${err instanceof Error ? err.message : String(err)}`);
-      return [];
-    } finally {
-      clearTimeout(timer);
+
+      if (batch.length < 1000) break;
+      const lastOpenMs = batch[batch.length - 1].time * 1000;
+      const nextCursor = lastOpenMs + 60_000;
+      if (nextCursor <= cursor) break;
+      cursor = nextCursor;
     }
+
+    if (pages >= maxPages && cursor <= end && all.length > 0 && all[all.length - 1].time * 1000 + 60_000 <= end) {
+      throw new KlineFetchError(
+        `get1mKlinesSince exceeded maxPages (${maxPages}) before reaching endTimeMs=${end}`,
+      );
+    }
+
+    return all;
+  }
+
+  private async fetch1mKlinePageWithRetry(startTimeMs: number, endTimeMs: number): Promise<CandleBar[]> {
+    const backoffsMs = [500, 1500];
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt <= backoffsMs.length; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      try {
+        const qs = new URLSearchParams({
+          symbol: PRIMARY_SYMBOL,
+          interval: '1m',
+          startTime: String(startTimeMs),
+          endTime: String(endTimeMs),
+          limit: '1000',
+        });
+        const res = await fetch(`https://api.binance.com/api/v3/klines?${qs.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new KlineFetchError(`get1mKlinesSince HTTP ${res.status}`, res.status);
+        }
+        const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
+        if (!Array.isArray(raw)) {
+          throw new KlineFetchError('get1mKlinesSince returned non-array payload');
+        }
+        return raw.map((k) => ({
+          time: Math.floor(k[0] / 1000),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[5]),
+        }));
+      } catch (err) {
+        lastErr = err;
+        // Never retry deterministic 4xx client errors (except 429)
+        if (
+          err instanceof KlineFetchError &&
+          err.status !== undefined &&
+          err.status >= 400 &&
+          err.status < 500 &&
+          err.status !== 429
+        ) {
+          throw err;
+        }
+        if (attempt < backoffsMs.length) {
+          await new Promise((r) => setTimeout(r, backoffsMs[attempt]));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const reason = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    this.logger.warn(`get1mKlinesSince failed: ${reason}`);
+    throw lastErr instanceof KlineFetchError ? lastErr : new KlineFetchError(reason);
   }
 
   async getChartData(interval: SupportedInterval = '4h', limit = 160): Promise<ChartDataPayload> {
@@ -448,15 +519,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     this.ws = ws;
 
     ws.on('open', () => {
-      const reconnected = this.hasConnectedOnce;
-      this.hasConnectedOnce = true;
-      this.connected = true;
-      this.lastDataAt = Date.now();
-      this.reconnectAttempt = 0;
-      this.logger.log('BTC live WebSocket connected');
-      if (reconnected) {
-        this.events.emit(BTC_WS_RECONNECTED_EVENT);
-      }
+      this.handleWsOpen();
     });
 
     ws.on('pong', () => {
@@ -478,6 +541,16 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
       const delay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
     });
+  }
+
+  private handleWsOpen(): void {
+    const firstConnect = !this.hasConnectedOnce;
+    this.hasConnectedOnce = true;
+    this.connected = true;
+    this.lastDataAt = Date.now();
+    this.reconnectAttempt = 0;
+    this.logger.log(firstConnect ? 'BTC live WebSocket connected' : 'BTC live WebSocket reconnected');
+    this.events.emit(BTC_WS_RECONNECTED_EVENT);
   }
 
   /** Parses a Binance combined-stream frame and emits tick / closed-kline events. */

@@ -270,6 +270,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       },
       ledgerEntry: { createMany: jest.fn(async () => ({ count: 2 })) },
       shadowTrade: { create: jest.fn(async () => ({ id: 'sh-1' })) },
+      positionStopEvent: { create: jest.fn(async ({ data }: any) => data) },
     };
 
     const prisma = {
@@ -283,6 +284,16 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       position: {
         aggregate: jest.fn(async () => ({ _sum: { marginUsedThb: { toString: () => '250' } } })),
         findMany: jest.fn(async () => []),
+      },
+      positionStopEvent: {
+        findMany: jest.fn(async () => []),
+      },
+      shadowTrade: {
+        findMany: jest.fn(async () => []),
+      },
+      runtimeState: {
+        findUnique: jest.fn(async () => null),
+        upsert: jest.fn(async ({ create }: any) => create),
       },
       $transaction: jest.fn(async (fn) => fn(tx)),
     } as unknown as PrismaService;
@@ -533,6 +544,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
         entryPrice: { toString: () => '90000' },
         stopLoss: { toString: () => '88000' },
         openedAt,
+        stopEvents: [{ stopLoss: { toString: () => '88000' }, effectiveFrom: openedAt, stopClientOrderId: 'sl_pos-missed-sl_S' }],
       },
     ]);
     (svc as any).market.get1mKlinesSince = jest.fn(async () => [
@@ -583,5 +595,432 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     expect(accountUpdateCalls).toHaveLength(1);
     // 1800 free + 250 locked margin = 2050.0000
     expect(accountUpdateCalls[0].data.botPeakEquityThb.toFixed(4)).toBe('2050.0000');
+  });
+
+  it('guards watermark during boot race and failed reconcile + 10 live ticks, and dedupes failure alert (P0-1)', async () => {
+    const dbWatermark = new Date(Date.UTC(2026, 11, 8, 10, 0, 0));
+    const watermarkUpserts: Date[] = [];
+    const alertsSent: any[] = [];
+    const { svc } = makeTradingMock({ notifyOnCircuitBreaker: true });
+
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: dbWatermark })),
+      upsert: jest.fn(async ({ create }: any) => {
+        watermarkUpserts.push(create.at);
+        return { key: 'last_processed_tick_at', at: create.at };
+      }),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => []);
+    (svc as any).dispatchAlert = jest.fn(async (_acc: any, payload: any) => {
+      alertsSent.push(payload);
+      return { ok: true };
+    });
+
+    jest.useFakeTimers();
+    try {
+      // 1. Boot race: tick arrives before reconcile reads watermark, while gapPending=true
+      const bootTickMs = dbWatermark.getTime() + 60_000;
+      jest.setSystemTime(bootTickMs);
+      (svc as any).markGapPending();
+      await svc.handleLiveTick({
+        symbol: 'BTCUSDT',
+        price: '95000',
+        bestBid: '94999',
+        bestAsk: '95001',
+        spreadUsd: '2',
+        spreadBps: '0.2',
+        hasBook: true,
+        usdThb: '34',
+        updatedAt: new Date(bootTickMs).toISOString(),
+      } as any);
+      expect(watermarkUpserts).toHaveLength(0);
+
+      // 2. Failed reconcile + 10 fresh ticks -> watermark unchanged & alert deduped to 1
+      (svc as any).prisma.position.findMany = jest.fn(async () => [
+        {
+          id: 'pos-err',
+          side: 'LONG',
+          status: 'OPEN',
+          isSimulated: false,
+          entryPrice: { toString: () => '90000' },
+          stopLoss: { toString: () => '88000' },
+          openedAt: new Date(dbWatermark.getTime() - 3600_000),
+          stopEvents: [
+            {
+              stopLoss: { toString: () => '88000' },
+              effectiveFrom: new Date(dbWatermark.getTime() - 3600_000),
+              stopClientOrderId: 'sl_pos-err_S',
+            },
+          ],
+        },
+      ]);
+      (svc as any).market.get1mKlinesSince = jest.fn(async () => {
+        throw new Error('Binance 500');
+      });
+
+      await svc.reconcileMissedStops();
+      await svc.reconcileMissedStops();
+      for (let i = 1; i <= 10; i++) {
+        const tickMs = dbWatermark.getTime() + i * 60_000;
+        jest.setSystemTime(tickMs);
+        await svc.handleLiveTick({
+          symbol: 'BTCUSDT',
+          price: '95000',
+          bestBid: '94999',
+          bestAsk: '95001',
+          spreadUsd: '2',
+          spreadBps: '0.2',
+          hasBook: true,
+          usdThb: '34',
+          updatedAt: new Date(tickMs).toISOString(),
+        } as any);
+      }
+      expect(watermarkUpserts).toHaveLength(0);
+      expect(alertsSent).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+      svc.onModuleDestroy();
+    }
+  });
+
+  it('reconcileMissedStops (PAPER) respects stop event history: Test 5 (88k->95k + control) and Test 4 spanning bar (10:00 no close, 10:01 closes) and multiple ratchets (P0-1)', async () => {
+    const t0 = Date.UTC(2026, 11, 8, 9, 50, 0);
+    const t1 = Date.UTC(2026, 11, 8, 10, 0, 30); // mid-bar 10:00!
+    const t2 = Date.UTC(2026, 11, 8, 10, 5, 0);
+
+    // Test 5: initial 88k @t0, ratchet 95k @t1, watermark t2 > t1 (past 89.5k bar). Gap bars >95k -> NO close.
+    const { svc: svc5 } = makeTradingMock();
+    (svc5 as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: new Date(t2) })),
+      upsert: jest.fn(async () => ({})),
+    };
+    (svc5 as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-t5',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '95000' },
+        openedAt: new Date(t0),
+        stopEvents: [
+          { stopLoss: { toString: () => '88000' }, effectiveFrom: new Date(t0), stopClientOrderId: 'sl_t5_S' },
+          { stopLoss: { toString: () => '95000' }, effectiveFrom: new Date(t1), stopClientOrderId: 'tsl_t5_95000_S' },
+        ],
+      },
+    ]);
+    (svc5 as any).market.get1mKlinesSince = jest.fn(async (startMs: number) => {
+      if (startMs < t2) {
+        return [{ time: Math.floor((t0 + 60_000) / 1000), open: 89900, high: 90000, low: 89500, close: 89800, volume: 1 }];
+      }
+      return [{ time: Math.floor((t2 + 60_000) / 1000), open: 100500, high: 101000, low: 99000, close: 101000, volume: 1 }];
+    });
+    const close5 = jest.spyOn(svc5, 'closePosition').mockResolvedValue(null);
+    expect(await svc5.reconcileMissedStops()).toBe(0);
+    expect(close5).not.toHaveBeenCalled();
+
+    // Test 5 Positive Control: gap bar after t2 with low 94k -> closes at min(open, 95k)
+    (svc5 as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor((t2 + 60_000) / 1000), open: 96000, high: 96200, low: 94000, close: 94500, volume: 1 },
+    ]);
+    expect(await svc5.reconcileMissedStops()).toBe(1);
+    expect(close5).toHaveBeenCalledWith('pos-t5', 'STOP_LOSS', '95000.00');
+
+    // Test 4: Spanning bar 10:00:00 (low 91k) while stop moved 88k->95k at 10:00:30 -> must use 88k (NO close)
+    const { svc: svc4 } = makeTradingMock();
+    (svc4 as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: new Date(t0) })),
+      upsert: jest.fn(async () => ({})),
+    };
+    (svc4 as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-t4',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '95000' },
+        openedAt: new Date(t0),
+        stopEvents: [
+          { stopLoss: { toString: () => '88000' }, effectiveFrom: new Date(t0), stopClientOrderId: 'sl_t4_S' },
+          { stopLoss: { toString: () => '95000' }, effectiveFrom: new Date(t1), stopClientOrderId: 'tsl_t4_95000_S' },
+        ],
+      },
+    ]);
+    const bar1000Sec = Math.floor(Date.UTC(2026, 11, 8, 10, 0, 0) / 1000);
+    const bar1001Sec = Math.floor(Date.UTC(2026, 11, 8, 10, 1, 0) / 1000);
+    (svc4 as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: bar1000Sec, open: 96000, high: 96200, low: 91000, close: 95500, volume: 1 },
+    ]);
+    const close4 = jest.spyOn(svc4, 'closePosition').mockResolvedValue(null);
+    expect(await svc4.reconcileMissedStops()).toBe(0);
+    expect(close4).not.toHaveBeenCalled();
+
+    // Test 4 Positive Control: bar 10:01 with low 91k -> closes at 95k stop
+    (svc4 as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: bar1000Sec, open: 96000, high: 96200, low: 91000, close: 95500, volume: 1 },
+      { time: bar1001Sec, open: 95500, high: 95600, low: 91000, close: 92000, volume: 1 },
+    ]);
+    expect(await svc4.reconcileMissedStops()).toBe(1);
+    expect(close4).toHaveBeenCalledWith('pos-t4', 'STOP_LOSS', '95000.00');
+  });
+
+  it('writes position_stop_events in the same tx when opening a MANUAL position (P0-1)', async () => {
+    const stopEventCreates: any[] = [];
+    const { svc } = makeTradingMock({
+      costModel: 'BINANCE_SPOT',
+      botBalanceThb: { toString: () => '5000' },
+    });
+    (svc as any).market.getLatest = jest.fn(() => ({
+      symbol: 'BTCUSDT',
+      bestBid: '90000.00',
+      bestAsk: '90001.00',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    }));
+    const origTx = (svc as any).prisma.$transaction;
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      origTx(async (tx: any) => {
+        tx.positionStopEvent = {
+          create: jest.fn(async ({ data }: any) => {
+            stopEventCreates.push(data);
+            return data;
+          }),
+        };
+        return fn(tx);
+      }),
+    );
+
+    await svc.openPosition({ side: 'LONG', stopLoss: '88000', riskThb: '50' } as any);
+    expect(stopEventCreates).toHaveLength(1);
+    expect(stopEventCreates[0].stopLoss.toFixed(2)).toBe('88000.00');
+    expect(stopEventCreates[0].stopClientOrderId).toMatch(/^sl_/);
+  });
+
+  it('coalesces overlapping runRecoveryCycle() calls to exactly 1 rerun and releases mutex when a serialized op rejects (P0-1)', async () => {
+    const { svc } = makeTradingMock();
+    let releaseFirst!: () => void;
+    let calls = 0;
+
+    jest.spyOn(svc, 'reconcileMissedStops').mockImplementation(async () => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+      }
+      return 0;
+    });
+    jest.spyOn(svc, 'reconcileExchangeState').mockResolvedValue({ ok: true } as any);
+
+    const p1 = svc.runRecoveryCycle();
+    await new Promise((r) => setTimeout(r, 5));
+    // Two overlapping reconnects during in-flight recovery -> must coalesce to 1 rerun (total 2)
+    await svc.runRecoveryCycle();
+    await svc.runRecoveryCycle();
+    releaseFirst();
+    await p1;
+    expect(calls).toBe(2);
+
+    // Hung/timed-out operation inside runSerialized must release mutex for next caller
+    await expect(
+      (svc as any).runSerialized(async () => {
+        throw new Error('Request timeout after 8000ms');
+      }),
+    ).rejects.toThrow('Request timeout');
+    const nextRes = await (svc as any).runSerialized(async () => 'unlocked');
+    expect(nextRes).toBe('unlocked');
+  });
+
+  it('evaluates multiple ratchets inside a single downtime gap with positive and negative controls (P0-1)', async () => {
+    const t0 = Date.UTC(2026, 11, 8, 10, 0, 0);
+    const t1 = Date.UTC(2026, 11, 8, 10, 10, 0);
+    const t2 = Date.UTC(2026, 11, 8, 10, 20, 0);
+    const events = [
+      { stopLoss: { toString: () => '88000' }, effectiveFrom: new Date(t0), stopClientOrderId: 'sl_m_S' },
+      { stopLoss: { toString: () => '91000' }, effectiveFrom: new Date(t1), stopClientOrderId: 'tsl_m_91000_S' },
+      { stopLoss: { toString: () => '95000' }, effectiveFrom: new Date(t2), stopClientOrderId: 'tsl_m_95000_S' },
+    ];
+
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: new Date(t0) })),
+      upsert: jest.fn(async () => ({})),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-multi',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '95000' },
+        openedAt: new Date(t0),
+        stopEvents: events,
+      },
+    ]);
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue(null);
+
+    // Negative control: every bar stays above its interval stop (89k > 88k, 92k > 91k, 96k > 95k)
+    (svc as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor((t0 + 60_000) / 1000), open: 89500, high: 90000, low: 89000, close: 89800, volume: 1 },
+      { time: Math.floor((t1 + 60_000) / 1000), open: 92500, high: 93000, low: 92000, close: 92800, volume: 1 },
+      { time: Math.floor((t2 + 60_000) / 1000), open: 96500, high: 97000, low: 96000, close: 96800, volume: 1 },
+    ]);
+    expect(await svc.reconcileMissedStops()).toBe(0);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Positive control: bar between T1 and T2 dips to 90.5k (< 91k) -> closes at 91000.00
+    (svc as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor((t0 + 60_000) / 1000), open: 89500, high: 90000, low: 89000, close: 89800, volume: 1 },
+      { time: Math.floor((t1 + 60_000) / 1000), open: 92000, high: 92100, low: 90500, close: 90800, volume: 1 },
+    ]);
+    expect(await svc.reconcileMissedStops()).toBe(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-multi', 'STOP_LOSS', '91000.00');
+  });
+
+  it('advances tick watermark from happy path (>=30s), blocks on position.findMany throw, uses gapGen counter, and enforces monotonic watermark (#3)', async () => {
+    const { svc } = makeTradingMock();
+    let storedWatermark = new Date(Date.UTC(2026, 11, 8, 10, 0, 0));
+    const upsertCalls: Date[] = [];
+
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: storedWatermark })),
+      upsert: jest.fn(async ({ create }: any) => {
+        upsertCalls.push(create.at);
+        storedWatermark = create.at;
+        return { key: 'last_processed_tick_at', at: create.at };
+      }),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => []);
+    (svc as any).prisma.shadowTrade = { findMany: jest.fn(async () => []) };
+
+    const t1 = storedWatermark.getTime() + 60_000;
+    const t2 = t1 + 40_000;
+    jest.useFakeTimers().setSystemTime(t1);
+    await svc.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '95000',
+      bestBid: '94999',
+      bestAsk: '95001',
+      spreadUsd: '2',
+      spreadBps: '0.2',
+      hasBook: true,
+      usdThb: '34',
+      updatedAt: new Date(t1).toISOString(),
+    } as any);
+    jest.setSystemTime(t2);
+    await svc.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '95050',
+      bestBid: '95049',
+      bestAsk: '95051',
+      spreadUsd: '2',
+      spreadBps: '0.2',
+      hasBook: true,
+      usdThb: '34',
+      updatedAt: new Date(t2).toISOString(),
+    } as any);
+    jest.useRealTimers();
+    // Positive control: happy-path ticks advance watermark!
+    expect(upsertCalls.length).toBeGreaterThanOrEqual(1);
+    expect(upsertCalls[upsertCalls.length - 1].getTime()).toBe(t2);
+
+    // position.findMany throws -> must NOT advance watermark
+    upsertCalls.length = 0;
+    (svc as any).prisma.position.findMany = jest.fn(async () => {
+      throw new Error('DB blip');
+    });
+    await svc.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '95100',
+      bestBid: '95099',
+      bestAsk: '95101',
+      spreadUsd: '2',
+      spreadBps: '0.2',
+      hasBook: true,
+      usdThb: '34',
+      updatedAt: new Date(t2 + 40_000).toISOString(),
+    } as any);
+    expect(upsertCalls).toHaveLength(0);
+
+    // Monotonic watermark: older t1 < storedWatermark (t2) must NOT overwrite
+    await (svc as any).writeWatermark(new Date(t1));
+    expect(storedWatermark.getTime()).toBe(t2);
+
+    // Generation counter race: markGapPending() arrives while reconcile A is in-flight -> A must NOT clear gapPending
+    let releaseFindMany!: (rows: any[]) => void;
+    (svc as any).prisma.position.findMany = jest.fn(
+      () => new Promise<any[]>((r) => { releaseFindMany = r; }),
+    );
+    (svc as any).markGapPending();
+    const recA = svc.reconcileMissedStops();
+    await new Promise((r) => setTimeout(r, 5));
+    (svc as any).markGapPending(); // new gap arrives mid-flight!
+    releaseFindMany([]);
+    await recA;
+    expect((svc as any).gapPending).toBe(true);
+
+    // Rerun B completes with no newer gap -> clears gapPending
+    (svc as any).prisma.position.findMany = jest.fn(async () => []);
+    await svc.reconcileMissedStops();
+    expect((svc as any).gapPending).toBe(false);
+    svc.onModuleDestroy();
+  });
+
+  it('keeps gapPending=true and schedules runRecoveryCycle retry when writeWatermark throws, and clears on retry (#4)', async () => {
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.position.findMany = jest.fn(async () => []);
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => null),
+      upsert: jest
+        .fn()
+        .mockRejectedValueOnce(new Error('DB write timeout'))
+        .mockResolvedValue({}),
+    };
+    const exSpy = jest.spyOn(svc, 'reconcileExchangeState').mockResolvedValue({ ok: true } as any);
+
+    await svc.reconcileMissedStops();
+    expect((svc as any).gapPending).toBe(true);
+    expect((svc as any).reconcileRetryTimer).not.toBeNull();
+
+    // Verify retry calls runRecoveryCycle -> reconcileExchangeState & clears gapPending
+    await svc.runRecoveryCycle();
+    expect((svc as any).gapPending).toBe(false);
+    expect(exSpy).toHaveBeenCalled();
+
+    // Control: upsert succeeds on first run -> no retry timer scheduled
+    expect((svc as any).reconcileRetryTimer).toBeNull();
+    svc.onModuleDestroy();
+  });
+
+  it('fails loudly when positionStopEvent.create throws in create tx and ratchet tx (#6)', async () => {
+    const { svc } = makeTradingMock({
+      costModel: 'BINANCE_SPOT',
+      botBalanceThb: { toString: () => '5000' },
+    });
+    const origTx = (svc as any).prisma.$transaction;
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
+      origTx(async (tx: any) => {
+        tx.positionStopEvent = {
+          create: jest.fn(async () => {
+            throw new Error('stop_events insert failed');
+          }),
+        };
+        return fn(tx);
+      }),
+    );
+
+    await expect(
+      svc.openBotPosition({
+        rule: 'TURTLE_H4',
+        side: 'LONG',
+        entryPrice: '90000',
+        slDistanceUsd: 2000,
+        setupTag: 'Fail loud',
+        entryNote: 'test',
+      }),
+    ).rejects.toThrow('stop_events insert failed');
   });
 });

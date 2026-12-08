@@ -421,6 +421,9 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([]),
       },
+      positionStopEvent: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       paperAccount: {
         findUnique: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue({ ...mockAccount, botEnabled: false, circuitBreakerTripped: true }),
@@ -618,6 +621,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         findMany: jest.fn().mockResolvedValue([]),
         update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('48950.00') }),
       },
+      positionStopEvent: { create: jest.fn().mockResolvedValue({}) },
       paperAccount: {
         findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue(mockAccount),
@@ -626,6 +630,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
     };
     const prismaMock = {
       position: { findUnique: jest.fn().mockResolvedValue(mockPos) },
+      positionStopEvent: { findMany: jest.fn().mockResolvedValue([]) },
       paperAccount: { findUnique: jest.fn().mockResolvedValue(mockAccount) },
       $transaction: jest.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
     } as unknown as PrismaService;
@@ -644,13 +649,16 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
       queryOrderByClientId: jest.fn().mockResolvedValue({
-        symbol: 'BTCUSDT',
-        orderId: 888,
-        clientOrderId: 'sl_pos-sl-filled_S',
-        origQty: '0.00100',
-        executedQty: '0.00100',
-        cummulativeQuoteQty: '48.95',
-        status: 'FILLED',
+        kind: 'found',
+        order: {
+          symbol: 'BTCUSDT',
+          orderId: 888,
+          clientOrderId: 'sl_pos-sl-filled_S',
+          origQty: '0.00100',
+          executedQty: '0.00100',
+          cummulativeQuoteQty: '48.95',
+          status: 'FILLED',
+        },
       }),
       cancelOpenOrders: jest.fn(),
       executeSpotOrder: jest.fn(),
@@ -765,8 +773,10 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       position: {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('91950.00') }),
       },
+      positionStopEvent: { create: jest.fn().mockResolvedValue({}) },
       paperAccount: {
         findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue(mockAccount),
@@ -778,6 +788,10 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([mockPos]),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      positionStopEvent: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn().mockResolvedValue({}),
       },
       shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
       paperAccount: {
@@ -805,23 +819,29 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       queryOrderByClientId: jest.fn(async (_sym: string, cid: string) => {
         if (cid === tslClientId) {
           return {
-            symbol: 'BTCUSDT',
-            orderId: 999,
-            clientOrderId: tslClientId,
-            origQty: '0.00100',
-            executedQty: '0.00100',
-            cummulativeQuoteQty: '91.95',
-            status: 'FILLED',
+            kind: 'found',
+            order: {
+              symbol: 'BTCUSDT',
+              orderId: 999,
+              clientOrderId: tslClientId,
+              origQty: '0.00100',
+              executedQty: '0.00100',
+              cummulativeQuoteQty: '91.95',
+              status: 'FILLED',
+            },
           };
         }
         return {
-          symbol: 'BTCUSDT',
-          orderId: 998,
-          clientOrderId: cid,
-          origQty: '0.00100',
-          executedQty: '0',
-          cummulativeQuoteQty: '0',
-          status: 'CANCELED',
+          kind: 'found',
+          order: {
+            symbol: 'BTCUSDT',
+            orderId: 998,
+            clientOrderId: cid,
+            origQty: '0.00100',
+            executedQty: '0',
+            cummulativeQuoteQty: '0',
+            status: 'CANCELED',
+          },
         };
       }),
       cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
@@ -839,7 +859,9 @@ describe('ExecutionAdapter & WS Kline Close', () => {
     expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
 
     // 2. When SL is NOT filled, closePosition uses per-order cancelOrderByClientId (not cancelOpenOrders)
-    (executionMock.queryOrderByClientId as jest.Mock).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    (executionMock.queryOrderByClientId as jest.Mock)
+      .mockResolvedValueOnce({ kind: 'not_found' })
+      .mockResolvedValueOnce({ kind: 'not_found' });
     (executionMock.executeSpotOrder as jest.Mock).mockResolvedValueOnce({
       mode: 'BINANCE_TESTNET',
       exchangeOrderId: '777',
@@ -908,5 +930,413 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       where: { id: 'personal' },
       data: { costModel: 'BINANCE_SPOT' },
     });
+  });
+
+  it('returns {kind: not_found} ONLY on Binance -2013 and throws on -1021 / 500 / non-JSON (P0-1)', async () => {
+    const adapter = new ExecutionAdapterService(
+      makeConfig({
+        EXECUTION_MODE: 'BINANCE_TESTNET',
+        BINANCE_BASE_URL: 'https://testnet.binance.vision',
+        BINANCE_API_KEY: 'key',
+        BINANCE_API_SECRET: 'secret',
+      }),
+    );
+
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ symbol: 'BTCUSDT', orderId: 11, clientOrderId: 'c1', status: 'FILLED', origQty: '0.001', executedQty: '0.001', cummulativeQuoteQty: '90' }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ code: -2013, msg: 'Order does not exist.' }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ code: -1021, msg: 'Timestamp for this request is outside of the recvWindow.' }),
+      } as unknown as Response);
+
+    try {
+      const found = await adapter.queryOrderByClientId('BTCUSDT', 'c1');
+      expect(found).toEqual(expect.objectContaining({ kind: 'found' }));
+
+      const missing = await adapter.queryOrderByClientId('BTCUSDT', 'c2');
+      expect(missing).toEqual({ kind: 'not_found' });
+
+      await expect(adapter.queryOrderByClientId('BTCUSDT', 'c3')).rejects.toThrow(BadRequestException);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('settles old tsl_ FILLED via settleFromExchangeFill without SELL/klines, trips CB on gapped NEW/PARTIAL/not_found, waits on missing quote, and skips exchange live ticks during gapPending (P0-1)', async () => {
+    const mockAccount = {
+      id: 'personal',
+      vaultBalanceThb: new Decimal('1000'),
+      botBalanceThb: new Decimal('500'),
+      initialVaultThb: new Decimal('1000'),
+      initialBotThb: new Decimal('1000'),
+      botHighWaterMarkThb: new Decimal('1000'),
+      botPeakEquityThb: new Decimal('1000'),
+      skimTriggerPct: new Decimal('5'),
+      skimMode: 'HYBRID_50_50',
+      riskPerTradePct: new Decimal('1'),
+      maxDrawdownPct: new Decimal('15'),
+      costModel: 'BINANCE_SPOT',
+      botEnabled: true,
+      turtleEnabled: true,
+      macroGuardEnabled: true,
+      strategyTimeframe: '4h',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      notifyChannel: 'LINE_BRIDGE',
+      notifyWebhookUrl: null,
+      lineUserId: null,
+      lineChannelToken: null,
+      notifyApiKey: null,
+      notifyOnOpen: false,
+      notifyOnTrailLock: false,
+      notifyOnClose: false,
+      notifyOnCircuitBreaker: true,
+      notifyDailySummary: false,
+    };
+    const mockPos = {
+      id: 'pos-ex-p01',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('90000.00'),
+      quantity: new Decimal('0.00105'),
+      marginUsedThb: new Decimal('3213.0000'),
+      initialRiskUsd: new Decimal('2.00'),
+      initialRiskThb: new Decimal('68.00'),
+      fxRateAtEntry: new Decimal('34.00'),
+      initialStopLoss: new Decimal('88000.00'),
+      stopLoss: new Decimal('96000.00'),
+      takeProfit: null,
+      trailLocked: true,
+      openedAt: new Date(Date.UTC(2026, 11, 8, 9, 0, 0)),
+      stopEvents: [
+        { stopLoss: new Decimal('88000.00'), stopClientOrderId: 'sl_pos-ex-p01_S', effectiveFrom: new Date(Date.UTC(2026, 11, 8, 9, 0, 0)) },
+        { stopLoss: new Decimal('95000.50'), stopClientOrderId: 'tsl_os-ex-p01_95000_S', effectiveFrom: new Date(Date.UTC(2026, 11, 8, 9, 30, 0)) },
+        { stopLoss: new Decimal('96000.00'), stopClientOrderId: 'tsl_os-ex-p01_96000_S', effectiveFrom: new Date(Date.UTC(2026, 11, 8, 10, 0, 0)) },
+      ],
+    };
+
+    const txMock = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      position: {
+        findUnique: jest.fn().mockResolvedValue(mockPos),
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('95000.00') }),
+      },
+      paperAccount: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
+        update: jest.fn().mockResolvedValue(mockAccount),
+      },
+      ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
+    };
+    const prismaMock = {
+      position: {
+        findUnique: jest.fn().mockResolvedValue(mockPos),
+        findMany: jest.fn().mockResolvedValue([mockPos]),
+      },
+      shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
+      positionStopEvent: {
+        findMany: jest.fn().mockResolvedValue(mockPos.stopEvents),
+      },
+      runtimeState: {
+        findUnique: jest.fn().mockResolvedValue({ key: 'last_processed_tick_at', at: new Date(Date.UTC(2026, 11, 8, 9, 15, 0)) }),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      paperAccount: {
+        findUnique: jest.fn().mockResolvedValue(mockAccount),
+        update: jest.fn().mockResolvedValue({ ...mockAccount, botEnabled: false, circuitBreakerTripped: true }),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(txMock)),
+    } as unknown as PrismaService;
+
+    let currentQuote: any = {
+      symbol: 'BTCUSDT',
+      bestBid: '94000.00',
+      bestAsk: '94001.00',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    };
+    const marketMock = {
+      getLatest: jest.fn(() => currentQuote),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+      get1mKlinesSince: jest.fn(),
+    } as unknown as MarketService;
+
+    const executionMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_sym: string, cid: string) => {
+        if (cid === 'tsl_os-ex-p01_95000_S') {
+          return {
+            kind: 'found',
+            order: {
+              symbol: 'BTCUSDT',
+              orderId: 555,
+              clientOrderId: cid,
+              origQty: '0.00100',
+              executedQty: '0.00100',
+              cummulativeQuoteQty: '95.00',
+              status: 'FILLED',
+            },
+          };
+        }
+        return { kind: 'not_found' };
+      }),
+      cancelOrderByClientId: jest.fn(),
+      cancelOpenOrders: jest.fn(),
+      executeSpotOrder: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prismaMock, marketMock, new EventEmitter2(), executionMock);
+
+    // 1. handleLiveTick must skip exchange-mode position while gapPending=true, and close when gapPending=false (Nit control)
+    const closeSpy = jest.spyOn(trading, 'closePosition').mockResolvedValue(null);
+    (trading as any).markGapPending();
+    await trading.handleLiveTick(currentQuote);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
+    (trading as any).gapPending = false;
+    await trading.handleLiveTick(currentQuote);
+    expect(closeSpy).toHaveBeenCalledWith(mockPos.id, 'STOP_LOSS', '94000.00');
+    closeSpy.mockRestore();
+
+    // 2. Old tsl_ (with 95000.495 -> _95000 stored id) FILLED -> settles with ZERO SELL/cancel/klines
+    const closed = await trading.reconcileMissedStops();
+    expect(closed).toBe(1);
+    expect(marketMock.get1mKlinesSince).not.toHaveBeenCalled();
+    expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
+    expect(executionMock.cancelOrderByClientId).not.toHaveBeenCalled();
+    expect(executionMock.cancelOpenOrders).not.toHaveBeenCalled();
+
+    // 3. SL NEW while no fresh quote -> stays pending, NO CB
+    currentQuote = null;
+    (prismaMock.paperAccount.update as jest.Mock).mockClear();
+    (executionMock.queryOrderByClientId as jest.Mock).mockImplementation(async (_s: string, cid: string) =>
+      cid === 'tsl_os-ex-p01_96000_S'
+        ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 556, clientOrderId: cid, origQty: '0.00100', executedQty: '0', cummulativeQuoteQty: '0', price: '95520.00', stopPrice: '96000.00', status: 'NEW' } }
+        : { kind: 'not_found' },
+    );
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).not.toHaveBeenCalled();
+
+    // 4. SL NEW while fresh bestBid < limitPrice -> trips CB
+    currentQuote = {
+      symbol: 'BTCUSDT',
+      bestBid: '94000.00',
+      bestAsk: '94001.00',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    };
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ botEnabled: false, circuitBreakerTripped: true }),
+      }),
+    );
+
+    // 5. PARTIALLY_FILLED comparing executedQty vs order.origQty (0.00040 < 0.00100) -> CB
+    (prismaMock.paperAccount.update as jest.Mock).mockClear();
+    (executionMock.queryOrderByClientId as jest.Mock).mockImplementation(async (_s: string, cid: string) =>
+      cid === 'tsl_os-ex-p01_96000_S'
+        ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 557, clientOrderId: cid, origQty: '0.00100', executedQty: '0.00040', cummulativeQuoteQty: '38.40', status: 'PARTIALLY_FILLED' } }
+        : { kind: 'not_found' },
+    );
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ botEnabled: false, circuitBreakerTripped: true }),
+      }),
+    );
+    expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
+
+    // 6. All SL IDs return not_found -> fail closed (CB + no SELL)
+    (prismaMock.paperAccount.update as jest.Mock).mockClear();
+    (executionMock.queryOrderByClientId as jest.Mock).mockResolvedValue({ kind: 'not_found' });
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ botEnabled: false, circuitBreakerTripped: true }),
+      }),
+    );
+    expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
+
+    // 7. Both queryOrderByClientId callers handle -1021 error vs found/not_found cleanly:
+    // 7a. closePosition throws on -1021 and never calls cancel or SELL
+    (executionMock.queryOrderByClientId as jest.Mock).mockRejectedValueOnce(
+      new BadRequestException('Binance -1021 Timestamp skew'),
+    );
+    await expect(trading.closePosition(mockPos.id, 'MANUAL')).rejects.toThrow(BadRequestException);
+    expect(executionMock.cancelOrderByClientId).not.toHaveBeenCalled();
+    expect(executionMock.executeSpotOrder).not.toHaveBeenCalled();
+
+    // 7b. placeStopLossWithRetry adopts NEW order from {kind:'found'} and rethrows on -1021
+    (executionMock as any).placeSpotStopLossOrder = jest
+      .fn()
+      .mockRejectedValue(new Error('502 Bad Gateway'));
+    (executionMock.queryOrderByClientId as jest.Mock).mockResolvedValueOnce({
+      kind: 'found',
+      order: { symbol: 'BTCUSDT', orderId: 700, clientOrderId: 'sl_1_S', status: 'NEW', origQty: '0.001', executedQty: '0' },
+    });
+    const adopted = await (trading as any).placeStopLossWithRetry({
+      symbol: 'BTCUSDT',
+      quantityBtc: '0.00100',
+      stopPriceUsd: '90000.00',
+      clientOrderId: 'sl_1_S',
+    });
+    expect(adopted.status).toBe('NEW');
+
+    (executionMock.queryOrderByClientId as jest.Mock).mockRejectedValue(
+      new BadRequestException('Binance -1021 Timestamp skew'),
+    );
+    await expect(
+      (trading as any).placeStopLossWithRetry(
+        { symbol: 'BTCUSDT', quantityBtc: '0.00100', stopPriceUsd: '90000.00', clientOrderId: 'sl_1_S' },
+        1,
+      ),
+    ).rejects.toThrow('502 Bad Gateway');
+
+    // 8. Exchange reconcile vs closePosition race (#8): re-read shows CLOSED -> NO CB; re-read OPEN -> trips CB
+    (executionMock.queryOrderByClientId as jest.Mock).mockResolvedValue({ kind: 'not_found' });
+    (prismaMock.paperAccount.update as jest.Mock).mockClear();
+    (prismaMock.position.findUnique as jest.Mock).mockResolvedValueOnce({ ...mockPos, status: 'CLOSED' });
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).not.toHaveBeenCalled();
+
+    (prismaMock.position.findUnique as jest.Mock).mockResolvedValueOnce({ ...mockPos, status: 'OPEN' });
+    await trading.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ botEnabled: false, circuitBreakerTripped: true }),
+      }),
+    );
+
+    // 9. Parity check (#2 nit): TS id matches SQL seed formula for 95000.50 -> _95001
+    expect(buildDeterministicClientOrderId('tsl', `${mockPos.id.slice(-10)}_${new Decimal('95000.50').toFixed(0)}`, 'SELL')).toBe(
+      'tsl_pos-ex-p01_95001_S',
+    );
+
+    trading.onModuleDestroy();
+  });
+
+  it('handleLiveTick in exchange mode while gapPending=true allows TAKE_PROFIT, skips live STOP_LOSS, and still evaluates SIM STOP_LOSS (#4)', async () => {
+    const livePos = {
+      id: 'pos-live-tp-4',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('98000.00'),
+      quantity: new Decimal('0.00100'),
+      stopLoss: new Decimal('94000.00'),
+      takeProfit: new Decimal('105000.00'),
+      openedAt: new Date(),
+    };
+    const simPos = {
+      id: 'pos-sim-sl-4',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: true,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('98000.00'),
+      quantity: new Decimal('0.00100'),
+      stopLoss: new Decimal('94000.00'),
+      takeProfit: new Decimal('105000.00'),
+      openedAt: new Date(),
+    };
+
+    const findManyMock = jest.fn().mockResolvedValue([livePos]);
+    const prismaMock = {
+      position: { findMany: findManyMock },
+      shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
+      runtimeState: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+    } as unknown as PrismaService;
+
+    const marketMock = {
+      getLatest: jest.fn(),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+    } as unknown as MarketService;
+
+    const executionMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prismaMock, marketMock, new EventEmitter2(), executionMock);
+    const closeSpy = jest.spyOn(trading, 'closePosition').mockResolvedValue(null);
+    (trading as any).markGapPending();
+
+    // Case 1: exchange mode, gapPending=true, bid >= TP -> closePosition('TAKE_PROFIT') MUST be called
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '105000.50',
+      bestBid: '105000.00',
+      bestAsk: '105001.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.10',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-live-tp-4', 'TAKE_PROFIT', '105000.00');
+
+    // Case 2: exchange mode, gapPending=true, bid <= SL on live position -> closePosition MUST NOT be called
+    closeSpy.mockClear();
+    findManyMock.mockResolvedValue([livePos]);
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '93500.50',
+      bestBid: '93500.00',
+      bestAsk: '93501.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.11',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Case 3 (control): same setup, isSimulated=true, bid <= SL -> closePosition('STOP_LOSS') MUST be called
+    closeSpy.mockClear();
+    findManyMock.mockResolvedValue([simPos]);
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '93500.50',
+      bestBid: '93500.00',
+      bestAsk: '93501.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.11',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-sim-sl-4', 'STOP_LOSS', '93500.00');
+
+    closeSpy.mockRestore();
+    trading.onModuleDestroy();
   });
 });

@@ -119,16 +119,22 @@ function createHarness(
     ),
   } as unknown as MarketService;
 
-  const trading = {
+  const trading: Record<string, any> = {
     ensureAccount: jest.fn(async () => account),
     openBotPosition: jest.fn(async (p) => ({ id: 'pos-1', ...p })),
     ratchetTrailingStops: jest.fn(async () => 0),
     reconcileMissedStops: jest.fn(async () => 0),
+    reconcileExchangeState: jest.fn(async () => ({ ok: true })),
+    markGapPending: jest.fn(),
+    runRecoveryCycle: jest.fn(async () => {
+      await trading.reconcileMissedStops();
+      await trading.reconcileExchangeState();
+    }),
     sendDailySummary: jest.fn(async () => opts.sendSummaryResult ?? { ok: true }),
-  } as unknown as TradingService;
+  };
 
   const events = new EventEmitter2();
-  const bot = new BotService(config, prisma, redis, market, trading, events);
+  const bot = new BotService(config, prisma, redis, market, trading as unknown as TradingService, events);
 
   return {
     bot,
@@ -370,5 +376,52 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     await hStrictDown.bot.refreshAndEvaluate();
     await hStrictDown.bot.refreshAndEvaluate();
     expect(hStrictDown.trading.sendDailySummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs boot recovery (reconcileMissedStops -> reconcileExchangeState) before refreshAndEvaluate, and re-runs on first WS open (P0-1)', async () => {
+    const h = createHarness();
+    ((h.bot as any).config.get as jest.Mock).mockImplementation((k: string, def?: string) =>
+      k === 'MARKET_STREAM_ENABLED' ? 'true' : def === 'true' ? 'false' : def,
+    );
+    const callOrder: string[] = [];
+    let releaseFirst!: () => void;
+    let firstRun = true;
+
+    (h.trading as any).markGapPending = jest.fn(() => callOrder.push('markGapPending'));
+    (h.trading as any).reconcileMissedStops = jest.fn(async () => {
+      callOrder.push('reconcileMissedStops');
+      if (firstRun) {
+        firstRun = false;
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+      }
+      return 0;
+    });
+    (h.trading as any).reconcileExchangeState = jest.fn(async () => {
+      callOrder.push('reconcileExchangeState');
+      return { ok: true };
+    });
+    const refreshSpy = jest.spyOn(h.bot, 'refreshAndEvaluate').mockImplementation(async () => {
+      callOrder.push('refreshAndEvaluate');
+    });
+
+    h.bot.onModuleInit();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(refreshSpy).not.toHaveBeenCalled();
+
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // WS first open arrives after boot recovery -> runs second recovery
+    h.bot.handleWsReconnected();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect((h.trading.reconcileMissedStops as jest.Mock).mock.calls.length).toBe(2);
+    expect((h.trading.reconcileExchangeState as jest.Mock).mock.calls.length).toBe(2);
+    expect(callOrder.indexOf('refreshAndEvaluate')).toBeGreaterThan(
+      callOrder.indexOf('reconcileExchangeState'),
+    );
+    h.bot.onModuleDestroy();
   });
 });

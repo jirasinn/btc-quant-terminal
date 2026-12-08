@@ -1,0 +1,178 @@
+# Engineering Rules for AI Coding Agents (money / exchange / trading systems)
+
+> Drop this into the agent's project rules (e.g. AGENTS.md or the tool's workspace rules).
+> Origin: btc-quant-terminal review 2026-12-08. The failure patterns it found:
+> - commits said "TDD fix" but the tests did not assert the bug, and one fix regressed (E-M1)
+> - Binance API behaviour (newClientOrderId) was assumed, not checked
+> - exchange calls were designed for the happy path only
+> - docs, CV and study notes were not updated with the code
+
+## 1. Plan before code
+1. **Restate the scope.** Restate the goal, the non-goals and the files you expect to touch.
+2. **Pre-mortem.** For every external call (exchange, DB, Redis, HTTP), list four outcomes:
+   - SUCCESS
+   - DEFINITE FAILURE
+   - UNKNOWN (timeout, 5xx, connection reset after send)
+   - PARTIAL
+
+   Each outcome needs an explicit code path.
+3. **State machine.**
+   - Write the states for every entity with external side effects. Examples:
+     - Order: INTENT → SENT → ACKED → PARTIAL → FILLED / CANCELED / EXPIRED / UNKNOWN
+     - Position: OPEN → CLOSING → CLOSED
+   - Persist the state before acting.
+4. **Invariants.** Write them down and test them. Examples:
+   - The ledger sum equals the position P&L.
+   - Every open position has exactly one live protective stop.
+   - Exchange balance equals DB balance within tolerance, in both directions.
+5. **Third-party API assumptions.**
+   - Verify each one against official docs and cite the URL.
+   - If you cannot verify it, write "UNVERIFIED" and design as if it were false.
+6. **Name the failing test first.** Say which test fails on today's code.
+7. **Smallest change.** Make the smallest change that restores the invariants. One concern per PR.
+
+## 2. Rules for money and exchange code
+- **Intent before act.** Write a PENDING order row (clientOrderId, side, qty) before sending.
+- **Unknown is not failed.**
+  - On timeout, 5xx or non-JSON, query by clientOrderId before any retry.
+  - Never blind-retry.
+  - A client order id is a lookup key, not a guarantee against duplicates.
+- **Never remove protection before its replacement is confirmed.**
+  - Place the new order, then cancel the old one, or use an atomic cancel-replace.
+  - If a removal is unavoidable and the next step fails, restore it and alert.
+- **Claim then act.**
+  - Make an atomic status transition first, e.g. `UPDATE … SET status='CLOSING' WHERE status='OPEN'` and require count == 1.
+  - Then call the exchange. Then settle.
+  - Never hold a DB transaction or lock across a network call.
+- **One owner per decision.** Exactly one component owns the exit: the exchange stop or the app, never both.
+- **Book reality.**
+  - Record the executed qty, average price and the actual commission (and its asset) from the exchange.
+  - Never record intended or modelled values.
+- **Reconcile both directions.**
+  - Flag missing and surplus assets.
+  - If reconciliation itself fails, alert.
+  - Dedupe repeated alerts.
+- **Stamp the venue.**
+  - Put the venue/mode on every position and order.
+  - Refuse actions across venues.
+  - Refuse to boot a live mode while records from another venue are open.
+- **Fail closed.** On missing or stale price, stale data or unknown config: refuse, alert and stay consistent.
+- **Error handling.**
+  - Never write `catch {}`.
+  - Never use `void promise` without `.catch`.
+  - Every catch must either rethrow, or log, alert and leave the state consistent.
+  - Put alerts in `finally` when a loop can abort.
+- **Time-dependent logic must use state history.** Example: compare each bar with the stop that was in force at that time, not the current stop.
+- **Comments state facts, not hopes.** Delete any comment that promises a guarantee the code does not provide.
+
+## 3. Tests
+- **Red first.**
+  - Run the new test on the old code and paste the failing output.
+  - It must fail for the reason the bug describes.
+- **Mutation check.** Revert the fix, or invert the condition. The test must fail again.
+- **Table-driven external outcomes.** Cover:
+  - FILLED
+  - PARTIALLY_FILLED
+  - EXPIRED
+  - REJECTED
+  - timeout
+  - 5xx
+  - 429/418
+  - clock-skew error
+  - success at the exchange followed by a lost response
+- **Concurrency tests** for every claim-then-act path, run against the real DB in integration.
+- **Invariant tests** for the ledger and the positions.
+- **Honest test names.** A test name describes what it asserts. Never name a test after a ticket it does not prove.
+
+## 4. Self-review before handoff (run each lens as a separate pass)
+1. **Bugs only:** logic errors, null, race conditions, off-by-one. Give the exact line, the reason and the fix.
+2. **Edge cases:** empty, null, 0, negative, max, concurrent, timeout, partial, malformed, restart mid-operation.
+3. **Error handling:**
+   - Look for swallowed exceptions, unchecked promises and log-and-continue paths.
+   - Rate it 1–10.
+4. **Compatibility:**
+   - Env vars and their defaults.
+   - DB schema, with migration and rollback.
+   - API fields.
+   - Deploy and compose changes.
+   - Behaviour when the VPS restarts.
+5. **Missing tests:** the 3 most dangerous untested paths, each with test code.
+6. **Senior view:** what will hurt in 6 months, and whether the abstraction is at the right level.
+7. **Simplify:** only changes that are genuinely simpler.
+8. **Adversarial:**
+   - For each claimed fix, try to prove it is NOT fixed.
+   - Trace every caller, including boot, reconnect, kill switch, LINE and the UI.
+9. **Claims audit:**
+   - Grep README, docs, UI text, and portfolio notes for statements about the changed behaviour.
+   - Update them or list them.
+
+## 5. Definition of done
+- Report the commands you ran and their real output: tsc, unit tests, integration tests.
+- **Report:**
+  - files changed
+  - tests added, with proof they failed before the fix
+  - docs and claims updated
+  - migrations, with rollback steps
+  - risks that remain
+- Label every statement Verified, Inferred or Unverified.
+- No "fixed", "hardened" or "validated" in commits, README or CV without a test or script that proves it.
+- Commit messages say what changed, without adjectives.
+
+## 6. Process
+- Never commit to main. Use a branch and a PR; the owner reviews and merges.
+- Get a cross-model review: before merging, give the diff to a different agent or model with no context and ask it to refute the change.
+- Pin deploy images by commit SHA. Never use `:latest` for anything that can trade.
+- Keep a claims ledger: every public number (README, CV, UI) maps to the script or test that produces it, and CI checks they match.
+
+## 7. Stage prompts
+**PLAN:**
+> "Before writing code: restate the goal and non-goals. For every external call, list SUCCESS / FAILURE / UNKNOWN / PARTIAL and how each is handled. Draw the state machine, list the invariants, cite docs for every API assumption, and name the failing test. Do not write code yet."
+
+**CODE:**
+> "Implement only the approved plan. Write the failing test first and show its output on the old code. Then implement, then show the passing output and a mutation check. Follow the money/exchange rules. No commits."
+
+**REVIEW:**
+> "Review this diff with each lens separately: bugs, edge cases, error handling (rate 1–10), compatibility, missing tests (write them), senior view, simplify. Then try to refute each claimed fix by tracing all callers. Then list every doc/UI/portfolio claim affected. Cite path:line for everything. Say 'none' explicitly when a lens finds nothing."
+
+## 8. Repo specifics (`btc-quant-terminal`)
+- **Verification commands:**
+  - `npx tsc --noEmit`
+  - `npx jest`
+  - Local integration tests (requires Postgres):
+    ```powershell
+    docker compose up -d postgres
+    $env:DATABASE_URL="postgresql://btcquant:btcquant_dev_password@127.0.0.1:5434/btc_terminal?schema=public"
+    npx prisma migrate deploy
+    $env:RUN_INTEGRATION_TESTS="true"; npx jest src/trading/trading.integration.spec.ts
+    ```
+- **Branch & PR flow:** Work on `fix/*` (or `feat/*`) branches and open a PR; the owner reviews and merges. Never commit or push directly to `main`.
+- **VPS / Execution safety:** Never switch `EXECUTION_MODE` on the VPS while any position is `OPEN`.
+- **Strategy discipline:** Never tune strategy parameters.
+- **Claims & numbers:** Every performance number in `README.md` must come from `research/results.json` with a reproducible command.
+- **Line citations:** Every `path:line` reference in plans, reviews, or reports must include the commit SHA (e.g., `trading.service.ts:981 @ 5baaf6d`).
+
+## 9. Review protocol (Claude reviewer → you)
+
+Findings from the reviewer live as GitHub issues in the **PRIVATE** repo `jirasinn/btc-quant-terminal-reviews`. This code repo is **PUBLIC**.
+
+- **Always pass `-R jirasinn/btc-quant-terminal-reviews`** to every `gh issue` command. Never open, copy or quote review findings in this public repo (issues, commits, PRs, README, code comments): refer to them by number only, e.g. `Refs jirasinn/btc-quant-terminal-reviews#12`.
+- **Reviews are claims, not orders.** The reviewer can be wrong. Check each claim in the code before acting (`[V]` = reviewer verified, `[I]` = inferred, `[R]` = external docs; each finding says how to prove it wrong). Act on what you confirmed; reject with evidence what you could not.
+- **Learn, don't just patch.** Read the reasoning sections ("ทำไมต้องคิดแบบนี้", followup comments) too. Adopt a lesson only after you checked it holds; questions or a challenge to the reasoning go in a comment with label `discuss`.
+- **Before starting work:** read the latest round and the open findings:
+  ```powershell
+  gh issue list -R jirasinn/btc-quant-terminal-reviews --label review-round --limit 1
+  gh issue list -R jirasinn/btc-quant-terminal-reviews --state open --label review
+  gh issue view <n> -R jirasinn/btc-quant-terminal-reviews --comments
+  ```
+  Work P0 → P1 → P2. Read the "ทำไมต้องคิดแบบนี้" section, not only the fix.
+- **When you fix one:** commit with `Refs jirasinn/btc-quant-terminal-reviews#<n>` (not `fixes`), then comment on the issue: commit SHA, what changed, test name and its fail-before/pass-after output. Add label `needs-verify`.
+- **Never close a review issue yourself.** Only the reviewer closes after verifying (`verified`) or reopens with evidence (`reopened`).
+- **If you disagree:** comment the reason with evidence (`path:line @ sha`, docs, test output) and add label `rejected`. Do not silently skip a finding.
+- **Lessons:** for each `lesson` issue you agree with, add a 1–3 line summary to the Lessons section below and comment "moved to AGENTS.md". If you disagree, argue it in the issue.
+  This file is public once committed: write the **generic principle only**. No file names, line numbers, or description of a weakness that is not fixed yet; those stay in the private issue.
+
+## 10. Lessons (agreed from review `lesson` issues)
+
+- Every "must not happen" assertion needs a paired "must happen" control in the same setup; ask which test turns red if the guard is deleted, and keep test names strictly honest to what the body proves. (reviews#9)
+- Never add duck-typing or silent no-op guards in production code to satisfy incomplete mocks — fix the mock instead; safety writes must fail loudly and roll back, and fallbacks must never recreate the bug being fixed. (reviews#10)
+- Use generation counters (not booleans) for async pending flags touched by multiple flows, advance checkpoints/watermarks monotonically from the happy path only, and trace all lock callers before adding a non-re-entrant mutex. (reviews#11)
