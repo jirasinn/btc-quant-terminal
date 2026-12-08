@@ -1233,4 +1233,110 @@ describe('ExecutionAdapter & WS Kline Close', () => {
 
     trading.onModuleDestroy();
   });
+
+  it('handleLiveTick in exchange mode while gapPending=true allows TAKE_PROFIT, skips live STOP_LOSS, and still evaluates SIM STOP_LOSS (#4)', async () => {
+    const livePos = {
+      id: 'pos-live-tp-4',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('98000.00'),
+      quantity: new Decimal('0.00100'),
+      stopLoss: new Decimal('94000.00'),
+      takeProfit: new Decimal('105000.00'),
+      openedAt: new Date(),
+    };
+    const simPos = {
+      id: 'pos-sim-sl-4',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: true,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('98000.00'),
+      quantity: new Decimal('0.00100'),
+      stopLoss: new Decimal('94000.00'),
+      takeProfit: new Decimal('105000.00'),
+      openedAt: new Date(),
+    };
+
+    const findManyMock = jest.fn().mockResolvedValue([livePos]);
+    const prismaMock = {
+      position: { findMany: findManyMock },
+      shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
+      runtimeState: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+    } as unknown as PrismaService;
+
+    const marketMock = {
+      getLatest: jest.fn(),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+    } as unknown as MarketService;
+
+    const executionMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prismaMock, marketMock, new EventEmitter2(), executionMock);
+    const closeSpy = jest.spyOn(trading, 'closePosition').mockResolvedValue(null);
+    (trading as any).markGapPending();
+
+    // Case 1: exchange mode, gapPending=true, bid >= TP -> closePosition('TAKE_PROFIT') MUST be called
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '105000.50',
+      bestBid: '105000.00',
+      bestAsk: '105001.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.10',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-live-tp-4', 'TAKE_PROFIT', '105000.00');
+
+    // Case 2: exchange mode, gapPending=true, bid <= SL on live position -> closePosition MUST NOT be called
+    closeSpy.mockClear();
+    findManyMock.mockResolvedValue([livePos]);
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '93500.50',
+      bestBid: '93500.00',
+      bestAsk: '93501.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.11',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // Case 3 (control): same setup, isSimulated=true, bid <= SL -> closePosition('STOP_LOSS') MUST be called
+    closeSpy.mockClear();
+    findManyMock.mockResolvedValue([simPos]);
+    await trading.handleLiveTick({
+      symbol: 'BTCUSDT',
+      price: '93500.50',
+      bestBid: '93500.00',
+      bestAsk: '93501.00',
+      spreadUsd: '1.00',
+      spreadBps: '0.11',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    } as any);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith('pos-sim-sl-4', 'STOP_LOSS', '93500.00');
+
+    closeSpy.mockRestore();
+    trading.onModuleDestroy();
+  });
 });
