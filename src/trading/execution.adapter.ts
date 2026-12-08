@@ -29,6 +29,7 @@ export interface SpotOrderExecutionResult {
   clientOrderId: string;
   status: 'FILLED' | 'PARTIALLY_FILLED' | 'EXPIRED' | 'REJECTED';
   executedQtyBtc: string;
+  netReceivedQtyBtc: string;
   avgFillPriceUsd: string;
   commissionUsd: string;
   signalPriceUsd: string;
@@ -107,6 +108,8 @@ export interface ReconciliationReport {
   exchangeTotalBtc: string;
   driftBtc: string;
   openOrdersCount: number;
+  slCoveredQtyBtc: string;
+  exchangeFreeUsdt?: string;
   missingStopOrder: boolean;
   reasonTh?: string;
 }
@@ -220,12 +223,30 @@ export function evaluateReconciliationDrift(params: {
   exchangeFreeBtc: Decimal;
   exchangeLockedBtc: Decimal;
   openOrdersCount: number;
+  openOrders?: OpenExchangeOrder[];
+  exchangeFreeUsdt?: string;
   toleranceBtc?: Decimal;
 }): Omit<ReconciliationReport, 'mode' | 'checkedAt'> {
   const tol = params.toleranceBtc ?? new Decimal('0.00001');
   const exchangeTotal = params.exchangeFreeBtc.plus(params.exchangeLockedBtc);
   const drift = exchangeTotal.minus(params.localOpenQtyBtc);
-  const missingStopOrder = params.localOpenQtyBtc.gt(tol) && params.openOrdersCount === 0;
+
+  const slCoveredQty = params.openOrders
+    ? params.openOrders
+        .filter(
+          (o) =>
+            o.side.toUpperCase() === 'SELL' &&
+            (o.type.toUpperCase() === 'STOP_LOSS_LIMIT' || o.type.toUpperCase() === 'STOP_LOSS'),
+        )
+        .reduce((sum, o) => sum.plus(o.origQty || '0'), new Decimal(0))
+    : params.openOrdersCount > 0
+      ? params.localOpenQtyBtc
+      : new Decimal(0);
+
+  const missingStopOrder = params.openOrders
+    ? params.localOpenQtyBtc.gt(tol) && slCoveredQty.lt(params.localOpenQtyBtc.minus(tol))
+    : params.localOpenQtyBtc.gt(tol) && params.openOrdersCount === 0;
+
   const deficit = drift.lt(tol.neg());
 
   const reasons: string[] = [];
@@ -235,7 +256,9 @@ export function evaluateReconciliationDrift(params: {
     );
   }
   if (missingStopOrder) {
-    reasons.push('พบ Position เปิดอยู่แต่ไม่มี Stop-Loss Order ค้างบน Binance');
+    reasons.push(
+      `พบ Position เปิดอยู่ (${params.localOpenQtyBtc.toFixed(5)} BTC) แต่ Stop-Loss SELL บน Binance ครอบคลุมเพียง ${slCoveredQty.toFixed(5)} BTC`,
+    );
   }
 
   return {
@@ -245,7 +268,9 @@ export function evaluateReconciliationDrift(params: {
     exchangeLockedBtc: params.exchangeLockedBtc.toFixed(5),
     exchangeTotalBtc: exchangeTotal.toFixed(5),
     driftBtc: drift.toFixed(5),
-    openOrdersCount: params.openOrdersCount,
+    openOrdersCount: params.openOrders ? params.openOrders.length : params.openOrdersCount,
+    slCoveredQtyBtc: slCoveredQty.toFixed(5),
+    ...(params.exchangeFreeUsdt !== undefined ? { exchangeFreeUsdt: params.exchangeFreeUsdt } : {}),
     missingStopOrder,
     ...(reasons.length ? { reasonTh: reasons.join(' · ') } : {}),
   };
@@ -307,6 +332,7 @@ export function parseBinanceSpotOrderResponse(
       clientOrderId: raw.clientOrderId,
       status: raw.status === 'REJECTED' ? 'REJECTED' : 'EXPIRED',
       executedQtyBtc: '0.00000',
+      netReceivedQtyBtc: '0.00000',
       avgFillPriceUsd: '0.00',
       commissionUsd: '0.000000',
       signalPriceUsd: new Decimal(signalPriceUsd).toFixed(2),
@@ -335,6 +361,7 @@ export function parseBinanceSpotOrderResponse(
   }
 
   let commissionUsd = new Decimal(0);
+  let btcFeeQty = new Decimal(0);
   for (const f of fills) {
     const comm = new Decimal(f.commission || '0');
     if (comm.lte(0)) continue;
@@ -342,9 +369,19 @@ export function parseBinanceSpotOrderResponse(
     if (asset === 'USDT' || asset === 'USDC' || asset === 'FDUSD' || asset === 'BUSD') {
       commissionUsd = commissionUsd.plus(comm);
     } else if (asset === 'BTC') {
+      btcFeeQty = btcFeeQty.plus(comm);
       commissionUsd = commissionUsd.plus(comm.mul(avgPrice));
     }
   }
+
+  const netReceivedQtyBtc =
+    side === 'BUY'
+      ? Decimal.max(0, executedQty.minus(btcFeeQty))
+          .div('0.00001')
+          .toDecimalPlaces(0, Decimal.ROUND_DOWN)
+          .mul('0.00001')
+          .toFixed(5)
+      : executedQty.toFixed(5);
 
   const sig = new Decimal(signalPriceUsd);
   const adverseSlippage =
@@ -360,6 +397,7 @@ export function parseBinanceSpotOrderResponse(
     clientOrderId: raw.clientOrderId,
     status: raw.status === 'FILLED' ? 'FILLED' : 'PARTIALLY_FILLED',
     executedQtyBtc: executedQty.toFixed(5),
+    netReceivedQtyBtc,
     avgFillPriceUsd: avgPrice.toFixed(2),
     commissionUsd: commissionUsd.toFixed(6),
     signalPriceUsd: sig.toFixed(2),
@@ -451,6 +489,23 @@ export class ExecutionAdapterService {
     return res;
   }
 
+  private async safeReadJson<T>(res: globalThis.Response): Promise<{ json: T | null; rawText: string }> {
+    const rawText = typeof res.text === 'function' ? await res.text() : '';
+    if (!rawText && typeof res.json === 'function') {
+      try {
+        const j = (await res.json()) as T;
+        return { json: j, rawText: '' };
+      } catch {
+        return { json: null, rawText: '' };
+      }
+    }
+    try {
+      return { json: JSON.parse(rawText) as T, rawText };
+    } catch {
+      return { json: null, rawText };
+    }
+  }
+
   private assertExchangeReady(): { mode: ExecutionMode; baseUrl: string; apiKey: string; apiSecret: string } {
     const mode = this.getMode();
     if (mode === 'BINANCE_LIVE' && !this.isLiveArmed()) {
@@ -464,7 +519,24 @@ export class ExecutionAdapterService {
         `โหมด ${mode} ต้องตั้งค่า BINANCE_API_KEY และ BINANCE_API_SECRET ก่อนส่งคำสั่ง`,
       );
     }
-    return { mode, baseUrl: this.getBaseUrl(), apiKey, apiSecret };
+    const baseUrl = this.getBaseUrl();
+    let hostname = '';
+    try {
+      hostname = new URL(baseUrl).hostname.toLowerCase();
+    } catch {
+      throw new BadRequestException(`BINANCE_BASE_URL ไม่ถูกต้อง: ${baseUrl}`);
+    }
+    if (mode === 'BINANCE_TESTNET' && hostname !== 'testnet.binance.vision') {
+      throw new BadRequestException(
+        `โหมด BINANCE_TESTNET ต้องใช้ testnet.binance.vision เท่านั้น (พบ ${hostname})`,
+      );
+    }
+    if (mode === 'BINANCE_LIVE' && !/^api([1-4]|-gcp)?\.binance\.com$/.test(hostname)) {
+      throw new BadRequestException(
+        `โหมด BINANCE_LIVE ต้องใช้ api*.binance.com เท่านั้น (พบ ${hostname})`,
+      );
+    }
+    return { mode, baseUrl, apiKey, apiSecret };
   }
 
   async executeSpotOrder(req: PlaceSpotOrderRequest): Promise<SpotOrderExecutionResult> {
@@ -486,6 +558,7 @@ export class ExecutionAdapterService {
         clientOrderId: req.clientOrderId,
         status: 'REJECTED',
         executedQtyBtc: '0.00000',
+        netReceivedQtyBtc: '0.00000',
         avgFillPriceUsd: '0.00',
         commissionUsd: '0.000000',
         signalPriceUsd: new Decimal(req.signalPriceUsd).toFixed(2),
@@ -508,6 +581,7 @@ export class ExecutionAdapterService {
         clientOrderId: req.clientOrderId,
         status: 'FILLED',
         executedQtyBtc: qty.toFixed(5),
+        netReceivedQtyBtc: qty.toFixed(5),
         avgFillPriceUsd: refPrice.toFixed(2),
         commissionUsd: feeUsd.toFixed(6),
         signalPriceUsd: new Decimal(req.signalPriceUsd).toFixed(2),
@@ -546,9 +620,12 @@ export class ExecutionAdapterService {
     });
     const latencyMs = Date.now() - startedAt;
 
-    const payload = (await res.json()) as BinanceSpotOrderRaw & { code?: number; msg?: string };
-    if (!res.ok) {
-      const errMsg = `Binance Spot API error (${res.status} / code=${payload?.code ?? 'unknown'}): ${payload?.msg ?? 'Request failed'}`;
+    const { json: payload, rawText } = await this.safeReadJson<
+      BinanceSpotOrderRaw & { code?: number; msg?: string }
+    >(res);
+    if (!res.ok || !payload) {
+      const snippet = rawText.replace(/\s+/g, ' ').slice(0, 120);
+      const errMsg = `Binance Spot API error (${res.status} / code=${payload?.code ?? 'non-json'}): ${payload?.msg ?? (snippet || 'Request failed')}`;
       this.logger.warn(errMsg);
       throw new BadRequestException(errMsg);
     }
@@ -576,10 +653,13 @@ export class ExecutionAdapterService {
       signal: AbortSignal.timeout(8_000),
     });
     if (res.status === 404 || res.status === 400) return null;
-    if (!res.ok) {
-      throw new BadRequestException(`Failed to query order ${clientOrderId} (${res.status})`);
+    const { json, rawText } = await this.safeReadJson<BinanceSpotOrderRaw>(res);
+    if (!res.ok || !json) {
+      throw new BadRequestException(
+        `Failed to query order ${clientOrderId} (${res.status}): ${rawText.slice(0, 100)}`,
+      );
     }
-    return (await res.json()) as BinanceSpotOrderRaw;
+    return json;
   }
 
   async getExchangeBalances(): Promise<{ mode: ExecutionMode; balances: ExchangeBalanceEntry[] }> {
@@ -600,13 +680,15 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const data = (await res.json()) as {
+    const { json: data, rawText } = await this.safeReadJson<{
       balances?: Array<{ asset: string; free: string; locked: string }>;
       code?: number;
       msg?: string;
-    };
-    if (!res.ok) {
-      throw new BadRequestException(`Binance account error (${res.status}): ${data?.msg ?? 'Failed'}`);
+    }>(res);
+    if (!res.ok || !data) {
+      throw new BadRequestException(
+        `Binance account error (${res.status}): ${data?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
+      );
     }
 
     const wanted = new Set(['BTC', 'USDT']);
@@ -653,16 +735,16 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const payload = (await res.json()) as {
+    const { json: payload, rawText } = await this.safeReadJson<{
       orderId?: number | string;
       clientOrderId?: string;
       status?: string;
       code?: number;
       msg?: string;
-    };
-    if (!res.ok) {
+    }>(res);
+    if (!res.ok || !payload) {
       throw new BadRequestException(
-        `Binance Stop-Loss API error (${res.status} / code=${payload?.code ?? 'unknown'}): ${payload?.msg ?? 'Failed'}`,
+        `Binance Stop-Loss API error (${res.status} / code=${payload?.code ?? 'non-json'}): ${payload?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
       );
     }
 
@@ -692,7 +774,7 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const data = (await res.json()) as
+    const { json: data, rawText } = await this.safeReadJson<
       | Array<{
           orderId: number | string;
           clientOrderId: string;
@@ -704,12 +786,13 @@ export class ExecutionAdapterService {
           stopPrice?: string;
           status: string;
         }>
-      | { code?: number; msg?: string };
+      | { code?: number; msg?: string }
+    >(res);
 
     if (!res.ok || !Array.isArray(data)) {
-      const errObj = !Array.isArray(data) ? data : undefined;
+      const errObj = data && !Array.isArray(data) ? data : undefined;
       throw new BadRequestException(
-        `Binance openOrders error (${res.status}): ${errObj?.msg ?? 'Failed'}`,
+        `Binance openOrders error (${res.status}): ${errObj?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
       );
     }
 
@@ -742,19 +825,57 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const data = (await res.json()) as unknown[] | { code?: number; msg?: string };
+    const { json: data, rawText } = await this.safeReadJson<unknown[] | { code?: number; msg?: string }>(res);
 
     if (!res.ok) {
-      const errObj = !Array.isArray(data) ? data : undefined;
-      // Binance returns -2011 ("Unknown order sent") when no open orders exist
+      const errObj = data && !Array.isArray(data) ? data : undefined;
       if (errObj?.code === -2011) {
         return { canceledCount: 0 };
       }
       throw new BadRequestException(
-        `Binance cancelOpenOrders error (${res.status} / code=${errObj?.code ?? 'unknown'}): ${errObj?.msg ?? 'Failed'}`,
+        `Binance cancelOpenOrders error (${res.status} / code=${errObj?.code ?? 'non-json'}): ${errObj?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
       );
     }
 
     return { canceledCount: Array.isArray(data) ? data.length : 0 };
+  }
+
+  async cancelOrderByClientId(
+    symbol: string,
+    clientOrderId: string,
+  ): Promise<{ canceled: boolean }> {
+    if (!this.isExchangeMode()) return { canceled: false };
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      origClientOrderId: clientOrderId,
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/order?${params.toString()}`, {
+      method: 'DELETE',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { json: payload, rawText } = await this.safeReadJson<{
+      orderId?: number | string;
+      status?: string;
+      code?: number;
+      msg?: string;
+    }>(res);
+
+    if (!res.ok) {
+      if (res.status === 404 || payload?.code === -2011) {
+        return { canceled: false };
+      }
+      throw new BadRequestException(
+        `Binance cancelOrder error (${res.status} / code=${payload?.code ?? 'non-json'}): ${payload?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
+      );
+    }
+
+    return { canceled: true };
   }
 }

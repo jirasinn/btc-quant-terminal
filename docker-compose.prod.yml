@@ -83,6 +83,7 @@ services:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3006/api/health || exit 1"]
       interval: 30s
       timeout: 5s
+      start_period: 20s
       retries: 3
 
   line-bot:
