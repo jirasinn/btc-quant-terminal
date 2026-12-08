@@ -501,7 +501,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const tfTh = this.tfLabelTh(tf);
     const tick = this.market.getLatest();
     const openLiveCount = await this.prisma.position.count({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, rule: 'TURTLE_H4' },
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false, rule: 'TURTLE_H4' },
     });
 
     const nextCloseIso = this.snapshot.closedBarTime
