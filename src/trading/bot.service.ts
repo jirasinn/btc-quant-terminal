@@ -104,7 +104,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     );
     void this.trading.reconcileMissedStops();
     if (typeof this.trading.reconcileExchangeState === 'function') {
-      void this.trading.reconcileExchangeState();
+      void this.trading
+        .reconcileExchangeState()
+        .catch((err) =>
+          this.logger.warn(
+            `Initial exchange reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
     }
     void this.refreshAndEvaluate();
     this.refreshTimer = setInterval(() => void this.refreshAndEvaluate(), 60_000);
@@ -243,7 +249,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       if (this.reconcileTickCounter >= 5) {
         this.reconcileTickCounter = 0;
         if (typeof this.trading.reconcileExchangeState === 'function') {
-          void this.trading.reconcileExchangeState();
+          void this.trading
+            .reconcileExchangeState()
+            .catch((err) =>
+              this.logger.warn(
+                `Periodic exchange reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            );
         }
       }
 

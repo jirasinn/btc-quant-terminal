@@ -397,8 +397,9 @@ export class ExecutionAdapterService {
   }
 
   private getCredentials(): { apiKey: string; apiSecret: string } {
-    const apiKey = (this.config?.get<string>('BINANCE_API_KEY') ?? process.env.BINANCE_API_KEY ?? '').trim();
-    const apiSecret = (this.config?.get<string>('BINANCE_API_SECRET') ?? process.env.BINANCE_API_SECRET ?? '').trim();
+    const clean = (v?: string) => (v ?? '').trim().replace(/^["']|["']$/g, '').trim();
+    const apiKey = clean(this.config?.get<string>('BINANCE_API_KEY') ?? process.env.BINANCE_API_KEY);
+    const apiSecret = clean(this.config?.get<string>('BINANCE_API_SECRET') ?? process.env.BINANCE_API_SECRET);
     return { apiKey, apiSecret };
   }
 
