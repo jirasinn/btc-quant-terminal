@@ -8,10 +8,18 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { Side } from '@prisma/client';
-import { BTC_TICK_EVENT, BTC_WS_RECONNECTED_EVENT, BtcTick, MarketService } from '../market/market.service';
+import {
+  BTC_KLINE_CLOSED_EVENT,
+  BTC_TICK_EVENT,
+  BTC_WS_RECONNECTED_EVENT,
+  BtcKlineClosedEvent,
+  BtcTick,
+  MarketService,
+} from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { SimulateSignalDto } from './dto/trading.dto';
+import { buildDeterministicClientOrderId } from './execution.adapter';
 import {
   computeD1MacroRegime,
   computeTurtleH4Snapshot,
@@ -70,6 +78,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
   private lastProcessedBarTime: number | null = null;
   private skippedStaleSignalOnBoot = false;
+  private reconcileTickCounter = 0;
   private dailySummarySentDate: string | null = null;
   private dailySummaryRetryUntil = 0;
   private readonly logs: BotDecisionLog[] = [];
@@ -94,6 +103,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       'BTC Turtle + D1 Macro engine started',
     );
     void this.trading.reconcileMissedStops();
+    if (typeof this.trading.reconcileExchangeState === 'function') {
+      void this.trading.reconcileExchangeState();
+    }
     void this.refreshAndEvaluate();
     this.refreshTimer = setInterval(() => void this.refreshAndEvaluate(), 60_000);
   }
@@ -131,6 +143,14 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     this.logs.unshift(entry);
     if (this.logs.length > 60) this.logs.length = 60;
     this.events.emit(BOT_ACTIVITY_EVENT, entry);
+  }
+
+  @OnEvent(BTC_KLINE_CLOSED_EVENT)
+  handleKlineClosed(ev: BtcKlineClosedEvent): void {
+    const activeTf = this.activeTimeframe ?? '4h';
+    if (ev.interval === activeTf && !this.refreshing) {
+      void this.refreshAndEvaluate();
+    }
   }
 
   @OnEvent(BTC_TICK_EVENT)
@@ -218,6 +238,14 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       );
 
       await this.maybeSendDailySummary();
+
+      this.reconcileTickCounter += 1;
+      if (this.reconcileTickCounter >= 5) {
+        this.reconcileTickCounter = 0;
+        if (typeof this.trading.reconcileExchangeState === 'function') {
+          void this.trading.reconcileExchangeState();
+        }
+      }
 
       const barTime = this.snapshot.closedBarTime;
       if (!barTime || barTime === this.lastProcessedBarTime) return;
@@ -318,6 +346,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
 
     const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
+    const signalPriceUsd =
+      this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;
+    const clientOrderId = buildDeterministicClientOrderId(
+      'btc',
+      `${tf}-${barTime}`,
+      signal === 'LONG' ? 'BUY' : 'SELL',
+    );
     const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));
     const tfTag = tf === '1h' ? '1H Fast' : '4H Steady';
 
@@ -328,6 +363,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         isSimulated: false,
         side: signal,
         entryPrice,
+        signalPriceUsd,
+        clientOrderId,
         slDistanceUsd: slDist,
         tpDistanceUsd: null,
         setupTag: `Turtle ${tfTag} · Donchian 20/10`,

@@ -216,3 +216,14 @@ export class TestWebhookDto {
   @MaxLength(200)
   notifyApiKey?: string;
 }
+
+export class KillSwitchDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  reason?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  flatten?: boolean;
+}

@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import {
@@ -28,6 +29,14 @@ import {
   UpdateBotConfigDto,
 } from './dto/trading.dto';
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
+import {
+  buildDeterministicClientOrderId,
+  checkSpotStopLossMinNotional,
+  evaluateReconciliationDrift,
+  ExecutionAdapterService,
+  ReconciliationReport,
+  SpotOrderExecutionResult,
+} from './execution.adapter';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
   applyVenueOrderFilters,
@@ -60,6 +69,8 @@ export interface OpenBotPositionParams {
   explicitRiskThb?: string | null;
   setupTag: string;
   entryNote: string;
+  signalPriceUsd?: string;
+  clientOrderId?: string;
   liveGuards?: {
     maxOpenSameRule?: number;
     forbidOppositeBotSide?: boolean;
@@ -77,6 +88,7 @@ export class TradingService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly market: MarketService,
     private readonly events: EventEmitter2,
+    @Optional() private readonly execution?: ExecutionAdapterService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -479,10 +491,121 @@ export class TradingService implements OnModuleInit {
     await this.ensureAccount();
     const isSimulated = Boolean(params.isSimulated);
     const fx = new Decimal(this.market.getUsdThb());
-    const entry = new Decimal(params.entryPrice);
+    let entry = new Decimal(params.entryPrice);
     const slDist = new Decimal(params.slDistanceUsd);
     if (entry.lte(0) || slDist.lte(0)) {
       throw new BadRequestException('Invalid entry price or stop-loss distance');
+    }
+
+    let preExecuted: SpotOrderExecutionResult | null = null;
+    let noteWithExec = params.entryNote;
+
+    // Never hold PostgreSQL FOR UPDATE across an external HTTP call to Binance
+    if (!isSimulated && this.execution?.isExchangeMode()) {
+      const preAcc = await this.prisma.paperAccount.findUniqueOrThrow({
+        where: { id: PERSONAL_ACCOUNT_ID },
+      });
+      if (params.rule !== 'MANUAL' && (!preAcc.botEnabled || !preAcc.turtleEnabled || preAcc.circuitBreakerTripped)) {
+        return null;
+      }
+      if (preAcc.costModel !== 'BINANCE_SPOT') {
+        throw new BadRequestException('ExecutionAdapter รองรับเฉพาะโหมด BINANCE_SPOT ในระยะนี้');
+      }
+      if (params.side === 'SHORT') {
+        throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
+      }
+      if (params.liveGuards) {
+        const preOpenLive = await this.prisma.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        });
+        if (
+          params.liveGuards.maxOpenSameRule !== undefined &&
+          preOpenLive.filter((p) => p.rule === params.rule).length >= params.liveGuards.maxOpenSameRule
+        ) {
+          return null;
+        }
+        if (
+          params.liveGuards.forbidOppositeBotSide &&
+          preOpenLive.some((p) => p.rule !== 'MANUAL' && p.side !== params.side)
+        ) {
+          return null;
+        }
+      }
+
+      const preOpenMarginRows = await this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        select: { marginUsedThb: true },
+      });
+      const preMarginInUse = preOpenMarginRows.reduce(
+        (sum, r) => sum.plus(r.marginUsedThb.toString()),
+        new Decimal(0),
+      );
+      const preBotFree = new Decimal(preAcc.botBalanceThb.toString());
+      if (preBotFree.lte(0)) {
+        throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+      }
+      const preEquity = preBotFree.plus(preMarginInUse);
+      const preRiskPct = new Decimal(preAcc.riskPerTradePct.toString());
+      const preDefaultRisk = Decimal.max(new Decimal('1'), preEquity.mul(preRiskPct).div(100));
+      const preRiskThb = params.explicitRiskThb
+        ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
+        : preDefaultRisk;
+      const preRiskUsd = fx.gt(0) ? preRiskThb.div(fx) : new Decimal('0.3');
+      let preQty = preRiskUsd.div(slDist);
+      if (preQty.mul(entry).mul(fx).gt(preBotFree)) {
+        preQty = preBotFree.div(entry.mul(fx));
+      }
+      const preFiltered = applyVenueOrderFilters(preQty, entry, preAcc.costModel);
+      if (!preFiltered.executable) {
+        if (params.rule === 'MANUAL') {
+          throw new BadRequestException(preFiltered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
+        }
+        this.logger.warn(preFiltered.reasonTh || 'Order below exchange floor — skipping entry');
+        return null;
+      }
+
+      const preSlPrice = entry.minus(slDist);
+      if (preSlPrice.lte(0)) {
+        throw new BadRequestException('Stop Loss distance exceeds entry price');
+      }
+      const slNotionalCheck = checkSpotStopLossMinNotional(preFiltered.qty, preSlPrice);
+      if (!slNotionalCheck.ok) {
+        if (params.rule === 'MANUAL') {
+          throw new BadRequestException(slNotionalCheck.reasonTh);
+        }
+        this.logger.warn(slNotionalCheck.reasonTh ?? 'SL notional below Binance Spot minimum');
+        return null;
+      }
+
+      const clientOrderId =
+        params.clientOrderId ??
+        buildDeterministicClientOrderId('opn', `${Date.now()}`, 'BUY');
+      const execRes = await this.execution.executeSpotOrder({
+        symbol: PRIMARY_SYMBOL,
+        side: 'BUY',
+        quantityBtc: preFiltered.qty.toFixed(5),
+        signalPriceUsd: params.signalPriceUsd ?? params.entryPrice,
+        referenceBookPriceUsd: params.entryPrice,
+        clientOrderId,
+      });
+
+      if (
+        execRes.status === 'EXPIRED' ||
+        execRes.status === 'REJECTED' ||
+        new Decimal(execRes.executedQtyBtc).lte(0)
+      ) {
+        this.logger.warn(
+          `Spot entry skipped (${execRes.status}): ${execRes.rejectReason ?? `clientOrderId=${clientOrderId}`}`,
+        );
+        if (params.rule === 'MANUAL') {
+          throw new ConflictException(execRes.rejectReason ?? `คำสั่งซื้อไม่สำเร็จ (${execRes.status})`);
+        }
+        return null;
+      }
+
+      preExecuted = execRes;
+      entry = new Decimal(execRes.avgFillPriceUsd);
+      noteWithExec = `${params.entryNote} [EXEC:${execRes.mode} orderId=${execRes.exchangeOrderId} slip=${execRes.slippageBps}bps ${execRes.latencyMs}ms]`;
     }
 
     const slPrice = params.side === 'LONG' ? entry.minus(slDist) : entry.plus(slDist);
@@ -546,20 +669,24 @@ export class TradingService implements OnModuleInit {
           throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
         }
 
-        if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {
-          quantityBtc = botFree.div(entry.mul(fx));
-        }
-
-        const filtered = applyVenueOrderFilters(quantityBtc, entry, acc.costModel);
-        if (!filtered.executable) {
-          if (params.rule === 'MANUAL') {
-            throw new BadRequestException(filtered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
+        if (preExecuted) {
+          quantityBtc = new Decimal(preExecuted.executedQtyBtc);
+        } else {
+          if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {
+            quantityBtc = botFree.div(entry.mul(fx));
           }
-          this.logger.warn(filtered.reasonTh || 'Order below exchange floor — skipping entry');
-          return null;
-        }
 
-        quantityBtc = filtered.qty;
+          const filtered = applyVenueOrderFilters(quantityBtc, entry, acc.costModel);
+          if (!filtered.executable) {
+            if (params.rule === 'MANUAL') {
+              throw new BadRequestException(filtered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
+            }
+            this.logger.warn(filtered.reasonTh || 'Order below exchange floor — skipping entry');
+            return null;
+          }
+
+          quantityBtc = filtered.qty;
+        }
         notionalThb = quantityBtc.mul(entry).mul(fx);
         riskUsd = quantityBtc.mul(slDist);
         riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
@@ -595,7 +722,7 @@ export class TradingService implements OnModuleInit {
           takeProfit: tpPrice ? new Prisma.Decimal(tpPrice.toFixed(2)) : null,
           session: classifyBangkokSession(new Date()),
           setupTag: params.setupTag,
-          entryNote: params.entryNote,
+          entryNote: noteWithExec,
         },
       });
 
@@ -642,6 +769,26 @@ export class TradingService implements OnModuleInit {
     }, MONEY_TX_OPTIONS);
 
     if (!created) return null;
+
+    if (!isSimulated && preExecuted && this.execution?.isExchangeMode() && created.pos.side === 'LONG' && created.pos.stopLoss) {
+      try {
+        await this.execution.placeSpotStopLossOrder({
+          symbol: created.pos.symbol,
+          quantityBtc: new Decimal(created.pos.quantity.toString()).toFixed(5),
+          stopPriceUsd: new Decimal(created.pos.stopLoss.toString()).toFixed(2),
+          clientOrderId: buildDeterministicClientOrderId('sl', created.pos.id, 'SELL'),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.error(`Failed to place server-side SL for ${created.pos.id}: ${msg}`);
+        void this.dispatchAlert(created.acc, {
+          event: 'CIRCUIT_BREAKER',
+          title: '⚠️ วาง Server-side Stop-Loss บน Binance ไม่สำเร็จ!',
+          description: `Position ${created.pos.id} เปิดอยู่โดยยังไม่มีคำสั่ง SL ค้างบนกระดาน: ${msg}`,
+          color: 'bad',
+        });
+      }
+    }
 
     if (created.acc.notifyOnOpen) {
       const simPrefix = isSimulated ? '[SIM ฝึกซ้อม] ' : '';
@@ -694,6 +841,31 @@ export class TradingService implements OnModuleInit {
       if (updated.count !== 1) continue;
       updatedCount++;
 
+      if (!pos.isSimulated && pos.side === 'LONG' && this.execution?.isExchangeMode()) {
+        try {
+          await this.execution.cancelOpenOrders(pos.symbol);
+          await this.execution.placeSpotStopLossOrder({
+            symbol: pos.symbol,
+            quantityBtc: new Decimal(pos.quantity.toString()).toFixed(5),
+            stopPriceUsd: next.newStopLoss.toFixed(2),
+            clientOrderId: buildDeterministicClientOrderId(
+              'tsl',
+              `${pos.id.slice(-10)}_${next.newStopLoss.toFixed(0)}`,
+              'SELL',
+            ),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.error(`Failed to replace trailing SL on Binance for ${pos.id}: ${msg}`);
+          void this.dispatchAlert(account, {
+            event: 'CIRCUIT_BREAKER',
+            title: '⚠️ อัปเดต Server-side Trailing SL ไม่สำเร็จ!',
+            description: `Position ${pos.id} อาจไม่มี SL ค้างบน Binance: ${msg}`,
+            color: 'bad',
+          });
+        }
+      }
+
       if (justLockedProfit && account.notifyOnTrailLock) {
         const simPrefix = pos.isSimulated ? '[SIM] ' : '';
         void this.dispatchAlert(account, {
@@ -744,6 +916,33 @@ export class TradingService implements OnModuleInit {
     }
     const fx = new Decimal(latest?.usdThb ?? this.market.getUsdThb());
 
+    let settledExitPrice = explicitExitPrice;
+    if (this.execution?.isExchangeMode()) {
+      const prePos = await this.prisma.position.findUnique({ where: { id: positionId } });
+      if (prePos && prePos.status === 'OPEN' && !prePos.isSimulated && prePos.side === 'LONG') {
+        await this.execution.cancelOpenOrders(prePos.symbol);
+        const refExit = explicitExitPrice ?? latest!.bestBid;
+        const closeRes = await this.execution.executeSpotOrder({
+          symbol: prePos.symbol,
+          side: 'SELL',
+          quantityBtc: new Decimal(prePos.quantity.toString()).toFixed(5),
+          signalPriceUsd: refExit,
+          referenceBookPriceUsd: refExit,
+          clientOrderId: buildDeterministicClientOrderId('cls', prePos.id, 'SELL'),
+        });
+        if (
+          closeRes.status === 'EXPIRED' ||
+          closeRes.status === 'REJECTED' ||
+          new Decimal(closeRes.executedQtyBtc).lte(0)
+        ) {
+          throw new ConflictException(
+            closeRes.rejectReason ?? `คำสั่งขายปิดไม้บน Binance ไม่สำเร็จ (${closeRes.status})`,
+          );
+        }
+        settledExitPrice = closeRes.avgFillPriceUsd;
+      }
+    }
+
     const result = await this.prisma.$transaction(async (tx) => {
       // Lock PaperAccount first, then Position — consistent lock order across all money txs
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
@@ -755,7 +954,7 @@ export class TradingService implements OnModuleInit {
       const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
 
       const exitStr =
-        explicitExitPrice ??
+        settledExitPrice ??
         (pos.side === 'LONG' ? latest!.bestBid : latest!.bestAsk);
       const exitPrice = new Decimal(exitStr);
 
@@ -1127,6 +1326,140 @@ export class TradingService implements OnModuleInit {
       }
     }
     return closedCount;
+  }
+
+  /**
+   * Compares local open live LONG BTC positions against Binance Spot balances (free + locked)
+   * and open protective stop orders. Trips circuit breaker fail-closed if drift or missing SL is found.
+   */
+  async reconcileExchangeState(): Promise<ReconciliationReport> {
+    const checkedAt = new Date().toISOString();
+    if (!this.execution?.isExchangeMode()) {
+      const skippedReport: ReconciliationReport = {
+        mode: 'PAPER',
+        checkedAt,
+        ok: true,
+        skipped: true,
+        localOpenQtyBtc: '0.00000',
+        exchangeFreeBtc: '0.00000',
+        exchangeLockedBtc: '0.00000',
+        exchangeTotalBtc: '0.00000',
+        driftBtc: '0.00000',
+        openOrdersCount: 0,
+        missingStopOrder: false,
+      };
+      this.execution?.setLastReconciliation(skippedReport);
+      return skippedReport;
+    }
+
+    const [{ mode, balances }, openOrders, openLongs] = await Promise.all([
+      this.execution.getExchangeBalances(),
+      this.execution.getOpenOrders(PRIMARY_SYMBOL),
+      this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, side: 'LONG' },
+        select: { quantity: true },
+      }),
+    ]);
+
+    const localOpenQtyBtc = openLongs.reduce(
+      (sum, r) => sum.plus(r.quantity.toString()),
+      new Decimal(0),
+    );
+    const btcBal = balances.find((b) => b.asset.toUpperCase() === 'BTC');
+    const exchangeFreeBtc = new Decimal(btcBal?.free ?? '0');
+    const exchangeLockedBtc = new Decimal(btcBal?.locked ?? '0');
+
+    const evalRes = evaluateReconciliationDrift({
+      localOpenQtyBtc,
+      exchangeFreeBtc,
+      exchangeLockedBtc,
+      openOrdersCount: openOrders.length,
+    });
+
+    const report: ReconciliationReport = {
+      mode,
+      checkedAt,
+      ...evalRes,
+    };
+    this.execution.setLastReconciliation(report);
+
+    if (!report.ok) {
+      const reason = report.reasonTh || 'Exchange reconciliation mismatch';
+      this.logger.error(`Reconciliation failed — tripping circuit breaker: ${reason}`);
+      const acc = await this.prisma.paperAccount.update({
+        where: { id: PERSONAL_ACCOUNT_ID },
+        data: {
+          botEnabled: false,
+          circuitBreakerTripped: true,
+          circuitBreakerReason: reason,
+        },
+      });
+      void this.dispatchAlert(acc, {
+        event: 'CIRCUIT_BREAKER',
+        title: '🚨 Exchange Reconciliation ไม่ตรงกัน — ล็อกบอททันที',
+        description: reason,
+        color: 'bad',
+        fields: [
+          { name: 'Local BTC', value: report.localOpenQtyBtc },
+          { name: 'Binance (Free+Locked)', value: report.exchangeTotalBtc },
+          { name: 'Open Stop Orders', value: String(report.openOrdersCount) },
+        ],
+      });
+    }
+
+    return report;
+  }
+
+  /**
+   * Emergency Kill Switch: disables bot, trips circuit breaker, cancels all open exchange orders,
+   * and optionally flattens open live positions.
+   */
+  async emergencyKillSwitch(opts?: { reason?: string; flatten?: boolean }) {
+    const reason = opts?.reason?.trim() || 'Emergency Kill Switch ถูกสั่งงานโดยผู้ใช้';
+    const acc = await this.prisma.paperAccount.update({
+      where: { id: PERSONAL_ACCOUNT_ID },
+      data: {
+        botEnabled: false,
+        circuitBreakerTripped: true,
+        circuitBreakerReason: reason,
+      },
+    });
+
+    let canceledOrders = 0;
+    if (this.execution?.isExchangeMode()) {
+      const cancelRes = await this.execution.cancelOpenOrders(PRIMARY_SYMBOL);
+      canceledOrders = cancelRes.canceledCount;
+    }
+
+    let closedPositions = 0;
+    if (opts?.flatten) {
+      const openLive = await this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+      });
+      for (const pos of openLive) {
+        const closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
+        if (closed) closedPositions += 1;
+      }
+    }
+
+    void this.dispatchAlert(acc, {
+      event: 'CIRCUIT_BREAKER',
+      title: '🛑 Emergency Kill Switch ทำงานแล้ว',
+      description: reason,
+      color: 'bad',
+      fields: [
+        { name: 'Cancel Open Orders', value: String(canceledOrders) },
+        { name: 'Flattened Positions', value: String(closedPositions) },
+      ],
+    });
+
+    return {
+      ok: true,
+      mode: this.execution?.getMode() ?? 'PAPER',
+      canceledOrders,
+      closedPositions,
+      reason,
+    };
   }
 
   /**

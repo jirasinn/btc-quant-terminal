@@ -1,7 +1,9 @@
 import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import { BotService } from './bot.service';
+import { ExecutionAdapterService } from './execution.adapter';
 import {
   DepositVaultDto,
+  KillSwitchDto,
   OpenPositionDto,
   ResetAccountDto,
   SimulateOutcomeDto,
@@ -18,7 +20,33 @@ export class TradingController {
   constructor(
     private readonly trading: TradingService,
     private readonly bot: BotService,
+    private readonly execution: ExecutionAdapterService,
   ) {}
+
+  @Get('execution/status')
+  getExecutionStatus() {
+    return this.execution.getStatus();
+  }
+
+  @Get('execution/balance')
+  getExecutionBalance() {
+    return this.execution.getExchangeBalances();
+  }
+
+  @Get('execution/open-orders')
+  getExecutionOpenOrders() {
+    return this.execution.getOpenOrders();
+  }
+
+  @Post('execution/reconcile')
+  reconcileExecution() {
+    return this.trading.reconcileExchangeState();
+  }
+
+  @Post('execution/kill-switch')
+  triggerKillSwitch(@Body() dto?: KillSwitchDto) {
+    return this.trading.emergencyKillSwitch(dto);
+  }
 
   @Get('account')
   getAccount() {

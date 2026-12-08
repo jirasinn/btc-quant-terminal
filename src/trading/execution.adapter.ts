@@ -1,0 +1,759 @@
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHmac } from 'crypto';
+import Decimal from 'decimal.js';
+
+export type ExecutionMode = 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE';
+export type SpotOrderType = 'LIMIT_IOC' | 'MARKET';
+
+export const DEFAULT_TESTNET_BASE_URL = 'https://testnet.binance.vision';
+export const DEFAULT_LIVE_BASE_URL = 'https://api.binance.com';
+export const DEFAULT_MAX_SLIPPAGE_BPS = 35; // 0.35%
+export const DEFAULT_SL_LIMIT_BUFFER_BPS = 50; // 0.50% below stopPrice for STOP_LOSS_LIMIT
+const MAX_RECENT_EXECUTIONS = 25;
+
+export interface PlaceSpotOrderRequest {
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  quantityBtc: string;
+  signalPriceUsd: string;
+  referenceBookPriceUsd: string;
+  clientOrderId: string;
+  maxSlippageBps?: number;
+  orderType?: SpotOrderType;
+}
+
+export interface SpotOrderExecutionResult {
+  mode: ExecutionMode;
+  exchangeOrderId: string | null;
+  clientOrderId: string;
+  status: 'FILLED' | 'PARTIALLY_FILLED' | 'EXPIRED' | 'REJECTED';
+  executedQtyBtc: string;
+  avgFillPriceUsd: string;
+  commissionUsd: string;
+  signalPriceUsd: string;
+  slippageBps: string;
+  latencyMs: number;
+  rawFillsCount: number;
+  executedAt: string;
+  rejectReason?: string;
+}
+
+export interface BinanceSpotFillRaw {
+  price: string;
+  qty: string;
+  commission: string;
+  commissionAsset: string;
+}
+
+export interface BinanceSpotOrderRaw {
+  symbol: string;
+  orderId: number | string;
+  clientOrderId: string;
+  transactTime?: number;
+  price?: string;
+  origQty: string;
+  executedQty: string;
+  cummulativeQuoteQty?: string;
+  status: string;
+  type?: string;
+  side?: string;
+  fills?: BinanceSpotFillRaw[];
+}
+
+export interface ExchangeBalanceEntry {
+  asset: string;
+  free: string;
+  locked: string;
+}
+
+export interface PlaceStopLossRequest {
+  symbol: string;
+  quantityBtc: string;
+  stopPriceUsd: string;
+  clientOrderId: string;
+  limitBufferBps?: number;
+}
+
+export interface StopLossOrderResult {
+  mode: ExecutionMode;
+  exchangeOrderId: string | null;
+  clientOrderId: string;
+  stopPriceUsd: string;
+  limitPriceUsd: string;
+  status: string;
+}
+
+export interface OpenExchangeOrder {
+  orderId: string;
+  clientOrderId: string;
+  symbol: string;
+  side: string;
+  type: string;
+  origQty: string;
+  price: string;
+  stopPrice: string;
+  status: string;
+}
+
+export interface ReconciliationReport {
+  mode: ExecutionMode;
+  checkedAt: string;
+  ok: boolean;
+  skipped?: boolean;
+  localOpenQtyBtc: string;
+  exchangeFreeBtc: string;
+  exchangeLockedBtc: string;
+  exchangeTotalBtc: string;
+  driftBtc: string;
+  openOrdersCount: number;
+  missingStopOrder: boolean;
+  reasonTh?: string;
+}
+
+export interface ExecutionAdapterStatus {
+  mode: ExecutionMode;
+  baseUrl: string;
+  configured: boolean;
+  liveArmed: boolean;
+  maxSlippageBps: number;
+  orderType: SpotOrderType;
+  recentExecutions: SpotOrderExecutionResult[];
+  lastReconciliation: ReconciliationReport | null;
+}
+
+/**
+ * Builds a deterministic, Binance-safe `newClientOrderId` (<= 36 chars, `[a-zA-Z0-9_-]`)
+ * so network retries never create duplicate orders on the exchange.
+ */
+export function buildDeterministicClientOrderId(
+  prefix: string,
+  tag: string,
+  side: 'BUY' | 'SELL',
+): string {
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 6) || 'ord';
+  const cleanTag = tag.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || '0';
+  const sideCode = side === 'BUY' ? 'B' : 'S';
+  return `${cleanPrefix}_${cleanTag}_${sideCode}`.slice(0, 36);
+}
+
+/** Signs a Binance REST query string using HMAC-SHA256 hex digest. */
+export function signBinanceQuery(queryString: string, apiSecret: string): string {
+  return createHmac('sha256', apiSecret).update(queryString).digest('hex');
+}
+
+/**
+ * Computes a limit price for LIMIT_IOC orders bounded by maxSlippageBps:
+ * - BUY:  reference * (1 + bps/10000) floored to tickSize
+ * - SELL: reference * (1 - bps/10000) ceiled to tickSize
+ */
+export function computeLimitIocPrice(
+  side: 'BUY' | 'SELL',
+  referencePriceUsd: string,
+  maxSlippageBps: number,
+  tickSize = '0.01',
+): string {
+  const ref = new Decimal(referencePriceUsd);
+  const tick = new Decimal(tickSize);
+  const bpsRatio = new Decimal(Math.max(0, maxSlippageBps)).div(10_000);
+
+  if (side === 'BUY') {
+    const raw = ref.mul(new Decimal(1).plus(bpsRatio));
+    return raw.div(tick).toDecimalPlaces(0, Decimal.ROUND_DOWN).mul(tick).toFixed(2);
+  }
+
+  const raw = ref.mul(new Decimal(1).minus(bpsRatio));
+  const bounded = Decimal.max(tick, raw);
+  return bounded.div(tick).toDecimalPlaces(0, Decimal.ROUND_UP).mul(tick).toFixed(2);
+}
+
+/**
+ * Computes limit price for a Spot STOP_LOSS_LIMIT SELL slightly below stopPrice
+ * so fast market drops still fill immediately on the exchange.
+ */
+export function computeStopLossLimitPrice(
+  stopPriceUsd: string,
+  limitBufferBps = DEFAULT_SL_LIMIT_BUFFER_BPS,
+  tickSize = '0.01',
+): string {
+  const stop = new Decimal(stopPriceUsd);
+  const tick = new Decimal(tickSize);
+  const bpsRatio = new Decimal(Math.max(0, limitBufferBps)).div(10_000);
+  const raw = stop.mul(new Decimal(1).minus(bpsRatio));
+  const bounded = Decimal.max(tick, raw);
+  return bounded.div(tick).toDecimalPlaces(0, Decimal.ROUND_DOWN).mul(tick).toFixed(2);
+}
+
+/**
+ * Verifies that a Spot protective STOP_LOSS_LIMIT order still clears Binance's minNotional ($5)
+ * after subtracting the SL distance and SL limit buffer, preventing -1013 NOTIONAL errors after entry.
+ */
+export function checkSpotStopLossMinNotional(
+  quantityBtc: Decimal | string,
+  stopPriceUsd: Decimal | string,
+  minNotionalUsd = 5,
+  limitBufferBps = DEFAULT_SL_LIMIT_BUFFER_BPS,
+): { ok: boolean; slLimitPriceUsd: string; slNotionalUsd: string; reasonTh?: string } {
+  const qty = new Decimal(quantityBtc);
+  const stopStr = new Decimal(stopPriceUsd).toFixed(2);
+  const slLimitPriceUsd = computeStopLossLimitPrice(stopStr, limitBufferBps);
+  const slNotional = qty.mul(slLimitPriceUsd);
+  const slNotionalUsd = slNotional.toFixed(2);
+
+  if (slNotional.lt(minNotionalUsd)) {
+    return {
+      ok: false,
+      slLimitPriceUsd,
+      slNotionalUsd,
+      reasonTh: `มูลค่า Stop-Loss บน Spot (${qty.toFixed(5)} BTC × $${slLimitPriceUsd} ≈ $${slNotionalUsd}) ต่ำกว่าขั้นต่ำ $${minNotionalUsd} — ข้ามเพื่อกัน Binance ปฏิเสธ SL (-1013 NOTIONAL)`,
+    };
+  }
+  return { ok: true, slLimitPriceUsd, slNotionalUsd };
+}
+
+/**
+ * Compares local open LONG BTC quantity against Exchange (free + locked) BTC balance
+ * and verifies that any open position has a resting protective stop order on Binance.
+ */
+export function evaluateReconciliationDrift(params: {
+  localOpenQtyBtc: Decimal;
+  exchangeFreeBtc: Decimal;
+  exchangeLockedBtc: Decimal;
+  openOrdersCount: number;
+  toleranceBtc?: Decimal;
+}): Omit<ReconciliationReport, 'mode' | 'checkedAt'> {
+  const tol = params.toleranceBtc ?? new Decimal('0.00001');
+  const exchangeTotal = params.exchangeFreeBtc.plus(params.exchangeLockedBtc);
+  const drift = exchangeTotal.minus(params.localOpenQtyBtc);
+  const missingStopOrder = params.localOpenQtyBtc.gt(tol) && params.openOrdersCount === 0;
+  const deficit = drift.lt(tol.neg());
+
+  const reasons: string[] = [];
+  if (deficit) {
+    reasons.push(
+      `ยอด BTC บน Binance (${exchangeTotal.toFixed(5)}) น้อยกว่าสมุดบัญชีบอท (${params.localOpenQtyBtc.toFixed(5)}) อยู่ ${drift.toFixed(5)} BTC`,
+    );
+  }
+  if (missingStopOrder) {
+    reasons.push('พบ Position เปิดอยู่แต่ไม่มี Stop-Loss Order ค้างบน Binance');
+  }
+
+  return {
+    ok: !deficit && !missingStopOrder,
+    localOpenQtyBtc: params.localOpenQtyBtc.toFixed(5),
+    exchangeFreeBtc: params.exchangeFreeBtc.toFixed(5),
+    exchangeLockedBtc: params.exchangeLockedBtc.toFixed(5),
+    exchangeTotalBtc: exchangeTotal.toFixed(5),
+    driftBtc: drift.toFixed(5),
+    openOrdersCount: params.openOrdersCount,
+    missingStopOrder,
+    ...(reasons.length ? { reasonTh: reasons.join(' · ') } : {}),
+  };
+}
+
+/**
+ * Computes adverse slippage in bps relative to the signal price.
+ * Positive values mean worse execution (BUY higher than signal, SELL lower than signal).
+ */
+export function checkMaxSlippage(
+  side: 'BUY' | 'SELL',
+  signalPriceUsd: string,
+  currentBookPriceUsd: string,
+  maxSlippageBps: number,
+): { ok: boolean; slippageBps: string; reasonTh?: string } {
+  const sig = new Decimal(signalPriceUsd);
+  const book = new Decimal(currentBookPriceUsd);
+  if (sig.lte(0) || book.lte(0)) {
+    return { ok: false, slippageBps: '0.00', reasonTh: 'ราคาอ้างอิงไม่ถูกต้องสำหรับคำนวณ Slippage' };
+  }
+
+  const adverseBps =
+    side === 'BUY'
+      ? book.minus(sig).div(sig).mul(10_000)
+      : sig.minus(book).div(sig).mul(10_000);
+
+  const formatted = adverseBps.toFixed(2);
+  if (adverseBps.gt(maxSlippageBps)) {
+    return {
+      ok: false,
+      slippageBps: formatted,
+      reasonTh: `ราคาวิ่งหนีสัญญาณ ${formatted} bps เกินเพดาน ${maxSlippageBps} bps — ปฏิเสธเพื่อคุม Slippage`,
+    };
+  }
+  return { ok: true, slippageBps: formatted };
+}
+
+/**
+ * Parses Binance Spot order response (`newOrderRespType=FULL`), computing weighted average
+ * fill price across `fills[]`, USD-equivalent commission, and realized adverse slippage.
+ */
+export function parseBinanceSpotOrderResponse(
+  raw: BinanceSpotOrderRaw,
+  signalPriceUsd: string,
+  side: 'BUY' | 'SELL',
+  latencyMs: number,
+  mode: ExecutionMode,
+): SpotOrderExecutionResult {
+  const executedQty = new Decimal(raw.executedQty || '0');
+  const fills = Array.isArray(raw.fills) ? raw.fills : [];
+  const executedAt = raw.transactTime
+    ? new Date(raw.transactTime).toISOString()
+    : new Date().toISOString();
+
+  if (executedQty.lte(0)) {
+    return {
+      mode,
+      exchangeOrderId: raw.orderId !== undefined ? String(raw.orderId) : null,
+      clientOrderId: raw.clientOrderId,
+      status: raw.status === 'REJECTED' ? 'REJECTED' : 'EXPIRED',
+      executedQtyBtc: '0.00000',
+      avgFillPriceUsd: '0.00',
+      commissionUsd: '0.000000',
+      signalPriceUsd: new Decimal(signalPriceUsd).toFixed(2),
+      slippageBps: '0.00',
+      latencyMs,
+      rawFillsCount: fills.length,
+      executedAt,
+    };
+  }
+
+  let avgPrice = new Decimal(0);
+  if (fills.length > 0) {
+    let totalQuote = new Decimal(0);
+    let totalQty = new Decimal(0);
+    for (const f of fills) {
+      const fq = new Decimal(f.qty);
+      const fp = new Decimal(f.price);
+      totalQuote = totalQuote.plus(fq.mul(fp));
+      totalQty = totalQty.plus(fq);
+    }
+    avgPrice = totalQty.gt(0) ? totalQuote.div(totalQty) : new Decimal(0);
+  } else if (raw.cummulativeQuoteQty && new Decimal(raw.cummulativeQuoteQty).gt(0)) {
+    avgPrice = new Decimal(raw.cummulativeQuoteQty).div(executedQty);
+  } else if (raw.price && new Decimal(raw.price).gt(0)) {
+    avgPrice = new Decimal(raw.price);
+  }
+
+  let commissionUsd = new Decimal(0);
+  for (const f of fills) {
+    const comm = new Decimal(f.commission || '0');
+    if (comm.lte(0)) continue;
+    const asset = (f.commissionAsset || '').toUpperCase();
+    if (asset === 'USDT' || asset === 'USDC' || asset === 'FDUSD' || asset === 'BUSD') {
+      commissionUsd = commissionUsd.plus(comm);
+    } else if (asset === 'BTC') {
+      commissionUsd = commissionUsd.plus(comm.mul(avgPrice));
+    }
+  }
+
+  const sig = new Decimal(signalPriceUsd);
+  const adverseSlippage =
+    sig.gt(0) && avgPrice.gt(0)
+      ? side === 'BUY'
+        ? avgPrice.minus(sig).div(sig).mul(10_000)
+        : sig.minus(avgPrice).div(sig).mul(10_000)
+      : new Decimal(0);
+
+  return {
+    mode,
+    exchangeOrderId: raw.orderId !== undefined ? String(raw.orderId) : null,
+    clientOrderId: raw.clientOrderId,
+    status: raw.status === 'FILLED' ? 'FILLED' : 'PARTIALLY_FILLED',
+    executedQtyBtc: executedQty.toFixed(5),
+    avgFillPriceUsd: avgPrice.toFixed(2),
+    commissionUsd: commissionUsd.toFixed(6),
+    signalPriceUsd: sig.toFixed(2),
+    slippageBps: adverseSlippage.toFixed(2),
+    latencyMs,
+    rawFillsCount: fills.length,
+    executedAt,
+  };
+}
+
+@Injectable()
+export class ExecutionAdapterService {
+  private readonly logger = new Logger(ExecutionAdapterService.name);
+  private readonly recentExecutions: SpotOrderExecutionResult[] = [];
+  private lastReconciliation: ReconciliationReport | null = null;
+
+  constructor(@Optional() private readonly config?: ConfigService) {}
+
+  getMode(): ExecutionMode {
+    const raw = (this.config?.get<string>('EXECUTION_MODE') ?? process.env.EXECUTION_MODE ?? 'PAPER')
+      .trim()
+      .toUpperCase();
+    if (raw === 'BINANCE_TESTNET' || raw === 'BINANCE_LIVE') return raw;
+    return 'PAPER';
+  }
+
+  isExchangeMode(): boolean {
+    return this.getMode() !== 'PAPER';
+  }
+
+  getBaseUrl(): string {
+    const override = (this.config?.get<string>('BINANCE_BASE_URL') ?? process.env.BINANCE_BASE_URL ?? '').trim();
+    if (override) return override.replace(/\/+$/, '');
+    return this.getMode() === 'BINANCE_LIVE' ? DEFAULT_LIVE_BASE_URL : DEFAULT_TESTNET_BASE_URL;
+  }
+
+  private getCredentials(): { apiKey: string; apiSecret: string } {
+    const apiKey = (this.config?.get<string>('BINANCE_API_KEY') ?? process.env.BINANCE_API_KEY ?? '').trim();
+    const apiSecret = (this.config?.get<string>('BINANCE_API_SECRET') ?? process.env.BINANCE_API_SECRET ?? '').trim();
+    return { apiKey, apiSecret };
+  }
+
+  private isLiveArmed(): boolean {
+    const raw = (this.config?.get<string>('BINANCE_LIVE_ARMED') ?? process.env.BINANCE_LIVE_ARMED ?? 'false')
+      .trim()
+      .toLowerCase();
+    return raw === 'true';
+  }
+
+  private getDefaultMaxSlippageBps(): number {
+    const raw = Number(
+      this.config?.get<string>('MAX_SLIPPAGE_BPS') ?? process.env.MAX_SLIPPAGE_BPS ?? DEFAULT_MAX_SLIPPAGE_BPS,
+    );
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_SLIPPAGE_BPS;
+  }
+
+  private getDefaultOrderType(): SpotOrderType {
+    const raw = (this.config?.get<string>('SPOT_ORDER_TYPE') ?? process.env.SPOT_ORDER_TYPE ?? 'LIMIT_IOC')
+      .trim()
+      .toUpperCase();
+    return raw === 'MARKET' ? 'MARKET' : 'LIMIT_IOC';
+  }
+
+  getStatus(): ExecutionAdapterStatus {
+    const mode = this.getMode();
+    const { apiKey, apiSecret } = this.getCredentials();
+    return {
+      mode,
+      baseUrl: mode === 'PAPER' ? 'in-process://paper' : this.getBaseUrl(),
+      configured: mode === 'PAPER' || Boolean(apiKey && apiSecret),
+      liveArmed: this.isLiveArmed(),
+      maxSlippageBps: this.getDefaultMaxSlippageBps(),
+      orderType: this.getDefaultOrderType(),
+      recentExecutions: [...this.recentExecutions],
+      lastReconciliation: this.lastReconciliation,
+    };
+  }
+
+  setLastReconciliation(report: ReconciliationReport): void {
+    this.lastReconciliation = report;
+  }
+
+  private recordExecution(res: SpotOrderExecutionResult): SpotOrderExecutionResult {
+    this.recentExecutions.unshift(res);
+    if (this.recentExecutions.length > MAX_RECENT_EXECUTIONS) {
+      this.recentExecutions.length = MAX_RECENT_EXECUTIONS;
+    }
+    return res;
+  }
+
+  private assertExchangeReady(): { mode: ExecutionMode; baseUrl: string; apiKey: string; apiSecret: string } {
+    const mode = this.getMode();
+    if (mode === 'BINANCE_LIVE' && !this.isLiveArmed()) {
+      throw new BadRequestException(
+        'ปฏิเสธการส่งคำสั่ง BINANCE_LIVE: ยังไม่ได้ตั้งค่า BINANCE_LIVE_ARMED=true',
+      );
+    }
+    const { apiKey, apiSecret } = this.getCredentials();
+    if (!apiKey || !apiSecret) {
+      throw new BadRequestException(
+        `โหมด ${mode} ต้องตั้งค่า BINANCE_API_KEY และ BINANCE_API_SECRET ก่อนส่งคำสั่ง`,
+      );
+    }
+    return { mode, baseUrl: this.getBaseUrl(), apiKey, apiSecret };
+  }
+
+  async executeSpotOrder(req: PlaceSpotOrderRequest): Promise<SpotOrderExecutionResult> {
+    const mode = this.getMode();
+    const maxSlippageBps = req.maxSlippageBps ?? this.getDefaultMaxSlippageBps();
+    const orderType = req.orderType ?? this.getDefaultOrderType();
+
+    const slipCheck = checkMaxSlippage(
+      req.side,
+      req.signalPriceUsd,
+      req.referenceBookPriceUsd,
+      maxSlippageBps,
+    );
+    if (!slipCheck.ok) {
+      this.logger.warn(slipCheck.reasonTh ?? 'Max slippage exceeded');
+      return this.recordExecution({
+        mode,
+        exchangeOrderId: null,
+        clientOrderId: req.clientOrderId,
+        status: 'REJECTED',
+        executedQtyBtc: '0.00000',
+        avgFillPriceUsd: '0.00',
+        commissionUsd: '0.000000',
+        signalPriceUsd: new Decimal(req.signalPriceUsd).toFixed(2),
+        slippageBps: slipCheck.slippageBps,
+        latencyMs: 0,
+        rawFillsCount: 0,
+        executedAt: new Date().toISOString(),
+        rejectReason: slipCheck.reasonTh,
+      });
+    }
+
+    if (mode === 'PAPER') {
+      const refPrice = new Decimal(req.referenceBookPriceUsd);
+      const qty = new Decimal(req.quantityBtc);
+      const notional = refPrice.mul(qty);
+      const feeUsd = notional.mul('0.001'); // 0.10% Spot taker estimate
+      return this.recordExecution({
+        mode: 'PAPER',
+        exchangeOrderId: null,
+        clientOrderId: req.clientOrderId,
+        status: 'FILLED',
+        executedQtyBtc: qty.toFixed(5),
+        avgFillPriceUsd: refPrice.toFixed(2),
+        commissionUsd: feeUsd.toFixed(6),
+        signalPriceUsd: new Decimal(req.signalPriceUsd).toFixed(2),
+        slippageBps: slipCheck.slippageBps,
+        latencyMs: 0,
+        rawFillsCount: 1,
+        executedAt: new Date().toISOString(),
+      });
+    }
+
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+    const params = new URLSearchParams({
+      symbol: req.symbol.toUpperCase(),
+      side: req.side,
+      type: orderType === 'LIMIT_IOC' ? 'LIMIT' : 'MARKET',
+      quantity: new Decimal(req.quantityBtc).toFixed(5),
+      newClientOrderId: req.clientOrderId,
+      newOrderRespType: 'FULL',
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+
+    if (orderType === 'LIMIT_IOC') {
+      params.set('timeInForce', 'IOC');
+      params.set('price', computeLimitIocPrice(req.side, req.referenceBookPriceUsd, maxSlippageBps));
+    }
+
+    const signature = signBinanceQuery(params.toString(), apiSecret);
+    params.set('signature', signature);
+
+    const startedAt = Date.now();
+    const res = await fetch(`${baseUrl}/api/v3/order?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const latencyMs = Date.now() - startedAt;
+
+    const payload = (await res.json()) as BinanceSpotOrderRaw & { code?: number; msg?: string };
+    if (!res.ok) {
+      const errMsg = `Binance Spot API error (${res.status} / code=${payload?.code ?? 'unknown'}): ${payload?.msg ?? 'Request failed'}`;
+      this.logger.warn(errMsg);
+      throw new BadRequestException(errMsg);
+    }
+
+    return this.recordExecution(
+      parseBinanceSpotOrderResponse(payload, req.signalPriceUsd, req.side, latencyMs, mode),
+    );
+  }
+
+  async queryOrderByClientId(symbol: string, clientOrderId: string): Promise<BinanceSpotOrderRaw | null> {
+    if (!this.isExchangeMode()) return null;
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      origClientOrderId: clientOrderId,
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/order?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 404 || res.status === 400) return null;
+    if (!res.ok) {
+      throw new BadRequestException(`Failed to query order ${clientOrderId} (${res.status})`);
+    }
+    return (await res.json()) as BinanceSpotOrderRaw;
+  }
+
+  async getExchangeBalances(): Promise<{ mode: ExecutionMode; balances: ExchangeBalanceEntry[] }> {
+    const mode = this.getMode();
+    if (mode === 'PAPER') {
+      return { mode: 'PAPER', balances: [] };
+    }
+
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+    const params = new URLSearchParams({
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/account?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const data = (await res.json()) as {
+      balances?: Array<{ asset: string; free: string; locked: string }>;
+      code?: number;
+      msg?: string;
+    };
+    if (!res.ok) {
+      throw new BadRequestException(`Binance account error (${res.status}): ${data?.msg ?? 'Failed'}`);
+    }
+
+    const wanted = new Set(['BTC', 'USDT']);
+    const balances = (data.balances ?? [])
+      .filter((b) => wanted.has(b.asset.toUpperCase()))
+      .map((b) => ({ asset: b.asset, free: b.free, locked: b.locked }));
+
+    return { mode, balances };
+  }
+
+  async placeSpotStopLossOrder(req: PlaceStopLossRequest): Promise<StopLossOrderResult> {
+    const mode = this.getMode();
+    const stopPriceUsd = new Decimal(req.stopPriceUsd).toFixed(2);
+    const limitPriceUsd = computeStopLossLimitPrice(stopPriceUsd, req.limitBufferBps);
+
+    if (mode === 'PAPER') {
+      return {
+        mode: 'PAPER',
+        exchangeOrderId: null,
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd,
+        limitPriceUsd,
+        status: 'PAPER_VIRTUAL',
+      };
+    }
+
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+    const params = new URLSearchParams({
+      symbol: req.symbol.toUpperCase(),
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      timeInForce: 'GTC',
+      quantity: new Decimal(req.quantityBtc).toFixed(5),
+      stopPrice: stopPriceUsd,
+      price: limitPriceUsd,
+      newClientOrderId: req.clientOrderId,
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/order?${params.toString()}`, {
+      method: 'POST',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const payload = (await res.json()) as {
+      orderId?: number | string;
+      clientOrderId?: string;
+      status?: string;
+      code?: number;
+      msg?: string;
+    };
+    if (!res.ok) {
+      throw new BadRequestException(
+        `Binance Stop-Loss API error (${res.status} / code=${payload?.code ?? 'unknown'}): ${payload?.msg ?? 'Failed'}`,
+      );
+    }
+
+    return {
+      mode,
+      exchangeOrderId: payload.orderId !== undefined ? String(payload.orderId) : null,
+      clientOrderId: payload.clientOrderId ?? req.clientOrderId,
+      stopPriceUsd,
+      limitPriceUsd,
+      status: payload.status ?? 'NEW',
+    };
+  }
+
+  async getOpenOrders(symbol = 'BTCUSDT'): Promise<OpenExchangeOrder[]> {
+    if (!this.isExchangeMode()) return [];
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/openOrders?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const data = (await res.json()) as
+      | Array<{
+          orderId: number | string;
+          clientOrderId: string;
+          symbol: string;
+          side: string;
+          type: string;
+          origQty: string;
+          price: string;
+          stopPrice?: string;
+          status: string;
+        }>
+      | { code?: number; msg?: string };
+
+    if (!res.ok || !Array.isArray(data)) {
+      const errObj = !Array.isArray(data) ? data : undefined;
+      throw new BadRequestException(
+        `Binance openOrders error (${res.status}): ${errObj?.msg ?? 'Failed'}`,
+      );
+    }
+
+    return data.map((o) => ({
+      orderId: String(o.orderId),
+      clientOrderId: o.clientOrderId,
+      symbol: o.symbol,
+      side: o.side,
+      type: o.type,
+      origQty: o.origQty,
+      price: o.price,
+      stopPrice: o.stopPrice ?? '0',
+      status: o.status,
+    }));
+  }
+
+  async cancelOpenOrders(symbol = 'BTCUSDT'): Promise<{ canceledCount: number }> {
+    if (!this.isExchangeMode()) return { canceledCount: 0 };
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/openOrders?${params.toString()}`, {
+      method: 'DELETE',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const data = (await res.json()) as unknown[] | { code?: number; msg?: string };
+
+    if (!res.ok) {
+      const errObj = !Array.isArray(data) ? data : undefined;
+      // Binance returns -2011 ("Unknown order sent") when no open orders exist
+      if (errObj?.code === -2011) {
+        return { canceledCount: 0 };
+      }
+      throw new BadRequestException(
+        `Binance cancelOpenOrders error (${res.status} / code=${errObj?.code ?? 'unknown'}): ${errObj?.msg ?? 'Failed'}`,
+      );
+    }
+
+    return { canceledCount: Array.isArray(data) ? data.length : 0 };
+  }
+}

@@ -102,6 +102,7 @@
           <span id="macroHeaderBadge" class="pill mono">เทรนด์ใหญ่: —</span>
           <span id="heroTfBadge" class="pill mono">🛡️ 4 ชม. นิ่ง</span>
           <span id="heroSkimBadge" class="pill mono">แบ่งกำไร: ครึ่ง-ครึ่ง</span>
+          <span id="execModeBadge" class="pill mono">OMS: PAPER</span>
           <button type="button" class="link-pill" onclick="window.__goPage('settings')">ปรับในตั้งค่า →</button>
         </div>
       </div>
@@ -127,6 +128,47 @@
         <div id="openPositionsList" class="pos-list">
           <div class="empty-state">ยังไม่มีไม้ที่เปิดอยู่ — บอทกำลังรอปิดแท่งทะลุกรอบตามแผนครับ</div>
         </div>
+      </div>
+
+      <!-- SPOT OMS CONTROL & TELEMETRY PANEL -->
+      <div id="omsPanelCard" class="card">
+        <div class="card-head">
+          <div>
+            <span class="eyebrow">SPOT OMS · EXECUTION</span>
+            <h3>เชื่อมต่อกระดานจริง / Binance Testnet</h3>
+          </div>
+          <span id="omsStatusPill" class="pill mono">—</span>
+        </div>
+
+        <div id="omsKpiGrid" class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+          <div class="kpi-box">
+            <span class="kpi-label">โหมด / ประเภทออเดอร์</span>
+            <strong id="omsModeVal" class="kpi-val mono" style="font-size:15px">—</strong>
+            <span id="omsBaseSub" class="kpi-sub mono">—</span>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">ยอด USDT (Free)</span>
+            <strong id="omsUsdtVal" class="kpi-val mono" style="font-size:16px">—</strong>
+            <span class="kpi-sub">Binance Spot Balance</span>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">ยอด BTC (Free / Locked)</span>
+            <strong id="omsBtcVal" class="kpi-val mono" style="font-size:16px">—</strong>
+            <span class="kpi-sub">Locked = ค้างใน SL</span>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">SL ค้างกระดาน / Reconcile</span>
+            <strong id="omsOrdersVal" class="kpi-val mono" style="font-size:15px">—</strong>
+            <span id="omsReconcileSub" class="kpi-sub">—</span>
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-top:12px">
+          <button id="omsRefreshBtn" class="btn btn-outline btn-sm">🔄 เช็กยอด &amp; Reconcile</button>
+          <button id="omsKillBtn" class="btn btn-danger btn-sm">🛑 Emergency Kill Switch</button>
+        </div>
+
+        <div id="omsRecentList" class="hint" style="margin-top:10px">ยังไม่มีประวัติคำสั่ง Exchange ในรอบนี้</div>
       </div>
 
       <!-- TIER 3: CHART + VISUAL TRADE RADAR -->

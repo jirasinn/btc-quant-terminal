@@ -64,6 +64,13 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:?Set CORS_ORIGIN with http://<tailscale-ip>:3006}
       LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:-}
       LINE_USER_ID: ${LINE_DEFAULT_USER_ID:-}
+      EXECUTION_MODE: ${EXECUTION_MODE:-PAPER}
+      BINANCE_BASE_URL: ${BINANCE_BASE_URL:-https://testnet.binance.vision}
+      BINANCE_API_KEY: ${BINANCE_API_KEY:-}
+      BINANCE_API_SECRET: ${BINANCE_API_SECRET:-}
+      BINANCE_LIVE_ARMED: ${BINANCE_LIVE_ARMED:-false}
+      SPOT_ORDER_TYPE: ${SPOT_ORDER_TYPE:-LIMIT_IOC}
+      MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-35}
     ports:
       # Bound privately to Tailscale IP (100.x.y.z) — unreachable from public internet!
       - "${DASHBOARD_BIND:-127.0.0.1}:3006:3006"

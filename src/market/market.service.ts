@@ -20,6 +20,15 @@ import {
 
 export const BTC_TICK_EVENT = 'btc.tick';
 export const BTC_WS_RECONNECTED_EVENT = 'btc.ws.reconnected';
+export const BTC_KLINE_CLOSED_EVENT = 'btc.kline.closed';
+
+export interface BtcKlineClosedEvent {
+  symbol: string;
+  interval: '1h' | '4h';
+  openTimeSec: number;
+  closePrice: string;
+  closedAtMs: number;
+}
 
 export interface BtcTick {
   symbol: string;
@@ -73,9 +82,18 @@ interface BinanceBookTicker {
   a: string;
 }
 
+interface BinanceKlinePayload {
+  k?: {
+    t: number; // open time ms
+    i: string; // interval e.g. '1h' | '4h'
+    c: string; // close price
+    x: boolean; // is this kline closed?
+  };
+}
+
 interface BinanceCombinedFrame {
   stream?: string;
-  data?: BinanceMiniTicker | BinanceBookTicker;
+  data?: BinanceMiniTicker | BinanceBookTicker | BinanceKlinePayload;
 }
 
 @Injectable()
@@ -423,8 +441,8 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   private connect(): void {
     if (this.shuttingDown) return;
     const sym = PRIMARY_SYMBOL.toLowerCase();
-    const url = `wss://stream.binance.com:9443/stream?streams=${sym}@miniTicker/${sym}@bookTicker`;
-    this.logger.log(`Connecting BTC combined live feed (${PRIMARY_SYMBOL} miniTicker + bookTicker)`);
+    const url = `wss://stream.binance.com:9443/stream?streams=${sym}@miniTicker/${sym}@bookTicker/${sym}@kline_1h/${sym}@kline_4h`;
+    this.logger.log(`Connecting BTC combined live feed (${PRIMARY_SYMBOL} miniTicker + bookTicker + kline 1h/4h)`);
 
     const ws = new WebSocket(url);
     this.ws = ws;
@@ -446,73 +464,7 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     });
 
     ws.on('message', (raw: WebSocket.RawData) => {
-      try {
-        const frame = JSON.parse(raw.toString()) as BinanceCombinedFrame;
-        const stream = frame.stream ?? '';
-        const payload = frame.data;
-        if (!payload) return;
-
-        if (stream.endsWith('@bookTicker')) {
-          const bk = payload as BinanceBookTicker;
-          if (bk.b && bk.a) {
-            this.lastDataAt = Date.now();
-            this.bestBid = bk.b;
-            this.bestAsk = bk.a;
-            if (this.latestTick) {
-              const bidDec = new Decimal(bk.b);
-              const askDec = new Decimal(bk.a);
-              const spread = Decimal.max(new Decimal(0), askDec.minus(bidDec));
-              const bps = bidDec.gt(0) ? spread.div(bidDec).mul(10_000) : new Decimal(0);
-              this.latestTick = {
-                ...this.latestTick,
-                bestBid: bk.b,
-                bestAsk: bk.a,
-                spreadUsd: spread.toFixed(2),
-                spreadBps: bps.toFixed(2),
-                hasBook: true,
-              };
-            }
-          }
-          return;
-        }
-
-        const d = payload as BinanceMiniTicker;
-        if (!d?.c) return;
-        this.lastDataAt = Date.now();
-        const open = new Decimal(d.o || '0');
-        const close = new Decimal(d.c);
-        const pct = open.gt(0) ? close.minus(open).div(open).mul(100).toFixed(2) : '0.00';
-
-        const bid = this.bestBid ?? d.c;
-        const ask = this.bestAsk ?? d.c;
-        const bidDec = new Decimal(bid);
-        const spread = Decimal.max(new Decimal(0), new Decimal(ask).minus(bidDec));
-        const bps = bidDec.gt(0) ? spread.div(bidDec).mul(10_000) : new Decimal(0);
-
-        const tick: BtcTick = {
-          symbol: PRIMARY_SYMBOL,
-          price: d.c,
-          bestBid: bid,
-          bestAsk: ask,
-          spreadUsd: spread.toFixed(2),
-          spreadBps: bps.toFixed(2),
-          hasBook: this.bestBid !== null && this.bestAsk !== null,
-          open24h: d.o,
-          high24h: d.h,
-          low24h: d.l,
-          volume24hQuote: d.q,
-          changePct24h: pct,
-          usdThb: this.usdThb,
-          btcThbPrice: calculateBtcThbPrice(d.c, this.usdThb),
-          session: classifyBangkokSession(new Date()),
-          updatedAt: new Date().toISOString(),
-        };
-
-        this.latestTick = tick;
-        this.events.emit(BTC_TICK_EVENT, tick);
-      } catch {
-        // Ignore malformed frame
-      }
+      this.handleBinanceStreamMessage(raw.toString());
     });
 
     ws.on('error', (err) => this.logger.warn(`BTC WS error: ${err.message}`));
@@ -526,5 +478,92 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
       const delay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(this.reconnectAttempt, 5)));
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
     });
+  }
+
+  /** Parses a Binance combined-stream frame and emits tick / closed-kline events. */
+  handleBinanceStreamMessage(rawText: string): void {
+    try {
+      const frame = JSON.parse(rawText) as BinanceCombinedFrame;
+      const stream = frame.stream ?? '';
+      const payload = frame.data;
+      if (!payload) return;
+
+      if (stream.endsWith('@kline_1h') || stream.endsWith('@kline_4h')) {
+        this.lastDataAt = Date.now();
+        const k = (payload as BinanceKlinePayload).k;
+        if (k?.x && (k.i === '1h' || k.i === '4h')) {
+          const ev: BtcKlineClosedEvent = {
+            symbol: PRIMARY_SYMBOL,
+            interval: k.i,
+            openTimeSec: Math.floor(k.t / 1000),
+            closePrice: k.c,
+            closedAtMs: Date.now(),
+          };
+          this.events.emit(BTC_KLINE_CLOSED_EVENT, ev);
+        }
+        return;
+      }
+
+      if (stream.endsWith('@bookTicker')) {
+        const bk = payload as BinanceBookTicker;
+        if (bk.b && bk.a) {
+          this.lastDataAt = Date.now();
+          this.bestBid = bk.b;
+          this.bestAsk = bk.a;
+          if (this.latestTick) {
+            const bidDec = new Decimal(bk.b);
+            const askDec = new Decimal(bk.a);
+            const spread = Decimal.max(new Decimal(0), askDec.minus(bidDec));
+            const bps = bidDec.gt(0) ? spread.div(bidDec).mul(10_000) : new Decimal(0);
+            this.latestTick = {
+              ...this.latestTick,
+              bestBid: bk.b,
+              bestAsk: bk.a,
+              spreadUsd: spread.toFixed(2),
+              spreadBps: bps.toFixed(2),
+              hasBook: true,
+            };
+          }
+        }
+        return;
+      }
+
+      const d = payload as BinanceMiniTicker;
+      if (!d?.c) return;
+      this.lastDataAt = Date.now();
+      const open = new Decimal(d.o || '0');
+      const close = new Decimal(d.c);
+      const pct = open.gt(0) ? close.minus(open).div(open).mul(100).toFixed(2) : '0.00';
+
+      const bid = this.bestBid ?? d.c;
+      const ask = this.bestAsk ?? d.c;
+      const bidDec = new Decimal(bid);
+      const spread = Decimal.max(new Decimal(0), new Decimal(ask).minus(bidDec));
+      const bps = bidDec.gt(0) ? spread.div(bidDec).mul(10_000) : new Decimal(0);
+
+      const tick: BtcTick = {
+        symbol: PRIMARY_SYMBOL,
+        price: d.c,
+        bestBid: bid,
+        bestAsk: ask,
+        spreadUsd: spread.toFixed(2),
+        spreadBps: bps.toFixed(2),
+        hasBook: this.bestBid !== null && this.bestAsk !== null,
+        open24h: d.o,
+        high24h: d.h,
+        low24h: d.l,
+        volume24hQuote: d.q,
+        changePct24h: pct,
+        usdThb: this.usdThb,
+        btcThbPrice: calculateBtcThbPrice(d.c, this.usdThb),
+        session: classifyBangkokSession(new Date()),
+        updatedAt: new Date().toISOString(),
+      };
+
+      this.latestTick = tick;
+      this.events.emit(BTC_TICK_EVENT, tick);
+    } catch {
+      // Ignore malformed frame
+    }
   }
 }

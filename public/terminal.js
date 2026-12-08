@@ -928,6 +928,117 @@
     });
   });
 
+  // ---------- Spot OMS Execution Panel ----------
+  async function loadExecutionPanel() {
+    if (!$('omsPanelCard')) return;
+    const [statusRes, balRes, ordersRes] = await Promise.allSettled([
+      api('/api/trading/execution/status'),
+      api('/api/trading/execution/balance'),
+      api('/api/trading/execution/open-orders'),
+    ]);
+
+    if (statusRes.status !== 'fulfilled') {
+      $('omsStatusPill').textContent = 'โหลดไม่สำเร็จ';
+      $('omsStatusPill').className = 'pill mono pill-bad';
+      return;
+    }
+
+    const st = statusRes.value;
+    const mode = st.mode || 'PAPER';
+    $('execModeBadge').textContent = `OMS: ${mode}`;
+    $('execModeBadge').className = `pill mono ${
+      mode === 'BINANCE_TESTNET' ? 'pill-good' : mode === 'BINANCE_LIVE' ? 'pill-bad' : ''
+    }`;
+
+    $('omsStatusPill').textContent = st.configured ? `${mode} · พร้อม` : `${mode} · ยังไม่ใส่ Key`;
+    $('omsStatusPill').className = `pill mono ${
+      !st.configured ? 'pill-amber' : mode === 'BINANCE_LIVE' ? 'pill-bad' : mode === 'BINANCE_TESTNET' ? 'pill-good' : ''
+    }`;
+
+    $('omsModeVal').textContent = `${mode} · ${st.orderType || 'LIMIT_IOC'}`;
+    $('omsBaseSub').textContent = `Max Slippage ${st.maxSlippageBps ?? 35} bps`;
+
+    if (balRes.status === 'fulfilled') {
+      const list = balRes.value.balances || [];
+      const usdt = list.find((b) => b.asset === 'USDT');
+      const btc = list.find((b) => b.asset === 'BTC');
+      $('omsUsdtVal').textContent = mode === 'PAPER' ? 'Paper Mode' : (usdt ? `$${fmtNum(usdt.free)}` : '0.00');
+      $('omsBtcVal').textContent =
+        mode === 'PAPER'
+          ? 'Paper Mode'
+          : (btc ? `${Number(btc.free).toFixed(5)} / ${Number(btc.locked).toFixed(5)}` : '0.00000 / 0.00000');
+    } else {
+      $('omsUsdtVal').textContent = 'Error';
+      $('omsBtcVal').textContent = 'Error';
+      $('omsBaseSub').textContent = balRes.reason?.message || 'ดึงยอดไม่สำเร็จ';
+    }
+
+    const openCount = ordersRes.status === 'fulfilled' ? (ordersRes.value || []).length : 0;
+    const rec = st.lastReconciliation;
+    const recText = !rec
+      ? 'ยังไม่เคยตรวจ'
+      : rec.skipped
+        ? 'ข้าม (Paper)'
+        : rec.ok
+          ? `ตรงกัน (Drift ${rec.driftBtc})`
+          : `ไม่ตรง! (${rec.driftBtc})`;
+    $('omsOrdersVal').textContent = `${openCount} Orders`;
+    $('omsReconcileSub').textContent = recText;
+    $('omsReconcileSub').className = `kpi-sub ${rec && !rec.ok ? 'neg' : ''}`;
+
+    const recent = st.recentExecutions || [];
+    if (!recent.length) {
+      $('omsRecentList').innerHTML = '<span class="hint">ยังไม่มีประวัติคำสั่ง Spot OMS ในเซสชันนี้</span>';
+    } else {
+      $('omsRecentList').innerHTML = recent
+        .slice(0, 5)
+        .map((ex) => `
+          <div class="log-meta" style="padding:4px 0;border-top:1px solid var(--line)">
+            <span>${escHtml(ex.mode)} · #${escHtml(ex.exchangeOrderId || ex.clientOrderId)} · ${escHtml(ex.status)}</span>
+            <span>$${fmtNum(ex.signalPriceUsd)} → $${fmtNum(ex.avgFillPriceUsd)} (${escHtml(ex.slippageBps)} bps · ${escHtml(ex.latencyMs)}ms)</span>
+          </div>`)
+        .join('');
+    }
+  }
+
+  if ($('omsRefreshBtn')) {
+    $('omsRefreshBtn').addEventListener('click', async () => {
+      await withButtonLock($('omsRefreshBtn'), async () => {
+        try {
+          const rec = await api('/api/trading/execution/reconcile', { method: 'POST' });
+          if (rec.skipped) showToast('โหมด PAPER: ข้าม Exchange Reconcile');
+          else if (rec.ok) showToast(`Reconcile ผ่านปกติ (Binance BTC ${rec.exchangeTotalBtc})`);
+          else showToast(`⚠️ ${rec.reasonTh || 'ยอดไม่ตรงกัน!'}`);
+          await Promise.all([loadExecutionPanel(), loadAccount(false)]);
+        } catch (e) { showToast(e.message); }
+      });
+    });
+  }
+
+  if ($('omsKillBtn')) {
+    $('omsKillBtn').addEventListener('click', async () => {
+      const ok = await confirmAction({
+        title: 'ยืนยันเปิด Emergency Kill Switch?',
+        desc: 'ระบบจะปิดบอททันที (Circuit Breaker) และยกเลิกคำสั่ง Stop-Loss/Open Orders ที่ค้างอยู่บน Binance ทั้งหมด',
+        warn: 'ไม้ที่เปิดอยู่จะยังไม่ถูกขายทิ้งอัตโนมัติ (ยกเลิกเฉพาะออเดอร์ค้างและล็อกบอท)',
+        tone: 'danger',
+        confirmText: 'ยืนยัน Kill Switch',
+        countdownSec: 3,
+      });
+      if (!ok) return;
+      await withButtonLock($('omsKillBtn'), async () => {
+        try {
+          const r = await api('/api/trading/execution/kill-switch', {
+            method: 'POST',
+            body: JSON.stringify({ reason: 'Emergency Kill Switch จากหน้า Dashboard', flatten: false }),
+          });
+          showToast(`🛑 Kill Switch ทำงานแล้ว (ยกเลิก ${r.canceledOrders} ออเดอร์)`);
+          await refreshAll();
+        } catch (e) { showToast(e.message); }
+      });
+    });
+  }
+
   // ---------- API Key Modal & Socket.IO ----------
   $('apiKeyBtn').addEventListener('click', () => {
     $('apiKeyInput').value = getApiKey();
@@ -956,6 +1067,7 @@
       api('/api/market/overview'),
       loadAccount(false),
       loadBotStatus(),
+      loadExecutionPanel(),
     ]);
     if (overview?.tick) renderTick(overview.tick);
   }

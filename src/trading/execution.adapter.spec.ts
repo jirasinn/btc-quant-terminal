@@ -1,0 +1,486 @@
+import { BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import Decimal from 'decimal.js';
+import { BTC_KLINE_CLOSED_EVENT, MarketService } from '../market/market.service';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  buildDeterministicClientOrderId,
+  checkMaxSlippage,
+  checkSpotStopLossMinNotional,
+  computeLimitIocPrice,
+  computeStopLossLimitPrice,
+  evaluateReconciliationDrift,
+  ExecutionAdapterService,
+  parseBinanceSpotOrderResponse,
+  signBinanceQuery,
+} from './execution.adapter';
+import { TradingService } from './trading.service';
+
+function makeConfig(overrides: Record<string, string>): ConfigService {
+  return {
+    get: <T = string>(key: string, defaultValue?: T): T =>
+      (key in overrides ? overrides[key] : defaultValue) as T,
+  } as unknown as ConfigService;
+}
+
+describe('ExecutionAdapter & WS Kline Close', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
+  it('signs Binance query strings matching the official HMAC-SHA256 test vector', () => {
+    const query =
+      'symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559';
+    const secret = 'NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j';
+    expect(signBinanceQuery(query, secret)).toBe(
+      'c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71',
+    );
+  });
+
+  it('builds deterministic clientOrderId <= 36 chars with Binance-safe characters', () => {
+    const a = buildDeterministicClientOrderId('btc!', '4h-1733600000:weird/chars', 'BUY');
+    const b = buildDeterministicClientOrderId('btc!', '4h-1733600000:weird/chars', 'BUY');
+    expect(a).toBe(b);
+    expect(a.length).toBeLessThanOrEqual(36);
+    expect(a).toMatch(/^[a-zA-Z0-9_-]+$/);
+    expect(a.endsWith('_B')).toBe(true);
+  });
+
+  it('computes LIMIT_IOC price caps with floor for BUY and ceil for SELL', () => {
+    // 90000 * 1.0035 = 90315.00
+    expect(computeLimitIocPrice('BUY', '90000.00', 35)).toBe('90315.00');
+    // 90000 * (1 - 0.0035) = 89685.00
+    expect(computeLimitIocPrice('SELL', '90000.00', 35)).toBe('89685.00');
+    // Tick rounding check: 90123.45 * 1.0035 = 90438.882075 -> floor to 90438.88
+    expect(computeLimitIocPrice('BUY', '90123.45', 35)).toBe('90438.88');
+    // 90123.45 * 0.9965 = 89808.017925 -> ceil to 89808.02
+    expect(computeLimitIocPrice('SELL', '90123.45', 35)).toBe('89808.02');
+  });
+
+  it('enforces max slippage guard on both BUY and SELL', () => {
+    expect(checkMaxSlippage('BUY', '90000.00', '90200.00', 35).ok).toBe(true); // +22.22 bps
+    const buyFail = checkMaxSlippage('BUY', '90000.00', '90500.00', 35); // +55.56 bps
+    expect(buyFail.ok).toBe(false);
+    expect(buyFail.slippageBps).toBe('55.56');
+
+    expect(checkMaxSlippage('SELL', '90000.00', '89800.00', 35).ok).toBe(true); // +22.22 bps
+    const sellFail = checkMaxSlippage('SELL', '90000.00', '89500.00', 35); // +55.56 bps
+    expect(sellFail.ok).toBe(false);
+    expect(sellFail.slippageBps).toBe('55.56');
+  });
+
+  it('parses single fill, multi-fill partial fill with BTC commission, and EXPIRED IOC', () => {
+    const single = parseBinanceSpotOrderResponse(
+      {
+        symbol: 'BTCUSDT',
+        orderId: 1001,
+        clientOrderId: 'btc_1',
+        transactTime: 1733600000000,
+        origQty: '0.00200',
+        executedQty: '0.00200',
+        status: 'FILLED',
+        fills: [{ price: '90090.00', qty: '0.00200', commission: '0.18018', commissionAsset: 'USDT' }],
+      },
+      '90000.00',
+      'BUY',
+      42,
+      'BINANCE_TESTNET',
+    );
+    expect(single.status).toBe('FILLED');
+    expect(single.avgFillPriceUsd).toBe('90090.00');
+    expect(single.commissionUsd).toBe('0.180180');
+    expect(single.slippageBps).toBe('10.00');
+
+    const partial = parseBinanceSpotOrderResponse(
+      {
+        symbol: 'BTCUSDT',
+        orderId: 1002,
+        clientOrderId: 'btc_2',
+        origQty: '0.00300',
+        executedQty: '0.00200',
+        status: 'EXPIRED',
+        fills: [
+          { price: '90000.00', qty: '0.00100', commission: '0.00000100', commissionAsset: 'BTC' },
+          { price: '90200.00', qty: '0.00100', commission: '0.090200', commissionAsset: 'USDT' },
+        ],
+      },
+      '90000.00',
+      'BUY',
+      65,
+      'BINANCE_TESTNET',
+    );
+    expect(partial.status).toBe('PARTIALLY_FILLED');
+    expect(partial.executedQtyBtc).toBe('0.00200');
+    expect(partial.avgFillPriceUsd).toBe('90100.00'); // weighted avg
+    // 0.000001 * 90100 = 0.0901 + 0.0902 = 0.1803
+    expect(partial.commissionUsd).toBe('0.180300');
+
+    const expired = parseBinanceSpotOrderResponse(
+      {
+        symbol: 'BTCUSDT',
+        orderId: 1003,
+        clientOrderId: 'btc_3',
+        origQty: '0.00200',
+        executedQty: '0.00000',
+        status: 'EXPIRED',
+        fills: [],
+      },
+      '90000.00',
+      'BUY',
+      30,
+      'BINANCE_TESTNET',
+    );
+    expect(expired.status).toBe('EXPIRED');
+    expect(expired.executedQtyBtc).toBe('0.00000');
+  });
+
+  it('refuses BINANCE_LIVE execution unless BINANCE_LIVE_ARMED=true', async () => {
+    const adapter = new ExecutionAdapterService(
+      makeConfig({
+        EXECUTION_MODE: 'BINANCE_LIVE',
+        BINANCE_API_KEY: 'live-key',
+        BINANCE_API_SECRET: 'live-secret',
+        BINANCE_LIVE_ARMED: 'false',
+      }),
+    );
+
+    await expect(
+      adapter.executeSpotOrder({
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        quantityBtc: '0.00100',
+        signalPriceUsd: '90000.00',
+        referenceBookPriceUsd: '90000.00',
+        clientOrderId: 'btc_live_test_B',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('sends signed POST /api/v3/order in BINANCE_TESTNET mode, records telemetry, and redacts keys in getStatus()', async () => {
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        symbol: 'BTCUSDT',
+        orderId: 987654,
+        clientOrderId: 'btc_4h-1733600000_B',
+        transactTime: 1733600001000,
+        origQty: '0.00150',
+        executedQty: '0.00150',
+        status: 'FILLED',
+        fills: [{ price: '90045.00', qty: '0.00150', commission: '0.00000000', commissionAsset: 'USDT' }],
+      }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const secretKey = 'super_secret_testnet_key_do_not_leak';
+    const adapter = new ExecutionAdapterService(
+      makeConfig({
+        EXECUTION_MODE: 'BINANCE_TESTNET',
+        BINANCE_API_KEY: 'testnet_api_key_abc',
+        BINANCE_API_SECRET: secretKey,
+        SPOT_ORDER_TYPE: 'LIMIT_IOC',
+        MAX_SLIPPAGE_BPS: '35',
+      }),
+    );
+
+    const res = await adapter.executeSpotOrder({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantityBtc: '0.00150',
+      signalPriceUsd: '90000.00',
+      referenceBookPriceUsd: '90010.00',
+      clientOrderId: 'btc_4h-1733600000_B',
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, calledInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(calledUrl).toContain('https://testnet.binance.vision/api/v3/order?');
+    expect(calledUrl).toContain('timeInForce=IOC');
+    expect(calledUrl).toContain('newClientOrderId=btc_4h-1733600000_B');
+    expect(calledUrl).toContain('signature=');
+    expect((calledInit.headers as Record<string, string>)['X-MBX-APIKEY']).toBe('testnet_api_key_abc');
+
+    expect(res.mode).toBe('BINANCE_TESTNET');
+    expect(res.exchangeOrderId).toBe('987654');
+    expect(res.avgFillPriceUsd).toBe('90045.00');
+    expect(res.slippageBps).toBe('5.00');
+
+    const status = adapter.getStatus();
+    expect(status.configured).toBe(true);
+    expect(status.recentExecutions).toHaveLength(1);
+    const serialized = JSON.stringify(status);
+    expect(serialized).not.toContain('testnet_api_key_abc');
+    expect(serialized).not.toContain(secretKey);
+  });
+
+  it('emits BTC_KLINE_CLOSED_EVENT only when Binance @kline_4h frame has k.x === true', () => {
+    const events = new EventEmitter2();
+    const emitted: unknown[] = [];
+    events.on(BTC_KLINE_CLOSED_EVENT, (ev) => emitted.push(ev));
+
+    const market = new MarketService(makeConfig({ MARKET_STREAM_ENABLED: 'false' }), events);
+
+    // Unclosed bar (k.x = false)
+    market.handleBinanceStreamMessage(
+      JSON.stringify({
+        stream: 'btcusdt@kline_4h',
+        data: { k: { t: 1733600000000, i: '4h', c: '90100.00', x: false } },
+      }),
+    );
+    expect(emitted).toHaveLength(0);
+    expect(market.isConnected()).toBe(false);
+
+    // Closed bar (k.x = true)
+    market.handleBinanceStreamMessage(
+      JSON.stringify({
+        stream: 'btcusdt@kline_4h',
+        data: { k: { t: 1733600000000, i: '4h', c: '90250.50', x: true } },
+      }),
+    );
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      openTimeSec: 1733600000,
+      closePrice: '90250.50',
+    });
+  });
+
+  it('computes STOP_LOSS_LIMIT price with buffer and tick rounding', () => {
+    // 88000 * (1 - 0.005) = 87560.00
+    expect(computeStopLossLimitPrice('88000.00', 50)).toBe('87560.00');
+    // 88123.45 * 0.995 = 87682.83275 -> floor to 87682.83
+    expect(computeStopLossLimitPrice('88123.45', 50)).toBe('87682.83');
+  });
+
+  it('guards Spot Stop-Loss notional against Binance -1013 minNotional ($5)', () => {
+    const okCheck = checkSpotStopLossMinNotional('0.00025', '46000.00');
+    expect(okCheck.ok).toBe(true);
+    expect(Number(okCheck.slNotionalUsd)).toBeGreaterThanOrEqual(5);
+
+    const failCheck = checkSpotStopLossMinNotional('0.00011', '45000.00');
+    expect(failCheck.ok).toBe(false);
+    expect(Number(failCheck.slNotionalUsd)).toBeLessThan(5);
+  });
+
+  it('places signed STOP_LOSS_LIMIT GTC order on Binance and handles cancelOpenOrders -2011 cleanly', async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ orderId: 555111, clientOrderId: 'sl_pos1_S', status: 'NEW' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => [{ orderId: 555111 }],
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: async () => ({ code: -2011, msg: 'Unknown order sent.' }),
+      });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const adapter = new ExecutionAdapterService(
+      makeConfig({
+        EXECUTION_MODE: 'BINANCE_TESTNET',
+        BINANCE_API_KEY: 'testnet_key',
+        BINANCE_API_SECRET: 'testnet_secret',
+      }),
+    );
+
+    const slRes = await adapter.placeSpotStopLossOrder({
+      symbol: 'BTCUSDT',
+      quantityBtc: '0.00150',
+      stopPriceUsd: '88000.00',
+      clientOrderId: 'sl_pos1_S',
+    });
+    expect(slRes.exchangeOrderId).toBe('555111');
+    expect(slRes.stopPriceUsd).toBe('88000.00');
+    expect(slRes.limitPriceUsd).toBe('87560.00');
+
+    const [slUrl, slInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(slUrl).toContain('type=STOP_LOSS_LIMIT');
+    expect(slUrl).toContain('timeInForce=GTC');
+    expect(slUrl).toContain('stopPrice=88000.00');
+    expect(slUrl).toContain('price=87560.00');
+    expect(slUrl).toContain('signature=');
+    expect((slInit.headers as Record<string, string>)['X-MBX-APIKEY']).toBe('testnet_key');
+
+    const cancel1 = await adapter.cancelOpenOrders('BTCUSDT');
+    expect(cancel1.canceledCount).toBe(1);
+
+    const cancelEmpty = await adapter.cancelOpenOrders('BTCUSDT');
+    expect(cancelEmpty.canceledCount).toBe(0);
+  });
+
+  it('evaluates Exchange-vs-Ledger reconciliation drift and missing protective stop orders', () => {
+    const okRes = evaluateReconciliationDrift({
+      localOpenQtyBtc: new Decimal('0.00200'),
+      exchangeFreeBtc: new Decimal('0.00000'),
+      exchangeLockedBtc: new Decimal('0.00200'),
+      openOrdersCount: 1,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.missingStopOrder).toBe(false);
+
+    const missingBtc = evaluateReconciliationDrift({
+      localOpenQtyBtc: new Decimal('0.00200'),
+      exchangeFreeBtc: new Decimal('0.00050'),
+      exchangeLockedBtc: new Decimal('0.00000'),
+      openOrdersCount: 1,
+    });
+    expect(missingBtc.ok).toBe(false);
+    expect(missingBtc.driftBtc).toBe('-0.00150');
+
+    const missingSl = evaluateReconciliationDrift({
+      localOpenQtyBtc: new Decimal('0.00200'),
+      exchangeFreeBtc: new Decimal('0.00200'),
+      exchangeLockedBtc: new Decimal('0.00000'),
+      openOrdersCount: 0,
+    });
+    expect(missingSl.ok).toBe(false);
+    expect(missingSl.missingStopOrder).toBe(true);
+  });
+
+  it('cancels resting SL orders to unlock BTC BEFORE executing Spot SELL in closePosition(), and trips circuit breaker on emergencyKillSwitch()', async () => {
+    const callOrder: string[] = [];
+    const mockAccount = {
+      id: 'personal',
+      vaultBalanceThb: new Decimal('1000'),
+      botBalanceThb: new Decimal('500'),
+      initialVaultThb: new Decimal('1000'),
+      initialBotThb: new Decimal('1000'),
+      botHighWaterMarkThb: new Decimal('1000'),
+      botPeakEquityThb: new Decimal('1000'),
+      skimTriggerPct: new Decimal('5'),
+      skimMode: 'HYBRID_50_50',
+      riskPerTradePct: new Decimal('1'),
+      maxDrawdownPct: new Decimal('15'),
+      costModel: 'BINANCE_SPOT',
+      botEnabled: true,
+      turtleEnabled: true,
+      macroGuardEnabled: true,
+      strategyTimeframe: '4h',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      notifyChannel: 'LINE_BRIDGE',
+      notifyWebhookUrl: null,
+      lineUserId: null,
+      lineChannelToken: null,
+      notifyApiKey: null,
+      notifyOnOpen: false,
+      notifyOnTrailLock: false,
+      notifyOnClose: false,
+      notifyOnCircuitBreaker: false,
+      notifyDailySummary: false,
+    };
+    const mockPos = {
+      id: 'pos-spot-1',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('90000.00'),
+      quantity: new Decimal('0.00150'),
+      marginUsedThb: new Decimal('4590.0000'),
+      initialRiskUsd: new Decimal('3.00'),
+      initialRiskThb: new Decimal('102.00'),
+      fxRateAtEntry: new Decimal('34.00'),
+      initialStopLoss: new Decimal('88000.00'),
+      stopLoss: new Decimal('88000.00'),
+      takeProfit: null,
+      trailLocked: false,
+    };
+
+    const txMock = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      position: {
+        findUnique: jest.fn().mockResolvedValue(mockPos),
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('91000.00') }),
+      },
+      paperAccount: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
+        update: jest.fn().mockResolvedValue(mockAccount),
+      },
+      ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
+    };
+
+    const prismaMock = {
+      position: {
+        findUnique: jest.fn().mockResolvedValue(mockPos),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      paperAccount: {
+        findUnique: jest.fn().mockResolvedValue(mockAccount),
+        update: jest.fn().mockResolvedValue({ ...mockAccount, botEnabled: false, circuitBreakerTripped: true }),
+      },
+      $transaction: jest.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
+    } as unknown as PrismaService;
+
+    const marketMock = {
+      getLatest: jest.fn().mockReturnValue({
+        symbol: 'BTCUSDT',
+        bestBid: '91000.00',
+        bestAsk: '91001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+    } as unknown as MarketService;
+
+    const executionMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      cancelOpenOrders: jest.fn(async () => {
+        callOrder.push('cancelOpenOrders');
+        return { canceledCount: 1 };
+      }),
+      executeSpotOrder: jest.fn(async () => {
+        callOrder.push('executeSpotOrder');
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '777',
+          clientOrderId: 'cls_pos-spot-1_S',
+          status: 'FILLED',
+          executedQtyBtc: '0.00150',
+          avgFillPriceUsd: '91000.00',
+          commissionUsd: '0.1365',
+          signalPriceUsd: '91000.00',
+          slippageBps: '0.00',
+          latencyMs: 25,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prismaMock, marketMock, new EventEmitter2(), executionMock);
+
+    await trading.closePosition('pos-spot-1', 'MANUAL');
+    expect(callOrder).toEqual(['cancelOpenOrders', 'executeSpotOrder']);
+
+    const killRes = await trading.emergencyKillSwitch({ reason: 'Test kill switch' });
+    expect(killRes.ok).toBe(true);
+    expect(killRes.canceledOrders).toBe(1);
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith({
+      where: { id: 'personal' },
+      data: {
+        botEnabled: false,
+        circuitBreakerTripped: true,
+        circuitBreakerReason: 'Test kill switch',
+      },
+    });
+  });
+});
