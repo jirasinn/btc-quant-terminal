@@ -311,10 +311,11 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
       getUsdThb: () => '34.00',
     } as unknown as MarketService;
 
+    let slQ = 0;
     const exAdapter = {
       isExchangeMode: () => true,
       getMode: () => 'BINANCE_TESTNET',
-      queryOrderByClientId: jest.fn().mockResolvedValue({
+      queryOrderByClientId: jest.fn().mockImplementation(async () => ({
         kind: 'found',
         order: {
           symbol: 'BTCUSDT',
@@ -322,9 +323,9 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
           clientOrderId: buildDeterministicClientOrderId('sl', pos!.id, 'SELL'),
           origQty: qtyStr,
           executedQty: '0',
-          status: 'NEW',
+          status: ++slQ === 1 ? 'NEW' : 'CANCELED',
         },
-      }),
+      })),
       cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
       executeSpotOrder: jest.fn(async () => {
         await new Promise((r) => setTimeout(r, 50));
@@ -347,14 +348,18 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     } as unknown as ExecutionAdapterService;
 
     const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
-    const results = await Promise.all([
+    const settled = await Promise.allSettled([
       exTrading.closePosition(pos!.id, 'MANUAL'),
       exTrading.closePosition(pos!.id, 'MANUAL'),
       exTrading.closePosition(pos!.id, 'TRAILING_EXIT'),
     ]);
     exTrading.onModuleDestroy();
 
-    expect(results.filter(Boolean)).toHaveLength(1);
+    const closedResults = settled
+      .filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<TradingService['closePosition']>>> => r.status === 'fulfilled')
+      .map((r) => r.value)
+      .filter(Boolean);
+    expect(closedResults).toHaveLength(1);
     expect(exAdapter.executeSpotOrder).toHaveBeenCalledTimes(1);
 
     const dbPos = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
@@ -395,10 +400,11 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
       getUsdThb: () => '34.00',
     } as unknown as MarketService;
 
+    let slQ8 = 0;
     const exAdapter = {
       isExchangeMode: () => true,
       getMode: () => 'BINANCE_TESTNET',
-      queryOrderByClientId: jest.fn().mockResolvedValue({
+      queryOrderByClientId: jest.fn().mockImplementation(async () => ({
         kind: 'found',
         order: {
           symbol: 'BTCUSDT',
@@ -406,9 +412,9 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
           clientOrderId: buildDeterministicClientOrderId('sl', pos!.id, 'SELL'),
           origQty: origQty.toFixed(5),
           executedQty: '0',
-          status: 'NEW',
+          status: ++slQ8 === 1 ? 'NEW' : 'CANCELED',
         },
-      }),
+      })),
       cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
       executeSpotOrder: jest.fn().mockResolvedValue({
         mode: 'BINANCE_TESTNET',
