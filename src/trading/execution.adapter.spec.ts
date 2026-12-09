@@ -4306,6 +4306,62 @@ describe('Round #24 fixes (#25-#29)', () => {
     tradingNoQuote.onModuleDestroy();
   });
 
+  it('#26 (unlinked ENTRY_BUY): reconcile trips CB and alerts with zero orders when FILLED unlinked ENTRY_BUY matches exchange balance', async () => {
+    const prisma = makeR24Prisma({
+      positions: [],
+      exchangeOrders: [
+        {
+          id: 'eo-unlinked-1',
+          positionId: null,
+          venue: 'BINANCE_TESTNET',
+          symbol: 'BTCUSDT',
+          role: 'ENTRY_BUY',
+          side: 'BUY',
+          clientOrderId: 'eb_unlinked_01_B',
+          status: 'FILLED',
+          origQty: new Decimal('0.00148'),
+          executedQty: new Decimal('0.00148'),
+          bookedQty: new Decimal('0'),
+          commission: new Decimal('0.00001'),
+          commissionAsset: 'BTC',
+        },
+      ],
+    });
+    const market = {
+      getLatest: jest.fn(() => makeTick()),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+    } as unknown as MarketService;
+    const exec = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      getExchangeBalances: jest.fn().mockResolvedValue({
+        mode: 'BINANCE_TESTNET',
+        balances: [{ asset: 'BTC', free: '0.00147', locked: '0.00000' }],
+      }),
+      getOpenOrders: jest.fn().mockResolvedValue([]),
+      placeSpotStopLossOrder: jest.fn(),
+      executeSpotOrder: jest.fn(),
+      setLastReconciliation: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+    const alertSpy = jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+    const report = await trading.reconcileExchangeState();
+
+    expect(report.ok).toBe(false);
+    expect(report.reasonTh).toContain('eb_unlinked_01_B');
+    expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+    expect(prisma.__getState().acc.botEnabled).toBe(false);
+    expect(alertSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ event: 'CIRCUIT_BREAKER' }),
+    );
+    expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+    expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+    trading.onModuleDestroy();
+  });
+
   it('#27: critical section covers BUY + DB position.create + INITIAL_SL so concurrent reconcile waits and never orphans a normal entry', async () => {
     let releaseCreate!: () => void;
     let notifyInsideCreate!: () => void;
