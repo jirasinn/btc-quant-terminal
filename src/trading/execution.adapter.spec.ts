@@ -2571,3 +2571,184 @@ describe('Round #12 fixes (#13-#17)', () => {
     trading.onModuleDestroy();
   });
 });
+
+describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
+  it('#17 real-timer: scheduleReconcileRetry spawned from serialized reconcileMissedStops runs without Re-entrant ALS error', async () => {
+    const svc: any = new TradingService({} as any, {} as any, {} as any);
+    svc.retryBaseDelayMs = 20;
+    const warns: string[] = [];
+    svc.logger = { warn: (m: string) => warns.push(m), log: () => {}, error: () => {} };
+    let calls = 0;
+    svc.reconcileMissedStopsInternal = async () => {
+      calls++;
+      if (calls === 1) svc.scheduleReconcileRetry();
+      return 0;
+    };
+    svc.reconcileExchangeState = async () => ({ ok: true });
+
+    await svc.reconcileMissedStops();
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(calls).toBe(2);
+    expect(warns.some((w) => w.includes('Re-entrant'))).toBe(false);
+
+    // Paired control: direct re-entry inside runSerialized still throws
+    await expect(
+      svc.runSerialized(async () => svc.runSerialized(async () => 1)),
+    ).rejects.toThrow('Re-entrant runSerialized deadlock prevented');
+
+    svc.onModuleDestroy();
+  }, 15_000);
+
+  it('#13 nit: dispatchAlert(null) falls back to env channel and boot reconcile trips CB+alert on stuck CLOSING positions', async () => {
+    const prevBridge = process.env.LINE_BRIDGE_URL;
+    const prevKey = process.env.NOTIFY_API_KEY;
+    const prevUser = process.env.LINE_USER_ID;
+    const prevFetch = global.fetch;
+
+    process.env.LINE_BRIDGE_URL = 'http://127.0.0.1:8081/api/notify';
+    process.env.NOTIFY_API_KEY = 'test-notify-key';
+    process.env.LINE_USER_ID = 'U_ENV_FALLBACK';
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      const svcNull = new TradingService({} as any, {} as any, new EventEmitter2());
+      const res = await svcNull.dispatchAlert(null as any, {
+        event: 'CIRCUIT_BREAKER',
+        title: 'DB Down Alert',
+        description: 'Stuck CLOSING',
+        color: 'bad',
+      });
+      expect(res.ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8081/api/notify',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      svcNull.onModuleDestroy();
+    } finally {
+      process.env.LINE_BRIDGE_URL = prevBridge;
+      process.env.NOTIFY_API_KEY = prevKey;
+      process.env.LINE_USER_ID = prevUser;
+      global.fetch = prevFetch;
+    }
+
+    // Boot reconcile with stuck CLOSING position -> trips CB + alert
+    const stuckAcc = {
+      id: 'personal',
+      botEnabled: true,
+      circuitBreakerTripped: false,
+      notifyChannel: 'WEBHOOK',
+      notifyWebhookUrl: 'https://example.com/hook',
+    };
+    const prismaMock = {
+      runtimeState: {
+        findUnique: jest.fn().mockResolvedValue({ at: new Date() }),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      position: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'pos-stuck-closing-1',
+            accountId: 'personal',
+            symbol: 'BTCUSDT',
+            isSimulated: false,
+            side: 'LONG',
+            status: 'CLOSING',
+            quantity: new Decimal('0.001'),
+            openedAt: new Date(),
+            stopEvents: [],
+          },
+        ]),
+      },
+      paperAccount: {
+        findUnique: jest.fn().mockResolvedValue(stuckAcc),
+        update: jest.fn().mockResolvedValue({ ...stuckAcc, botEnabled: false, circuitBreakerTripped: true }),
+      },
+    } as unknown as PrismaService;
+    const marketMock = {
+      getLatest: jest.fn(),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+      get1mKlinesSince: jest.fn().mockResolvedValue([]),
+    } as unknown as MarketService;
+    const execMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+    } as unknown as ExecutionAdapterService;
+
+    const svcBoot = new TradingService(prismaMock, marketMock, new EventEmitter2(), execMock);
+    const alertSpy = jest.spyOn(svcBoot, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await svcBoot.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ botEnabled: false, circuitBreakerTripped: true }),
+      }),
+    );
+    expect(alertSpy).toHaveBeenCalled();
+
+    // Control: 0 CLOSING positions -> no CB
+    (prismaMock.paperAccount.update as jest.Mock).mockClear();
+    (prismaMock.position.findMany as jest.Mock).mockResolvedValue([]);
+    await svcBoot.reconcileMissedStops();
+    expect(prismaMock.paperAccount.update).not.toHaveBeenCalled();
+    svcBoot.onModuleDestroy();
+  });
+
+  it('#16 nit: Binance -1006/-1007 on HTTP 400 is treated as UNKNOWN (not ExchangeOrderRejectedError), while -2010 is definite', async () => {
+    const cfgMock = {
+      get: jest.fn((k: string) => {
+        if (k === 'EXECUTION_MODE') return 'BINANCE_TESTNET';
+        if (k === 'BINANCE_BASE_URL') return 'https://testnet.binance.vision';
+        if (k === 'BINANCE_API_KEY') return 'k';
+        if (k === 'BINANCE_API_SECRET') return 's';
+        return undefined;
+      }),
+    } as unknown as ConfigService;
+    const adapter = new ExecutionAdapterService(cfgMock);
+    const prevFetch = global.fetch;
+
+    try {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ code: -1007, msg: 'Timeout waiting for response from backend server. Send status unknown; execution status unknown.' }),
+      }) as unknown as typeof fetch;
+
+      let caught1: unknown;
+      try {
+        await adapter.executeSpotOrder({
+          symbol: 'BTCUSDT',
+          side: 'SELL',
+          quantityBtc: '0.00100',
+          signalPriceUsd: '95000.00',
+          referenceBookPriceUsd: '95000.00',
+          clientOrderId: 'cls_1007',
+        });
+      } catch (e) {
+        caught1 = e;
+      }
+      expect(caught1).toBeInstanceOf(BadRequestException);
+      expect(caught1).not.toBeInstanceOf(ExchangeOrderRejectedError);
+
+      // Control: -2010 -> ExchangeOrderRejectedError
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ code: -2010, msg: 'Account has insufficient balance for requested action.' }),
+      }) as unknown as typeof fetch;
+
+      await expect(
+        adapter.executeSpotOrder({
+          symbol: 'BTCUSDT',
+          side: 'SELL',
+          quantityBtc: '0.00100',
+          signalPriceUsd: '95000.00',
+          referenceBookPriceUsd: '95000.00',
+          clientOrderId: 'cls_2010',
+        }),
+      ).rejects.toBeInstanceOf(ExchangeOrderRejectedError);
+    } finally {
+      global.fetch = prevFetch;
+    }
+  });
+});

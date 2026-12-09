@@ -102,6 +102,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private reconcileFailureAlerted = false;
   private reconcileRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private reconcileRetryAttempt = 0;
+  private retryBaseDelayMs = 5_000;
   private lastEvaluatedTickAt: Date | null = null;
   private lastWatermarkFlushMs = 0;
 
@@ -1386,7 +1387,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   const errMsg = err instanceof Error ? err.message : String(err);
                   const acc = await this.ensureAccount().catch(() => null);
                   await this.tripUnprotectedStopBreaker(
-                    acc as PaperAccount,
+                    acc,
                     '🚨 closePosition ล้มเหลว — ไม้ค้างสถานะ CLOSING',
                     `Position ${positionId} ล้มที่ขั้น ${stage} (slCanceled=${slCanceled}): ${errMsg}`,
                     `Close failed at ${stage} for ${positionId}`,
@@ -1983,14 +1984,26 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     try {
       const gapStart = await this.readWatermark();
-      const openPositions = await this.prisma.position.findMany({
-        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+      const activePositions = await this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
         include: {
           stopEvents: {
             orderBy: [{ effectiveFrom: 'asc' }, { createdAt: 'asc' }],
           },
         },
       });
+      const stuckClosing = activePositions.filter((p) => p.status === 'CLOSING');
+      if (stuckClosing.length > 0) {
+        const stuckIds = stuckClosing.map((p) => p.id).join(', ');
+        const acc = await this.ensureAccount().catch(() => null);
+        await this.tripUnprotectedStopBreaker(
+          acc,
+          '🚨 พบไม้ค้างสถานะ CLOSING ตอนกู้คืนระบบ',
+          `Positions stuck in CLOSING: ${stuckIds} — กรุณาตรวจสอบและ Reconcile`,
+          `Stuck CLOSING position(s): ${stuckIds}`,
+        );
+      }
+      const openPositions = activePositions.filter((p) => p.status === 'OPEN');
 
       const isExchange = Boolean(this.execution?.isExchangeMode());
 
@@ -2475,17 +2488,28 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   async dispatchAlert(
-    account: PaperAccount,
+    account: PaperAccount | null,
     alert: WebhookAlertPayload,
   ): Promise<{ ok: boolean; error?: string }> {
+    const channel =
+      account?.notifyChannel ??
+      (process.env.LINE_BRIDGE_URL
+        ? 'LINE_BRIDGE'
+        : process.env.LINE_CHANNEL_ACCESS_TOKEN && process.env.LINE_USER_ID
+          ? 'LINE_DIRECT'
+          : null);
+    if (!channel) {
+      return { ok: false, error: 'ไม่สามารถส่งแจ้งเตือนได้ (account=null และไม่มี env channel)' };
+    }
+
     const attemptOnce = async (): Promise<{ ok: boolean; error?: string; retryable?: boolean }> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
-        if (account.notifyChannel === 'LINE_BRIDGE') {
+        if (channel === 'LINE_BRIDGE') {
           const url = resolveLineBridgeUrl();
-          const key = resolveNotifyApiKey(account.notifyApiKey);
-          const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
+          const key = resolveNotifyApiKey(account?.notifyApiKey ?? null);
+          const toUserId = account?.lineUserId || process.env.LINE_USER_ID || '';
           const res = await fetch(url, {
             method: 'POST',
             headers: {
@@ -2499,9 +2523,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           return { ok: true };
         }
 
-        if (account.notifyChannel === 'LINE_DIRECT') {
-          const token = account.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN || '';
-          const toUserId = account.lineUserId || process.env.LINE_USER_ID || '';
+        if (channel === 'LINE_DIRECT') {
+          const token = account?.lineChannelToken || process.env.LINE_CHANNEL_ACCESS_TOKEN || '';
+          const toUserId = account?.lineUserId || process.env.LINE_USER_ID || '';
           if (!token || !toUserId) return { ok: false, error: 'กรุณาใส่ LINE Channel Access Token และ User ID' };
           const res = await fetch(LINE_PUSH_API_URL, {
             method: 'POST',
@@ -2516,7 +2540,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           return { ok: true };
         }
 
-        if (!account.notifyWebhookUrl) return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook URL' };
+        if (!account?.notifyWebhookUrl) return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook URL' };
         const res = await fetch(account.notifyWebhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2668,11 +2692,18 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private scheduleDetached(fn: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+    return this.serializedCtx.exit(() => setTimeout(fn, delayMs));
+  }
+
   private scheduleReconcileRetry(): void {
     if (this.reconcileRetryTimer) return;
-    const delayMs = Math.min(60_000, 5_000 * Math.pow(2, Math.min(this.reconcileRetryAttempt, 4)));
+    const delayMs = Math.min(
+      60_000,
+      this.retryBaseDelayMs * Math.pow(2, Math.min(this.reconcileRetryAttempt, 4)),
+    );
     this.reconcileRetryAttempt += 1;
-    this.reconcileRetryTimer = setTimeout(() => {
+    this.reconcileRetryTimer = this.scheduleDetached(() => {
       this.reconcileRetryTimer = null;
       void this.runRecoveryCycle().catch((err) =>
         this.logger.warn(`Scheduled recovery retry failed: ${err instanceof Error ? err.message : String(err)}`),
@@ -2725,7 +2756,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async tripUnprotectedStopBreaker(
-    acc: PaperAccount,
+    acc: PaperAccount | null,
     title: string,
     description: string,
     reason: string,
