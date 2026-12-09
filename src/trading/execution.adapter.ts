@@ -154,7 +154,7 @@ export interface ExecutionAdapterStatus {
 /**
  * Builds a Binance-safe clientOrderId (<= 36 chars, `[a-zA-Z0-9_-]`) as a lookup key
  * for `GET /api/v3/order?origClientOrderId=...`. Binance allows reusing a `newClientOrderId`
- * after an order fills/terminates, so this key alone does NOT prevent duplicate orders on retries.
+ * only when the previous order with that id is filled, so this key alone does NOT prevent duplicate orders on retries.
  */
 export function buildDeterministicClientOrderId(
   prefix: string,
@@ -264,17 +264,31 @@ export function evaluateReconciliationDrift(params: {
   openOrders?: OpenExchangeOrder[];
   exchangeFreeUsdt?: string;
   toleranceBtc?: Decimal;
+  baselineBtc?: Decimal;
+  knownDustBtc?: Decimal;
+  knownPositionSlClientIds?: Set<string> | string[];
 }): Omit<ReconciliationReport, 'mode' | 'checkedAt'> {
   const tol = params.toleranceBtc ?? new Decimal('0.00001');
   const exchangeTotal = params.exchangeFreeBtc.plus(params.exchangeLockedBtc);
-  const drift = exchangeTotal.minus(params.localOpenQtyBtc);
+  const expectedExchangeBtc = params.localOpenQtyBtc
+    .plus(params.knownDustBtc ?? 0)
+    .plus(params.baselineBtc ?? 0);
+  const drift = exchangeTotal.minus(expectedExchangeBtc);
+
+  const knownSlSet =
+    params.knownPositionSlClientIds === undefined
+      ? null
+      : params.knownPositionSlClientIds instanceof Set
+        ? params.knownPositionSlClientIds
+        : new Set(params.knownPositionSlClientIds);
 
   const slCoveredQty = params.openOrders
     ? params.openOrders
         .filter(
           (o) =>
             o.side.toUpperCase() === 'SELL' &&
-            (o.type.toUpperCase() === 'STOP_LOSS_LIMIT' || o.type.toUpperCase() === 'STOP_LOSS'),
+            (o.type.toUpperCase() === 'STOP_LOSS_LIMIT' || o.type.toUpperCase() === 'STOP_LOSS') &&
+            (knownSlSet === null || knownSlSet.has(o.clientOrderId)),
         )
         .reduce((sum, o) => sum.plus(o.origQty || '0'), new Decimal(0))
     : params.openOrdersCount > 0
@@ -291,12 +305,12 @@ export function evaluateReconciliationDrift(params: {
   const reasons: string[] = [];
   if (deficit) {
     reasons.push(
-      `ยอด BTC บน Binance (${exchangeTotal.toFixed(5)}) น้อยกว่าสมุดบัญชีบอท (${params.localOpenQtyBtc.toFixed(5)}) อยู่ ${drift.toFixed(5)} BTC`,
+      `ยอด BTC บน Binance (${exchangeTotal.toFixed(5)}) น้อยกว่าที่คาด (${expectedExchangeBtc.toFixed(5)}) อยู่ ${drift.toFixed(5)} BTC`,
     );
   }
   if (surplus) {
     reasons.push(
-      `ยอด BTC บน Binance (${exchangeTotal.toFixed(5)}) มากกว่าสมุดบัญชีบอท (${params.localOpenQtyBtc.toFixed(5)}) อยู่ +${drift.toFixed(5)} BTC`,
+      `ยอด BTC บน Binance (${exchangeTotal.toFixed(5)}) มากกว่าที่คาด (${expectedExchangeBtc.toFixed(5)}) อยู่ +${drift.toFixed(5)} BTC`,
     );
   }
   if (missingStopOrder) {

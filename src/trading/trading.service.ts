@@ -43,6 +43,7 @@ import {
   computeLimitIocPrice,
   computeStopLossLimitPrice,
   DEFAULT_EXIT_LADDER_RETRY_BPS,
+  DEFAULT_MAX_SLIPPAGE_BPS,
   evaluateReconciliationDrift,
   ExchangeOrderRejectedError,
   ExecutionAdapterService,
@@ -112,7 +113,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private lastEvaluatedTickAt: Date | null = null;
   private lastWatermarkFlushMs = 0;
   private readonly alertedStuckClosingIds = new Set<string>();
+  private readonly alertedCrossVenueIds = new Set<string>();
   private lastReconcileFailKey: string | null = null;
+  private crossVenueLocked = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -121,41 +124,65 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly execution?: ExecutionAdapterService,
   ) {}
 
+  private getActiveVenue(): ExecutionVenue {
+    return this.execution?.isExchangeMode()
+      ? (this.execution.getMode() as ExecutionVenue)
+      : 'PAPER';
+  }
+
+  private getConfiguredMaxSlippageBps(): number {
+    const raw = Number(process.env.MAX_SLIPPAGE_BPS ?? DEFAULT_MAX_SLIPPAGE_BPS);
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_SLIPPAGE_BPS;
+  }
+
+  private getConfiguredBaselineBtc(): Decimal {
+    const raw = (process.env.EXCHANGE_BASELINE_BTC ?? '').trim();
+    if (!raw) return new Decimal(0);
+    try {
+      const d = new Decimal(raw);
+      return d.isFinite() && d.gt(0) ? d : new Decimal(0);
+    } catch {
+      return new Decimal(0);
+    }
+  }
+
   async onModuleInit(): Promise<void> {
     const acc = await this.ensureAccount();
-    if (this.execution?.isExchangeMode()) {
-      const mode = this.execution.getMode() as ExecutionVenue;
-      if (acc.costModel !== 'BINANCE_SPOT') {
-        this.logger.warn(
-          `Account costModel was ${acc.costModel} in ${mode} mode — auto-switching to BINANCE_SPOT`,
-        );
-        await this.prisma.paperAccount.update({
-          where: { id: PERSONAL_ACCOUNT_ID },
-          data: { costModel: 'BINANCE_SPOT' },
-        });
-      }
-
-      const crossVenue = await this.prisma.position.findMany({
-        where: {
-          accountId: PERSONAL_ACCOUNT_ID,
-          status: { in: ['OPEN', 'CLOSING'] },
-          isSimulated: false,
-          venue: { not: mode },
-        },
-        select: { id: true, venue: true, status: true },
+    const activeVenue = this.getActiveVenue();
+    if (this.execution?.isExchangeMode() && acc.costModel !== 'BINANCE_SPOT') {
+      this.logger.warn(
+        `Account costModel was ${acc.costModel} in ${activeVenue} mode — auto-switching to BINANCE_SPOT`,
+      );
+      await this.prisma.paperAccount.update({
+        where: { id: PERSONAL_ACCOUNT_ID },
+        data: { costModel: 'BINANCE_SPOT' },
       });
-      if (crossVenue.length > 0) {
-        const detail = crossVenue.map((p) => `${p.id}(${p.venue}/${p.status})`).join(', ');
+    }
+
+    const crossVenue = await this.prisma.position.findMany({
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: { in: ['OPEN', 'CLOSING'] },
+        isSimulated: false,
+        venue: { not: activeVenue },
+      },
+      select: { id: true, venue: true, status: true },
+    });
+    if (crossVenue.length > 0) {
+      this.crossVenueLocked = true;
+      const detail = crossVenue.map((p) => `${p.id}(${p.venue}/${p.status})`).join(', ');
+      const reason = `Cross-venue active positions in ${activeVenue}: ${detail}`;
+      this.logger.error(`Cross-venue lock active on boot: ${reason}`);
+      if (!(acc.circuitBreakerTripped && acc.circuitBreakerReason === reason)) {
         await this.tripUnprotectedStopBreaker(
           acc,
-          '🚨 ปฏิเสธการบูตโหมด Exchange — พบไม้ค้างจาก Venue อื่น',
-          `โหมด ${mode} พบไม้เปิด/ค้างจาก venue อื่น: ${detail}`,
-          `Cross-venue active positions in ${mode}: ${detail}`,
-        );
-        throw new ConflictException(
-          `Refusing to boot in ${mode} while non-matching venue positions exist: ${detail}`,
+          '🚨 พบไม้เปิดค้างจาก Venue อื่น — ล็อกบอทอัตโนมัติ',
+          `โหมด ${activeVenue} พบไม้จาก venue อื่น: ${detail} (บูตในโหมดล็อกเพื่อความปลอดภัย)`,
+          reason,
         );
       }
+    } else {
+      this.crossVenueLocked = false;
     }
   }
 
@@ -408,6 +435,25 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const data: Prisma.PaperAccountUpdateInput = {};
 
       if (dto.botEnabled !== undefined) {
+        if (dto.botEnabled) {
+          const activeVenue = this.getActiveVenue();
+          const crossVenue = await tx.position.findMany({
+            where: {
+              accountId: PERSONAL_ACCOUNT_ID,
+              status: { in: ['OPEN', 'CLOSING'] },
+              isSimulated: false,
+              venue: { not: activeVenue },
+            },
+            select: { id: true },
+          });
+          if (crossVenue.length > 0) {
+            this.crossVenueLocked = true;
+            throw new ConflictException(
+              `ไม่สามารถปลดล็อกบอทได้: พบไม้ค้างจาก Venue อื่น (${crossVenue.map((p) => p.id).join(', ')})`,
+            );
+          }
+          this.crossVenueLocked = false;
+        }
         data.botEnabled = dto.botEnabled;
         if (dto.botEnabled) {
           data.circuitBreakerTripped = false;
@@ -610,6 +656,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   async openBotPosition(params: OpenBotPositionParams) {
     await this.ensureAccount();
     const isSimulated = Boolean(params.isSimulated);
+    if (!isSimulated && this.crossVenueLocked) {
+      throw new ConflictException('Cross-venue lock active — ปฏิเสธการเปิดไม้ใหม่จนกว่าจะเคลียร์ไม้ค้าง');
+    }
     const fx = new Decimal(this.market.getUsdThb());
     let entry = new Decimal(params.entryPrice);
     const slDist = new Decimal(params.slDistanceUsd);
@@ -617,22 +666,285 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('Invalid entry price or stop-loss distance');
     }
 
-    let preExecuted: SpotOrderExecutionResult | null = null;
-    let entryIntentId: string | null = null;
-    let noteWithExec = params.entryNote;
     const targetVenue: ExecutionVenue =
       !isSimulated && this.execution?.isExchangeMode()
         ? (this.execution.getMode() as ExecutionVenue)
         : 'PAPER';
 
-    // Never hold PostgreSQL FOR UPDATE across an external HTTP call to Binance
+    const persistAndProtect = async (
+      preExecuted: SpotOrderExecutionResult | null,
+      entryIntentId: string | null,
+      finalEntry: Decimal,
+      noteWithExec: string,
+    ) => {
+      const slPrice = params.side === 'LONG' ? finalEntry.minus(slDist) : finalEntry.plus(slDist);
+      const tpPrice =
+        params.tpDistanceUsd && params.tpDistanceUsd > 0
+          ? params.side === 'LONG'
+            ? finalEntry.plus(params.tpDistanceUsd)
+            : finalEntry.minus(params.tpDistanceUsd)
+          : null;
+
+      let created: { pos: Awaited<ReturnType<PrismaService['position']['create']>>; acc: PaperAccount } | null;
+      try {
+        created = await this.prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+          const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+
+          if (!preExecuted && !isSimulated && params.rule !== 'MANUAL') {
+            if (!acc.botEnabled || !acc.turtleEnabled || acc.circuitBreakerTripped) {
+              return null;
+            }
+          }
+
+          if (!preExecuted && !isSimulated && params.liveGuards) {
+            const openLive = await tx.position.findMany({
+              where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
+            });
+            if (params.liveGuards.maxOpenSameRule !== undefined) {
+              const sameRule = openLive.filter((p) => p.rule === params.rule).length;
+              if (sameRule >= params.liveGuards.maxOpenSameRule) return null;
+            }
+            if (params.liveGuards.forbidOppositeBotSide) {
+              const hasOpposite = openLive.some((p) => p.rule !== 'MANUAL' && p.side !== params.side);
+              if (hasOpposite) return null;
+            }
+          }
+
+          const openLiveMarginRows = await tx.position.findMany({
+            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
+            select: { marginUsedThb: true },
+          });
+          const marginInUse = openLiveMarginRows.reduce(
+            (sum, r) => sum.plus(r.marginUsedThb.toString()),
+            new Decimal(0),
+          );
+
+          const botFree = new Decimal(acc.botBalanceThb.toString());
+          const botEquityBase = botFree.plus(marginInUse);
+          const riskPct = new Decimal(acc.riskPerTradePct.toString());
+          const defaultRiskThb = Decimal.max(new Decimal('1'), botEquityBase.mul(riskPct).div(100));
+          let riskThb = params.explicitRiskThb
+            ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
+            : defaultRiskThb;
+          let riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');
+          let quantityBtc = riskUsd.div(slDist);
+          let notionalThb = quantityBtc.mul(finalEntry).mul(fx);
+          let marginNeeded = new Decimal(0);
+
+          if (!isSimulated) {
+            if (acc.costModel === 'BINANCE_SPOT' && params.side === 'SHORT') {
+              throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
+            }
+            if (!preExecuted && botFree.lte(0)) {
+              throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+            }
+
+            if (preExecuted) {
+              quantityBtc = new Decimal(preExecuted.netReceivedQtyBtc);
+            } else {
+              if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {
+                quantityBtc = botFree.div(finalEntry.mul(fx));
+              }
+
+              const filtered = applyVenueOrderFilters(quantityBtc, finalEntry, acc.costModel);
+              if (!filtered.executable) {
+                if (params.rule === 'MANUAL') {
+                  throw new BadRequestException(filtered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
+                }
+                this.logger.warn(filtered.reasonTh || 'Order below exchange floor — skipping entry');
+                return null;
+              }
+
+              quantityBtc = filtered.qty;
+            }
+            notionalThb = quantityBtc.mul(finalEntry).mul(fx);
+            riskUsd = quantityBtc.mul(slDist);
+            riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+
+            if (acc.costModel === 'BINANCE_SPOT') {
+              marginNeeded = Decimal.min(Decimal.max(0, botFree), notionalThb).toDecimalPlaces(4, Decimal.ROUND_DOWN);
+            } else {
+              marginNeeded = Decimal.max(riskThb.mul(2), notionalThb.div(5)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+            }
+
+            if (!preExecuted && botFree.lt(marginNeeded)) {
+              throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
+            }
+          }
+
+          const pos = await tx.position.create({
+            data: {
+              accountId: PERSONAL_ACCOUNT_ID,
+              symbol: PRIMARY_SYMBOL,
+              venue: targetVenue,
+              rule: params.rule,
+              isSimulated,
+              side: params.side,
+              status: 'OPEN',
+              entryPrice: new Prisma.Decimal(finalEntry.toFixed(2)),
+              quantity: new Prisma.Decimal(quantityBtc.toFixed(8)),
+              marginUsedThb: new Prisma.Decimal(marginNeeded.toFixed(4)),
+              initialRiskUsd: new Prisma.Decimal(riskUsd.toFixed(6)),
+              initialRiskThb: new Prisma.Decimal(riskThb.toFixed(4)),
+              fxRateAtEntry: new Prisma.Decimal(fx.toFixed(4)),
+              initialStopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
+              stopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
+              takeProfit: tpPrice ? new Prisma.Decimal(tpPrice.toFixed(2)) : null,
+              session: classifyBangkokSession(new Date()),
+              setupTag: params.setupTag,
+              entryNote: noteWithExec,
+            },
+          });
+
+          if (entryIntentId) {
+            await tx.exchangeOrder.update({
+              where: { id: entryIntentId },
+              data: {
+                positionId: pos.id,
+                bookedQty: new Prisma.Decimal(preExecuted!.netReceivedQtyBtc),
+              },
+            });
+          }
+
+          const initialSlClientId =
+            targetVenue === 'PAPER' ? buildDeterministicClientOrderId('sl', pos.id, 'SELL') : null;
+          if (pos.stopLoss != null) {
+            await tx.positionStopEvent.create({
+              data: {
+                positionId: pos.id,
+                stopLoss: pos.stopLoss,
+                stopClientOrderId: initialSlClientId,
+                effectiveFrom: pos.openedAt,
+              },
+            });
+          }
+
+          if (!isSimulated && marginNeeded.gt(0)) {
+            const nextBotFree = botFree.minus(marginNeeded);
+            await tx.paperAccount.update({
+              where: { id: PERSONAL_ACCOUNT_ID },
+              data: { botBalanceThb: new Prisma.Decimal(nextBotFree.toFixed(4)) },
+            });
+            await tx.ledgerEntry.createMany({
+              data: buildBalancedJournalRows(
+                PERSONAL_ACCOUNT_ID,
+                [
+                  { wallet: 'BOT_FREE', type: 'MARGIN_LOCK', amountThb: marginNeeded.neg(), balanceAfter: nextBotFree, memo: `ล็อก Margin เปิดไม้ ${params.side} BTC (${params.rule})` },
+                  { wallet: 'BOT_MARGIN', type: 'MARGIN_LOCK', amountThb: marginNeeded, memo: `Margin ไม้ ${params.side} BTC @ $${finalEntry.toFixed(2)}` },
+                ],
+                pos.id,
+              ),
+            });
+          }
+
+          if (params.rule === 'TURTLE_H4') {
+            const shadowSide: Side = params.side === 'LONG' ? 'SHORT' : 'LONG';
+            const shadowSl = shadowSide === 'LONG' ? finalEntry.minus(slDist) : finalEntry.plus(slDist);
+            await tx.shadowTrade.create({
+              data: {
+                accountId: PERSONAL_ACCOUNT_ID,
+                sourcePositionId: pos.id,
+                symbol: PRIMARY_SYMBOL,
+                rule: params.rule,
+                isSimulated,
+                side: shadowSide,
+                status: 'OPEN',
+                entryPrice: new Prisma.Decimal(finalEntry.toFixed(2)),
+                slDistanceUsd: new Prisma.Decimal(slDist.toFixed(6)),
+                stopLoss: new Prisma.Decimal(shadowSl.toFixed(2)),
+                takeProfit: null,
+              },
+            });
+          }
+
+          return { pos, acc };
+        }, MONEY_TX_OPTIONS);
+      } catch (txErr) {
+        if (preExecuted) {
+          const errMsg = txErr instanceof Error ? txErr.message : String(txErr);
+          this.logger.error(
+            `CRITICAL ORPHAN FILL: Binance orderId=${preExecuted.exchangeOrderId} (${preExecuted.netReceivedQtyBtc} BTC) filled but DB tx failed: ${errMsg}`,
+          );
+          const orphanSlStop = Decimal.max('0.01', slPrice).toFixed(2);
+          await this.placeEmergencyOrphanSl(
+            preExecuted.netReceivedQtyBtc,
+            orphanSlStop,
+            finalEntry.toFixed(2),
+            targetVenue,
+          );
+          let updatedAcc: PaperAccount | null = null;
+          try {
+            updatedAcc = await this.prisma.paperAccount.update({
+              where: { id: PERSONAL_ACCOUNT_ID },
+              data: {
+                botEnabled: false,
+                circuitBreakerTripped: true,
+                circuitBreakerReason: `Orphan Fill: Binance orderId=${preExecuted.exchangeOrderId} สำเร็จแต่บันทึก DB ไม่สำเร็จ`,
+              },
+            });
+          } catch {
+            // Best-effort DB CB trip; alert MUST still fire outside try
+          }
+          await this.dispatchAlert(updatedAcc, {
+            event: 'CIRCUIT_BREAKER',
+            title: '🚨 CRITICAL ORPHAN FILL — ล็อกบอททันที!',
+            description: `ซื้อ ${preExecuted.netReceivedQtyBtc} BTC บน Binance (orderId=${preExecuted.exchangeOrderId}) สำเร็จ แต่ DB transaction ล้มเหลว: ${errMsg}`,
+            color: 'bad',
+            fields: [
+              { name: 'clientOrderId', value: preExecuted.clientOrderId },
+              { name: 'ราคา Fill', value: `$${preExecuted.avgFillPriceUsd}` },
+            ],
+          }).catch((alertErr) =>
+            this.logger.warn(`Orphan fill alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
+          );
+        }
+        throw txErr;
+      }
+
+      if (!created) return null;
+
+      if (!isSimulated && preExecuted && this.execution?.isExchangeMode() && created.pos.side === 'LONG' && created.pos.stopLoss) {
+        const stopPriceStr = new Decimal(created.pos.stopLoss.toString()).toFixed(2);
+        try {
+          const slPlaced = await this.placeTrackedStopLossOrder({
+            positionId: created.pos.id,
+            venue: targetVenue,
+            role: 'INITIAL_SL',
+            prefix: 'sl',
+            symbol: created.pos.symbol,
+            quantityBtc: new Decimal(created.pos.quantity.toString()).toFixed(5),
+            stopPriceUsd: stopPriceStr,
+          });
+          await this.prisma.positionStopEvent.updateMany({
+            where: { positionId: created.pos.id, stopClientOrderId: null },
+            data: { stopClientOrderId: slPlaced.clientOrderId },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.error(`Failed to place server-side SL for ${created.pos.id}: ${msg}`);
+          await this.tripUnprotectedStopBreaker(
+            created.acc,
+            '⚠️ วาง Server-side Stop-Loss บน Binance ไม่สำเร็จ!',
+            `Position ${created.pos.id} เปิดอยู่โดยยังไม่มีคำสั่ง SL ค้างบนกระดาน: ${msg}`,
+            `วาง SL อัตโนมัติไม่สำเร็จสำหรับไม้ ${created.pos.id}`,
+          );
+        }
+      }
+
+      return created;
+    };
+
+    let created: { pos: Awaited<ReturnType<PrismaService['position']['create']>>; acc: PaperAccount } | null = null;
+
+    // Critical section (#27 / Lesson #31): cover BUY + DB position.create + INITIAL_SL in one runSerialized lock
     if (!isSimulated && this.execution?.isExchangeMode()) {
-      const execResult = await this.runSerialized(async () => {
+      created = await this.runSerialized(async () => {
         const preAcc = await this.prisma.paperAccount.findUniqueOrThrow({
           where: { id: PERSONAL_ACCOUNT_ID },
         });
         if (params.rule !== 'MANUAL' && (!preAcc.botEnabled || !preAcc.turtleEnabled || preAcc.circuitBreakerTripped)) {
-          return { skip: true as const };
+          return null;
         }
         if (preAcc.costModel !== 'BINANCE_SPOT') {
           throw new BadRequestException('ExecutionAdapter รองรับเฉพาะโหมด BINANCE_SPOT ในระยะนี้');
@@ -667,13 +979,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             params.liveGuards.maxOpenSameRule !== undefined &&
             preOpenLive.filter((p) => p.rule === params.rule).length >= params.liveGuards.maxOpenSameRule
           ) {
-            return { skip: true as const };
+            return null;
           }
           if (
             params.liveGuards.forbidOppositeBotSide &&
             preOpenLive.some((p) => p.rule !== 'MANUAL' && p.side !== params.side)
           ) {
-            return { skip: true as const };
+            return null;
           }
         }
 
@@ -706,7 +1018,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             throw new BadRequestException(preFiltered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
           }
           this.logger.warn(preFiltered.reasonTh || 'Order below exchange floor — skipping entry');
-          return { skip: true as const };
+          return null;
         }
 
         const preSlPrice = entry.minus(slDist);
@@ -719,7 +1031,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             throw new BadRequestException(slNotionalCheck.reasonTh);
           }
           this.logger.warn(slNotionalCheck.reasonTh ?? 'SL notional below Binance Spot minimum');
-          return { skip: true as const };
+          return null;
         }
 
         const latestQuote = this.market.getLatest();
@@ -727,6 +1039,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           latestQuote?.updatedAt && Number.isFinite(Date.parse(latestQuote.updatedAt))
             ? Math.max(0, Date.now() - Date.parse(latestQuote.updatedAt))
             : null;
+        const maxSlipBps = this.getConfiguredMaxSlippageBps();
         const intent = await this.createOrderIntent({
           positionId: null,
           venue: targetVenue,
@@ -734,7 +1047,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           side: 'BUY',
           prefix: 'eb',
           origQty: preFiltered.qty.toFixed(5),
-          requestedLimit: computeLimitIocPrice('BUY', params.entryPrice, 35),
+          requestedLimit: computeLimitIocPrice('BUY', params.entryPrice, maxSlipBps),
           refPriceAtSend: params.entryPrice,
           quoteAgeMs,
         });
@@ -748,6 +1061,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             signalPriceUsd: params.signalPriceUsd ?? params.entryPrice,
             referenceBookPriceUsd: params.entryPrice,
             clientOrderId: intent.clientOrderId,
+            maxSlippageBps: maxSlipBps,
           });
           await this.syncOrderIntentFromExecResult(intent.id, execRes);
         } catch (err) {
@@ -815,278 +1129,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           if (params.rule === 'MANUAL') {
             throw new ConflictException(execRes?.rejectReason ?? `คำสั่งซื้อไม่สำเร็จ (${execRes?.status ?? 'UNKNOWN'})`);
           }
-          return { skip: true as const };
+          return null;
         }
 
-        return { skip: false as const, execRes, intentId: intent.id };
+        const filledEntry = new Decimal(execRes.avgFillPriceUsd);
+        const execNote = `${params.entryNote} [EXEC:${execRes.mode} orderId=${execRes.exchangeOrderId} slip=${execRes.slippageBps}bps ${execRes.latencyMs}ms]`;
+        return persistAndProtect(execRes, intent.id, filledEntry, execNote);
       });
-
-      if (execResult.skip) {
-        return null;
-      }
-
-      preExecuted = execResult.execRes;
-      entryIntentId = execResult.intentId;
-      entry = new Decimal(preExecuted.avgFillPriceUsd);
-      noteWithExec = `${params.entryNote} [EXEC:${preExecuted.mode} orderId=${preExecuted.exchangeOrderId} slip=${preExecuted.slippageBps}bps ${preExecuted.latencyMs}ms]`;
-    }
-
-    const slPrice = params.side === 'LONG' ? entry.minus(slDist) : entry.plus(slDist);
-    const tpPrice =
-      params.tpDistanceUsd && params.tpDistanceUsd > 0
-        ? params.side === 'LONG'
-          ? entry.plus(params.tpDistanceUsd)
-          : entry.minus(params.tpDistanceUsd)
-        : null;
-
-    let created: { pos: Awaited<ReturnType<PrismaService['position']['create']>>; acc: PaperAccount } | null;
-    try {
-      created = await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
-        const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
-
-        if (!preExecuted && !isSimulated && params.rule !== 'MANUAL') {
-          if (!acc.botEnabled || !acc.turtleEnabled || acc.circuitBreakerTripped) {
-            return null;
-          }
-        }
-
-        if (!preExecuted && !isSimulated && params.liveGuards) {
-          const openLive = await tx.position.findMany({
-            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
-          });
-          if (params.liveGuards.maxOpenSameRule !== undefined) {
-            const sameRule = openLive.filter((p) => p.rule === params.rule).length;
-            if (sameRule >= params.liveGuards.maxOpenSameRule) return null;
-          }
-          if (params.liveGuards.forbidOppositeBotSide) {
-            const hasOpposite = openLive.some((p) => p.rule !== 'MANUAL' && p.side !== params.side);
-            if (hasOpposite) return null;
-          }
-        }
-
-        const openLiveMarginRows = await tx.position.findMany({
-          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
-          select: { marginUsedThb: true },
-        });
-        const marginInUse = openLiveMarginRows.reduce(
-          (sum, r) => sum.plus(r.marginUsedThb.toString()),
-          new Decimal(0),
-        );
-
-        const botFree = new Decimal(acc.botBalanceThb.toString());
-        const botEquityBase = botFree.plus(marginInUse);
-        const riskPct = new Decimal(acc.riskPerTradePct.toString());
-        const defaultRiskThb = Decimal.max(new Decimal('1'), botEquityBase.mul(riskPct).div(100));
-        let riskThb = params.explicitRiskThb
-          ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
-          : defaultRiskThb;
-        let riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');
-        let quantityBtc = riskUsd.div(slDist);
-        let notionalThb = quantityBtc.mul(entry).mul(fx);
-        let marginNeeded = new Decimal(0);
-
-        if (!isSimulated) {
-          if (acc.costModel === 'BINANCE_SPOT' && params.side === 'SHORT') {
-            throw new BadRequestException('โหมด BINANCE_SPOT ไม่รองรับการเปิด SHORT');
-          }
-          if (!preExecuted && botFree.lte(0)) {
-            throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
-          }
-
-          if (preExecuted) {
-            quantityBtc = new Decimal(preExecuted.netReceivedQtyBtc);
-          } else {
-            if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {
-              quantityBtc = botFree.div(entry.mul(fx));
-            }
-
-            const filtered = applyVenueOrderFilters(quantityBtc, entry, acc.costModel);
-            if (!filtered.executable) {
-              if (params.rule === 'MANUAL') {
-                throw new BadRequestException(filtered.reasonTh || 'ขนาดไม้ต่ำกว่าขั้นต่ำของตลาด');
-              }
-              this.logger.warn(filtered.reasonTh || 'Order below exchange floor — skipping entry');
-              return null;
-            }
-
-            quantityBtc = filtered.qty;
-          }
-          notionalThb = quantityBtc.mul(entry).mul(fx);
-          riskUsd = quantityBtc.mul(slDist);
-          riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-
-          if (acc.costModel === 'BINANCE_SPOT') {
-            marginNeeded = Decimal.min(Decimal.max(0, botFree), notionalThb).toDecimalPlaces(4, Decimal.ROUND_DOWN);
-          } else {
-            // Paper futures margin lock: max(2R, 5x notional leverage equivalent) without silent clamping
-            marginNeeded = Decimal.max(riskThb.mul(2), notionalThb.div(5)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-          }
-
-          if (!preExecuted && botFree.lt(marginNeeded)) {
-            throw new BadRequestException('ยอดว่างในพอร์ตบอท (Bot Wallet) ไม่พอสำหรับเปิดไม้');
-          }
-        }
-
-        const pos = await tx.position.create({
-          data: {
-            accountId: PERSONAL_ACCOUNT_ID,
-            symbol: PRIMARY_SYMBOL,
-            venue: targetVenue,
-            rule: params.rule,
-            isSimulated,
-            side: params.side,
-            status: 'OPEN',
-            entryPrice: new Prisma.Decimal(entry.toFixed(2)),
-            quantity: new Prisma.Decimal(quantityBtc.toFixed(8)),
-            marginUsedThb: new Prisma.Decimal(marginNeeded.toFixed(4)),
-            initialRiskUsd: new Prisma.Decimal(riskUsd.toFixed(6)),
-            initialRiskThb: new Prisma.Decimal(riskThb.toFixed(4)),
-            fxRateAtEntry: new Prisma.Decimal(fx.toFixed(4)),
-            initialStopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
-            stopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
-            takeProfit: tpPrice ? new Prisma.Decimal(tpPrice.toFixed(2)) : null,
-            session: classifyBangkokSession(new Date()),
-            setupTag: params.setupTag,
-            entryNote: noteWithExec,
-          },
-        });
-
-        if (entryIntentId) {
-          await tx.exchangeOrder.update({
-            where: { id: entryIntentId },
-            data: {
-              positionId: pos.id,
-              bookedQty: new Prisma.Decimal(preExecuted!.executedQtyBtc),
-            },
-          });
-        }
-
-        const initialSlClientId =
-          targetVenue === 'PAPER' ? buildDeterministicClientOrderId('sl', pos.id, 'SELL') : null;
-        if (pos.stopLoss != null) {
-          await tx.positionStopEvent.create({
-            data: {
-              positionId: pos.id,
-              stopLoss: pos.stopLoss,
-              stopClientOrderId: initialSlClientId,
-              effectiveFrom: pos.openedAt,
-            },
-          });
-        }
-
-        if (!isSimulated && marginNeeded.gt(0)) {
-          const nextBotFree = botFree.minus(marginNeeded);
-          await tx.paperAccount.update({
-            where: { id: PERSONAL_ACCOUNT_ID },
-            data: { botBalanceThb: new Prisma.Decimal(nextBotFree.toFixed(4)) },
-          });
-          await tx.ledgerEntry.createMany({
-            data: buildBalancedJournalRows(
-              PERSONAL_ACCOUNT_ID,
-              [
-                { wallet: 'BOT_FREE', type: 'MARGIN_LOCK', amountThb: marginNeeded.neg(), balanceAfter: nextBotFree, memo: `ล็อก Margin เปิดไม้ ${params.side} BTC (${params.rule})` },
-                { wallet: 'BOT_MARGIN', type: 'MARGIN_LOCK', amountThb: marginNeeded, memo: `Margin ไม้ ${params.side} BTC @ $${entry.toFixed(2)}` },
-              ],
-              pos.id,
-            ),
-          });
-        }
-
-        // Create opposite-direction ShadowTrade for live bot benchmark (honest forward-test comparison)
-        if (params.rule === 'TURTLE_H4') {
-          const shadowSide: Side = params.side === 'LONG' ? 'SHORT' : 'LONG';
-          const shadowSl = shadowSide === 'LONG' ? entry.minus(slDist) : entry.plus(slDist);
-          await tx.shadowTrade.create({
-            data: {
-              accountId: PERSONAL_ACCOUNT_ID,
-              sourcePositionId: pos.id,
-              symbol: PRIMARY_SYMBOL,
-              rule: params.rule,
-              isSimulated,
-              side: shadowSide,
-              status: 'OPEN',
-              entryPrice: new Prisma.Decimal(entry.toFixed(2)),
-              slDistanceUsd: new Prisma.Decimal(slDist.toFixed(6)),
-              stopLoss: new Prisma.Decimal(shadowSl.toFixed(2)),
-              takeProfit: null,
-            },
-          });
-        }
-
-        return { pos, acc };
-      }, MONEY_TX_OPTIONS);
-    } catch (txErr) {
-      if (preExecuted) {
-        const errMsg = txErr instanceof Error ? txErr.message : String(txErr);
-        this.logger.error(
-          `CRITICAL ORPHAN FILL: Binance orderId=${preExecuted.exchangeOrderId} (${preExecuted.netReceivedQtyBtc} BTC) filled but DB tx failed: ${errMsg}`,
-        );
-        const orphanSlStop = Decimal.max('0.01', slPrice).toFixed(2);
-        await this.placeEmergencyOrphanSl(
-          preExecuted.netReceivedQtyBtc,
-          orphanSlStop,
-          entry.toFixed(2),
-          targetVenue,
-        );
-        let updatedAcc: PaperAccount | null = null;
-        try {
-          updatedAcc = await this.prisma.paperAccount.update({
-            where: { id: PERSONAL_ACCOUNT_ID },
-            data: {
-              botEnabled: false,
-              circuitBreakerTripped: true,
-              circuitBreakerReason: `Orphan Fill: Binance orderId=${preExecuted.exchangeOrderId} สำเร็จแต่บันทึก DB ไม่สำเร็จ`,
-            },
-          });
-        } catch {
-          // Best-effort DB CB trip; alert MUST still fire outside try
-        }
-        await this.dispatchAlert(updatedAcc, {
-          event: 'CIRCUIT_BREAKER',
-          title: '🚨 CRITICAL ORPHAN FILL — ล็อกบอททันที!',
-          description: `ซื้อ ${preExecuted.netReceivedQtyBtc} BTC บน Binance (orderId=${preExecuted.exchangeOrderId}) สำเร็จ แต่ DB transaction ล้มเหลว: ${errMsg}`,
-          color: 'bad',
-          fields: [
-            { name: 'clientOrderId', value: preExecuted.clientOrderId },
-            { name: 'ราคา Fill', value: `$${preExecuted.avgFillPriceUsd}` },
-          ],
-        }).catch((alertErr) =>
-          this.logger.warn(`Orphan fill alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
-        );
-      }
-      throw txErr;
+    } else {
+      created = await persistAndProtect(null, null, entry, params.entryNote);
     }
 
     if (!created) return null;
-
-    if (!isSimulated && preExecuted && this.execution?.isExchangeMode() && created.pos.side === 'LONG' && created.pos.stopLoss) {
-      const stopPriceStr = new Decimal(created.pos.stopLoss.toString()).toFixed(2);
-      try {
-        const slPlaced = await this.placeTrackedStopLossOrder({
-          positionId: created.pos.id,
-          venue: targetVenue,
-          role: 'INITIAL_SL',
-          prefix: 'sl',
-          symbol: created.pos.symbol,
-          quantityBtc: new Decimal(created.pos.quantity.toString()).toFixed(5),
-          stopPriceUsd: stopPriceStr,
-        });
-        await this.prisma.positionStopEvent.updateMany({
-          where: { positionId: created.pos.id, stopClientOrderId: null },
-          data: { stopClientOrderId: slPlaced.clientOrderId },
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.logger.error(`Failed to place server-side SL for ${created.pos.id}: ${msg}`);
-        await this.tripUnprotectedStopBreaker(
-          created.acc,
-          '⚠️ วาง Server-side Stop-Loss บน Binance ไม่สำเร็จ!',
-          `Position ${created.pos.id} เปิดอยู่โดยยังไม่มีคำสั่ง SL ค้างบนกระดาน: ${msg}`,
-          `วาง SL อัตโนมัติไม่สำเร็จสำหรับไม้ ${created.pos.id}`,
-        );
-      }
-    }
+    entry = new Decimal(created.pos.entryPrice.toString());
+    const finalSl = created.pos.stopLoss ? new Decimal(created.pos.stopLoss.toString()) : entry.minus(slDist);
+    const finalTp = created.pos.takeProfit ? new Decimal(created.pos.takeProfit.toString()) : null;
 
     if (created.acc.notifyOnOpen) {
       const simPrefix = isSimulated ? '[SIM ฝึกซ้อม] ' : '';
@@ -1097,8 +1154,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         color: params.side === 'LONG' ? 'good' : 'bad',
         fields: [
           { name: 'ราคาเข้า', value: `$${entry.toFixed(2)}` },
-          { name: 'Initial SL (2×ATR)', value: `$${slPrice.toFixed(2)}` },
-          { name: 'ทางออก', value: tpPrice ? `TP $${tpPrice.toFixed(2)}` : 'Donchian 10 Trailing' },
+          { name: 'Initial SL (2×ATR)', value: `$${finalSl.toFixed(2)}` },
+          { name: 'ทางออก', value: finalTp ? `TP $${finalTp.toFixed(2)}` : 'Donchian 10 Trailing' },
           { name: 'ความเสี่ยง (1R)', value: `฿${Number(created.pos.initialRiskThb).toFixed(2)}` },
         ],
       });
@@ -1123,19 +1180,19 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       let updatedCount = 0;
       for (const pos of openTurtle) {
         if (!pos.isSimulated) {
-          if (isExchange && pos.venue !== activeMode) {
+          if (this.crossVenueLocked || pos.venue !== activeMode) {
             this.logger.error(
               `Cross-venue ratchet blocked: position ${pos.id} venue=${pos.venue} activeMode=${activeMode}`,
             );
-            await this.tripUnprotectedStopBreaker(
-              account,
-              '🚨 ปฏิเสธการเลื่อน SL ข้าม Venue',
-              `Position ${pos.id} มี venue=${pos.venue} ไม่ตรงกับโหมด ${activeMode}`,
-              `Cross-venue ratchet blocked for ${pos.id}`,
-            );
-            continue;
-          }
-          if (!isExchange && pos.venue !== 'PAPER') {
+            if (!this.alertedCrossVenueIds.has(pos.id)) {
+              this.alertedCrossVenueIds.add(pos.id);
+              await this.tripUnprotectedStopBreaker(
+                account,
+                '🚨 ปฏิเสธการเลื่อน SL ข้าม Venue',
+                `Position ${pos.id} มี venue=${pos.venue} ไม่ตรงกับโหมด ${activeMode}`,
+                `Cross-venue ratchet blocked for ${pos.id}`,
+              );
+            }
             continue;
           }
         }
@@ -1304,10 +1361,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let settledExitPrice = explicitExitPrice;
     let effectiveReason: CloseReason = reason;
     let expectedSettleStatus: PositionStatus = 'OPEN';
+    const activeVenue = this.getActiveVenue();
+    const prePosGlobal = await this.prisma.position.findUnique({ where: { id: positionId } });
+    if (prePosGlobal && !prePosGlobal.isSimulated && (this.crossVenueLocked || prePosGlobal.venue !== activeVenue)) {
+      throw new ConflictException(
+        `ปฏิเสธการปิดไม้ข้าม Venue: position ${positionId} มี venue=${prePosGlobal.venue} แต่โหมดปัจจุบันคือ ${activeVenue}`,
+      );
+    }
 
     if (this.execution?.isExchangeMode()) {
       const activeMode = this.execution.getMode() as ExecutionVenue;
-      const prePos = await this.prisma.position.findUnique({ where: { id: positionId } });
+      const prePos = prePosGlobal;
       if (prePos && !prePos.isSimulated && prePos.venue !== activeMode) {
         throw new ConflictException(
           `ปฏิเสธการปิดไม้ข้าม Venue: position ${positionId} มี venue=${prePos.venue} แต่โหมดปัจจุบันคือ ${activeMode}`,
@@ -1409,11 +1473,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   ? new Decimal(sell1.execRes.cumQuoteUsd)
                   : sell1Exec.mul(sell1.execRes.avgFillPriceUsd || '0'),
               );
-              markBookedOrders.push({ clientOrderId: sell1.clientOrderId, executedQty: sell1Exec.toFixed(8) });
+              markBookedOrders.push({
+                clientOrderId: sell1.clientOrderId,
+                executedQty: sell1Exec.toFixed(8),
+                role: 'EXIT_SELL',
+                status: this.mapExchangeOrderStatus(sell1.execRes.status),
+              });
             }
 
-            // Owner Option 1 Exit Ladder: ONLY on definite EXPIRED (0 filled, not REJECTED, not UNKNOWN/not_found)
-            // retry ONCE with SL-anchored wider cap (DEFAULT_EXIT_LADDER_RETRY_BPS = 75) if live bid >= floor
+            // Owner Option 1 Exit Ladder (#22/#28): ONLY on definite EXPIRED (0 filled, not REJECTED, not UNKNOWN/not_found)
+            // retry ONCE with SL-anchored wider cap (DEFAULT_EXIT_LADDER_RETRY_BPS = 75) if fresh live bid >= floor
             if (sell1.definiteExpired && sell1Exec.lte(0)) {
               const anchor =
                 pos.stopLoss && new Decimal(pos.stopLoss.toString()).gt(0)
@@ -1421,7 +1490,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   : new Decimal(refExit);
               const retryFloor = computeLimitIocPrice('SELL', anchor.toFixed(2), DEFAULT_EXIT_LADDER_RETRY_BPS);
               const freshRetryQuote = this.market.getLatest();
-              const retryRef = !explicitExitPrice && this.isFreshQuote(freshRetryQuote)
+              const retryRef = this.isFreshQuote(freshRetryQuote)
                 ? freshRetryQuote.bestBid
                 : refExit;
 
@@ -1447,7 +1516,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                       ? new Decimal(sell2.execRes.cumQuoteUsd)
                       : sell2Exec.mul(sell2.execRes.avgFillPriceUsd || '0'),
                   );
-                  markBookedOrders.push({ clientOrderId: sell2.clientOrderId, executedQty: sell2Exec.toFixed(8) });
+                  markBookedOrders.push({
+                    clientOrderId: sell2.clientOrderId,
+                    executedQty: sell2Exec.toFixed(8),
+                    role: 'EXIT_SELL',
+                    status: this.mapExchangeOrderStatus(sell2.execRes.status),
+                  });
                 }
               }
             }
@@ -1474,9 +1548,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             const totalQuoteNow = slCumQuote.plus(sellQuote);
             const avgPartialExit = totalSoldNow.gt(0) ? totalQuoteNow.div(totalSoldNow).toFixed(2) : refExit;
             const freshForRestore = this.market.getLatest();
-            const lastPriceRef = !explicitExitPrice && this.isFreshQuote(freshForRestore)
+            const lastPriceRef = this.isFreshQuote(freshForRestore)
               ? freshForRestore.price
-              : (freshForRestore?.price ?? refExit);
+              : refExit;
             const curSl = pos.stopLoss ? new Decimal(pos.stopLoss.toString()) : null;
             const restoreStopPrice =
               curSl && curSl.lt(lastPriceRef)
@@ -1591,7 +1665,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     slRestored: boolean;
     restoreStopPrice: string;
     restoreSlId: string;
-    markBookedOrders?: Array<{ clientOrderId: string; executedQty: string }>;
+    markBookedOrders?: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
   }) {
     const {
       pos,
@@ -1688,6 +1762,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           },
         });
         for (const item of markBookedOrders) {
+          const role = item.role ?? this.inferOrderRoleFromClientId(item.clientOrderId);
+          const status = item.status ?? 'UNKNOWN';
           await tx.exchangeOrder.upsert({
             where: { clientOrderId: item.clientOrderId },
             update: { bookedQty: new Prisma.Decimal(item.executedQty) },
@@ -1695,17 +1771,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               positionId: lockedPos.id,
               venue: lockedPos.venue,
               symbol: lockedPos.symbol,
-              role: 'INITIAL_SL',
+              role,
               side: 'SELL',
               clientOrderId: item.clientOrderId,
-              status: 'CANCELED',
+              status,
               origQty: new Prisma.Decimal(item.executedQty),
               executedQty: new Prisma.Decimal(item.executedQty),
               bookedQty: new Prisma.Decimal(item.executedQty),
             },
           });
         }
-        if (slRestored) {
+        if (slRestored && restoreSlId) {
           await tx.positionStopEvent.create({
             data: {
               positionId: lockedPos.id,
@@ -1764,11 +1840,19 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    * Settles a position in the DB from an already-executed exchange SL fill.
    * Never calls executeSpotOrder or cancel* on the exchange.
    */
+  private inferOrderRoleFromClientId(clientOrderId: string): ExchangeOrderRole {
+    if (clientOrderId.startsWith('tsl_')) return 'TRAILING_SL';
+    if (clientOrderId.startsWith('rsl_')) return 'RESTORE_SL';
+    if (clientOrderId.startsWith('cls_')) return 'EXIT_SELL';
+    if (clientOrderId.startsWith('osl_')) return 'ORPHAN_SL';
+    return 'INITIAL_SL';
+  }
+
   private async settleFromExchangeFill(
     pos: { id: string; symbol: string; stopLoss?: Prisma.Decimal | null },
     filledOrder: BinanceSpotOrderRaw,
     expectedStatus: PositionStatus = 'OPEN',
-    markBookedOrders: Array<{ clientOrderId: string; executedQty: string }> = [],
+    markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [],
   ) {
     const fx = new Decimal(this.market.getUsdThb());
     const refPrice = pos.stopLoss ? pos.stopLoss.toString() : '0';
@@ -1783,7 +1867,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       markBookedOrders.length > 0
         ? markBookedOrders
         : filledOrder.clientOrderId
-          ? [{ clientOrderId: filledOrder.clientOrderId, executedQty: parsed.executedQtyBtc }]
+          ? [{
+              clientOrderId: filledOrder.clientOrderId,
+              executedQty: parsed.executedQtyBtc,
+              role: this.inferOrderRoleFromClientId(filledOrder.clientOrderId),
+              status: this.mapExchangeOrderStatus(filledOrder.status),
+            }]
           : [];
     return this.settlePositionInDb(
       pos.id,
@@ -1803,7 +1892,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     fx: Decimal,
     latest: BtcTick | null,
     expectedStatus: PositionStatus = 'OPEN',
-    markBookedOrders: Array<{ clientOrderId: string; executedQty: string }> = [],
+    markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [],
   ) {
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -1858,6 +1947,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       });
 
       for (const item of markBookedOrders) {
+        const role = item.role ?? this.inferOrderRoleFromClientId(item.clientOrderId);
+        const status = item.status ?? 'UNKNOWN';
         await tx.exchangeOrder.upsert({
           where: { clientOrderId: item.clientOrderId },
           update: { bookedQty: new Prisma.Decimal(item.executedQty) },
@@ -1865,10 +1956,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             positionId: pos.id,
             venue: pos.venue,
             symbol: pos.symbol,
-            role: 'INITIAL_SL',
+            role,
             side: 'SELL',
             clientOrderId: item.clientOrderId,
-            status: 'CANCELED',
+            status,
             origQty: new Prisma.Decimal(item.executedQty),
             executedQty: new Prisma.Decimal(item.executedQty),
             bookedQty: new Prisma.Decimal(item.executedQty),
@@ -2069,14 +2160,34 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         'ห้ามรีเซ็ตบัญชี Demo ในขณะที่เชื่อมต่อโหมด BINANCE_TESTNET/BINANCE_LIVE',
       );
     }
+    if (this.crossVenueLocked) {
+      throw new ConflictException(
+        'ห้ามรีเซ็ตบัญชีขณะที่พบไม้เปิด/ค้างจาก Venue อื่น',
+      );
+    }
+    const crossVenue = await this.prisma.position.findMany({
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: { in: ['OPEN', 'CLOSING'] },
+        isSimulated: false,
+        venue: { not: 'PAPER' },
+      },
+      select: { id: true },
+    });
+    if (crossVenue.length > 0) {
+      this.crossVenueLocked = true;
+      throw new ConflictException(
+        `ห้ามรีเซ็ตบัญชี: พบไม้ค้างจาก Venue อื่น (${crossVenue.map((p) => p.id).join(', ')})`,
+      );
+    }
     const vault = new Decimal(dto.vaultThb).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     const bot = new Decimal(dto.botThb).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       await tx.shadowTrade.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
-      await tx.exchangeOrder.deleteMany({});
-      await tx.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
+      await tx.exchangeOrder.deleteMany({ where: { venue: 'PAPER' } });
+      await tx.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID, venue: 'PAPER' } });
       await tx.ledgerEntry.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
 
       await tx.paperAccount.update({
@@ -2231,16 +2342,27 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             const parsed = await this.syncOrderIntentFromRaw(eo.id, lookup.order, eo.side as 'BUY' | 'SELL', activeMode);
             if (eo.role === 'ENTRY_BUY' && !eo.positionId && new Decimal(parsed.netReceivedQtyBtc).gt(0)) {
               const latestQuote = this.market.getLatest();
-              const refPrice = new Decimal(parsed.avgFillPriceUsd).gt(0)
+              const parsedAvg = new Decimal(parsed.avgFillPriceUsd || '0');
+              const refPrice = parsedAvg.gt(0)
                 ? parsed.avgFillPriceUsd
-                : (eo.refPriceAtSend?.toString() ?? latestQuote?.price ?? '90000');
-              const orphanStop = Decimal.max('0.01', new Decimal(refPrice).mul('0.98')).toFixed(2);
-              await this.placeEmergencyOrphanSl(
-                parsed.netReceivedQtyBtc,
-                orphanStop,
-                refPrice,
-                activeMode,
-              );
+                : eo.refPriceAtSend && new Decimal(eo.refPriceAtSend.toString()).gt(0)
+                  ? eo.refPriceAtSend.toString()
+                  : this.isFreshQuote(latestQuote)
+                    ? latestQuote.price
+                    : null;
+              const orphanStop = refPrice
+                ? Decimal.max('0.01', new Decimal(refPrice).mul('0.98')).toFixed(2)
+                : null;
+              if (refPrice && orphanStop) {
+                await this.placeEmergencyOrphanSl(
+                  parsed.netReceivedQtyBtc,
+                  orphanStop,
+                  refPrice,
+                  activeMode,
+                );
+              } else {
+                needsRetry = true;
+              }
               let accForAlert: PaperAccount | null = null;
               try {
                 accForAlert = await this.prisma.paperAccount.update({
@@ -2256,8 +2378,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               }
               await this.dispatchAlert(accForAlert, {
                 event: 'CIRCUIT_BREAKER',
-                title: '🚨 พบ Orphan BUY ค้างจากรอบก่อน — วาง SL ป้องกันและล็อกบอทแล้ว',
-                description: `Order ${eo.clientOrderId} ฟิลล์ ${parsed.netReceivedQtyBtc} BTC โดยไม่มี Position ใน DB — วาง ORPHAN_SL @ $${orphanStop}`,
+                title: orphanStop
+                  ? '🚨 พบ Orphan BUY ค้างจากรอบก่อน — วาง SL ป้องกันและล็อกบอทแล้ว'
+                  : '🚨 พบ Orphan BUY ค้างจากรอบก่อน (ไม่มีราคาสด — ล็อกบอทโดยไม่วาง SL)',
+                description: orphanStop
+                  ? `Order ${eo.clientOrderId} ฟิลล์ ${parsed.netReceivedQtyBtc} BTC โดยไม่มี Position ใน DB — วาง ORPHAN_SL @ $${orphanStop}`
+                  : `Order ${eo.clientOrderId} ฟิลล์ ${parsed.netReceivedQtyBtc} BTC แต่ไม่มีราคา Fill/Quote สดสำหรับคำนวณ SL`,
                 color: 'bad',
               }).catch(() => undefined);
             }
@@ -2354,6 +2480,19 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         let minScanStartMs = Infinity;
 
         for (const pos of openPositions) {
+          if (pos.venue !== 'PAPER') {
+            if (!this.alertedCrossVenueIds.has(pos.id)) {
+              this.alertedCrossVenueIds.add(pos.id);
+              const acc = await this.ensureAccount().catch(() => null);
+              await this.tripUnprotectedStopBreaker(
+                acc,
+                '🚨 พบไม้ OPEN ข้าม Venue ในโหมด PAPER',
+                `Position ${pos.id} (venue=${pos.venue}) จะไม่ถูกจำลองปิดด้วย 1m klines ในโหมด PAPER`,
+                `Cross-venue OPEN position ${pos.id} in PAPER`,
+              );
+            }
+            continue;
+          }
           const stopEvents = await this.loadPositionStopEventsAsc(pos);
           if (stopEvents.length === 0) continue;
           const posScanStartMs = gapStart
@@ -2575,21 +2714,71 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     const activeMode = this.execution.getMode() as ExecutionVenue;
-    const [{ mode, balances }, openOrders, activeLongs] = await Promise.all([
+    const [{ mode, balances }, openOrders, activeLongs, entryBuys, activeSlOrders] = await Promise.all([
       this.execution.getExchangeBalances(),
       this.execution.getOpenOrders(PRIMARY_SYMBOL),
       this.prisma.position.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false, side: 'LONG' },
-        select: { quantity: true, venue: true },
+        select: {
+          id: true,
+          quantity: true,
+          venue: true,
+          stopEvents: { select: { stopClientOrderId: true } },
+        },
+      }),
+      this.prisma.exchangeOrder.findMany({
+        where: { venue: activeMode, role: 'ENTRY_BUY', status: { in: ['FILLED', 'PARTIALLY_FILLED'] } },
+      }),
+      this.prisma.exchangeOrder.findMany({
+        where: {
+          venue: activeMode,
+          role: { in: ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'] },
+          status: { in: ['NEW', 'PARTIALLY_FILLED', 'PENDING', 'UNKNOWN'] },
+        },
       }),
     ]);
 
     const sameVenueLongs = activeLongs.filter((r) => r.venue === activeMode);
+    const sameVenuePosIds = new Set(sameVenueLongs.map((r) => r.id));
     const crossVenueLongs = activeLongs.filter((r) => r.venue !== activeMode);
     const localOpenQtyBtc = sameVenueLongs.reduce(
       (sum, r) => sum.plus(r.quantity.toString()),
       new Decimal(0),
     );
+    let knownDustBtc = new Decimal(0);
+    let unlinkedEntryBtc = new Decimal(0);
+    const unlinkedEntryIds: string[] = [];
+    for (const eb of entryBuys) {
+      const exec = new Decimal(eb.executedQty?.toString() ?? '0');
+      const btcFee = (eb.commissionAsset || '').toUpperCase() === 'BTC'
+        ? new Decimal(eb.commission?.toString() ?? '0')
+        : new Decimal(0);
+      if (eb.positionId) {
+        const booked = new Decimal(eb.bookedQty?.toString() ?? '0');
+        const dust = Decimal.max(0, exec.minus(btcFee).minus(booked));
+        knownDustBtc = knownDustBtc.plus(dust);
+      } else {
+        const netUnlinked = Decimal.max(0, exec.minus(btcFee));
+        if (netUnlinked.gt(0)) {
+          unlinkedEntryBtc = unlinkedEntryBtc.plus(netUnlinked);
+          unlinkedEntryIds.push(eb.clientOrderId);
+        }
+      }
+    }
+    const baselineBtc = this.getConfiguredBaselineBtc();
+    const knownPositionSlClientIds = new Set<string>();
+    for (const o of activeSlOrders) {
+      if (o.positionId && sameVenuePosIds.has(o.positionId)) {
+        knownPositionSlClientIds.add(o.clientOrderId);
+      }
+    }
+    for (const r of sameVenueLongs) {
+      const evs = (r as { stopEvents?: Array<{ stopClientOrderId?: string | null }> }).stopEvents ?? [];
+      for (const ev of evs) {
+        if (ev.stopClientOrderId) knownPositionSlClientIds.add(ev.stopClientOrderId);
+      }
+    }
+
     const btcBal = balances.find((b) => b.asset.toUpperCase() === 'BTC');
     const usdtBal = balances.find((b) => b.asset.toUpperCase() === 'USDT');
     const exchangeFreeBtc = new Decimal(btcBal?.free ?? '0');
@@ -2602,14 +2791,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       openOrdersCount: openOrders.length,
       openOrders,
       exchangeFreeUsdt: usdtBal?.free ?? '0',
+      baselineBtc,
+      knownDustBtc: knownDustBtc.plus(unlinkedEntryBtc),
+      knownPositionSlClientIds,
     });
 
     const crossVenueSuffix =
       crossVenueLongs.length > 0
         ? `พบไม้ข้าม Venue (${crossVenueLongs.length} ไม้) ในโหมด ${activeMode}`
         : null;
-    const combinedOk = evalRes.ok && crossVenueLongs.length === 0;
-    const combinedReason = [evalRes.reasonTh, crossVenueSuffix].filter(Boolean).join(' · ') || undefined;
+    const unlinkedSuffix =
+      unlinkedEntryIds.length > 0
+        ? `พบ ENTRY_BUY ที่ยังไม่ผูก Position (${unlinkedEntryIds.join(', ')})`
+        : null;
+    const combinedOk = evalRes.ok && crossVenueLongs.length === 0 && unlinkedEntryIds.length === 0;
+    const combinedReason = [evalRes.reasonTh, crossVenueSuffix, unlinkedSuffix].filter(Boolean).join(' · ') || undefined;
 
     const report: ReconciliationReport = {
       mode,
@@ -2627,23 +2823,6 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     const reason = report.reasonTh || 'Exchange reconciliation mismatch';
     this.logger.error(`Reconciliation failed — tripping circuit breaker: ${reason}`);
-
-    // Protect surplus BTC immediately if free BTC is uncovered by SL orders
-    const driftDec = new Decimal(report.driftBtc);
-    const uncoveredSurplus = Decimal.min(driftDec, exchangeFreeBtc);
-    if (uncoveredSurplus.gt('0.00001')) {
-      const latestQuote = this.market.getLatest();
-      const refLast = latestQuote?.price ?? '90000';
-      const orphanStop = Decimal.max('0.01', new Decimal(refLast).mul('0.98')).toFixed(2);
-      if (checkSpotStopLossMinNotional(uncoveredSurplus, orphanStop).ok) {
-        await this.placeEmergencyOrphanSl(
-          uncoveredSurplus.toFixed(5),
-          orphanStop,
-          refLast,
-          activeMode,
-        );
-      }
-    }
 
     let acc: PaperAccount | null = null;
     try {
@@ -2702,8 +2881,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     let closedPositions = 0;
     if (opts?.flatten) {
+      const activeVenue = this.getActiveVenue();
       const openLive = await this.prisma.position.findMany({
-        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false },
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
       });
       for (const pos of openLive) {
         const closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
@@ -2743,12 +2923,26 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     this.evaluating = true;
     let allEvaluatedOk = true;
     try {
+      const activeVenue = this.getActiveVenue();
       const skipExchangeLive = this.gapPending && Boolean(this.execution?.isExchangeMode());
       const openPositions = await this.prisma.position.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN' },
       });
       for (const pos of openPositions) {
         try {
+          if (!pos.isSimulated && (this.crossVenueLocked || pos.venue !== activeVenue)) {
+            if (!this.alertedCrossVenueIds.has(pos.id)) {
+              this.alertedCrossVenueIds.add(pos.id);
+              const acc = await this.ensureAccount().catch(() => null);
+              await this.tripUnprotectedStopBreaker(
+                acc,
+                '🚨 ข้ามการประเมินไม้ข้าม Venue (Isolation Lock)',
+                `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeVenue}`,
+                `Cross-venue tick blocked for ${pos.id}`,
+              );
+            }
+            continue;
+          }
           const execPrice = pos.side === 'LONG' ? tick.bestBid : tick.bestAsk;
           const trigger = checkStopTrigger(
             pos.side,
@@ -3442,7 +3636,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     remainingQty: Decimal;
     canceledAny: boolean;
     stillOpenClientIds: string[];
-    markBookedOrders: Array<{ clientOrderId: string; executedQty: string }>;
+    markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
   }> {
     const slClientIds = await this.getPositionStopOrderClientIds(pos);
     const existingRows = await this.prisma.exchangeOrder.findMany({
@@ -3460,7 +3654,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const openSlIds: string[] = [];
     const stillOpenClientIds: string[] = [];
     let canceledAny = false;
-    const markBookedOrders: Array<{ clientOrderId: string; executedQty: string }> = [];
+    const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
 
     for (const cid of slClientIds) {
       const res = await this.execution!.queryOrderByClientId(pos.symbol, cid);
@@ -3475,7 +3669,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (unbooked.gt(0)) {
         totalUnbookedQty = totalUnbookedQty.plus(unbooked);
         totalUnbookedQuote = totalUnbookedQuote.plus(unbooked.mul(avgPrice));
-        markBookedOrders.push({ clientOrderId: cid, executedQty: eq.toFixed(8) });
+        markBookedOrders.push({
+          clientOrderId: cid,
+          executedQty: eq.toFixed(8),
+          role: this.inferOrderRoleFromClientId(cid),
+          status: this.mapExchangeOrderStatus(ord.status),
+        });
       }
       seenOrderByCid.set(cid, { execQty: eq, cumQuote: cq, avgPrice });
       if (ord.status === 'NEW' || ord.status === 'PARTIALLY_FILLED') {
@@ -3504,11 +3703,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           totalUnbookedQuote = totalUnbookedQuote.plus(
             deltaCq.gt(0) ? deltaCq : deltaEq.mul(prev.avgPrice),
           );
+          const item = {
+            clientOrderId: cid,
+            executedQty: nowEq.toFixed(8),
+            role: this.inferOrderRoleFromClientId(cid),
+            status: this.mapExchangeOrderStatus(recheck.order.status),
+          };
           const idx = markBookedOrders.findIndex((m) => m.clientOrderId === cid);
           if (idx >= 0) {
-            markBookedOrders[idx] = { clientOrderId: cid, executedQty: nowEq.toFixed(8) };
+            markBookedOrders[idx] = item;
           } else {
-            markBookedOrders.push({ clientOrderId: cid, executedQty: nowEq.toFixed(8) });
+            markBookedOrders.push(item);
           }
         }
       }
@@ -3679,8 +3884,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let unbookedQty = new Decimal(0);
     let unbookedQuote = new Decimal(0);
     let hasLiveSl = false;
+    let liveSlClientId = '';
     let hasLiveExit = false;
-    const markBookedOrders: Array<{ clientOrderId: string; executedQty: string }> = [];
+    const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
 
     for (const item of allOrderChecks) {
       if (item.role === 'ENTRY_BUY') continue;
@@ -3697,10 +3903,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         const avgPrice = eq.gt(0) && cq.gt(0) ? cq.div(eq) : new Decimal(pos.stopLoss?.toString() ?? pos.entryPrice.toString());
         unbookedQty = unbookedQty.plus(delta);
         unbookedQuote = unbookedQuote.plus(delta.mul(avgPrice));
-        markBookedOrders.push({ clientOrderId: item.clientOrderId, executedQty: eq.toFixed(8) });
+        markBookedOrders.push({
+          clientOrderId: item.clientOrderId,
+          executedQty: eq.toFixed(8),
+          role: item.role as ExchangeOrderRole,
+          status: this.mapExchangeOrderStatus(ord.status),
+        });
       }
       if ((ord.status === 'NEW' || ord.status === 'PARTIALLY_FILLED') && item.role !== 'EXIT_SELL') {
         hasLiveSl = true;
+        if (!liveSlClientId) liveSlClientId = item.clientOrderId;
       }
       if (ord.status === 'NEW' && item.role === 'EXIT_SELL') {
         hasLiveExit = true;
@@ -3728,7 +3940,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           fx,
           slRestored: true,
           restoreStopPrice: pos.stopLoss ? new Decimal(pos.stopLoss.toString()).toFixed(2) : pos.entryPrice.toString(),
-          restoreSlId: '',
+          restoreSlId: liveSlClientId,
           markBookedOrders,
         });
       } else {

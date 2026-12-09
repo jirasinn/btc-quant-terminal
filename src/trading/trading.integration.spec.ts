@@ -43,6 +43,8 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
   });
 
   beforeEach(async () => {
+    await prisma.exchangeOrder.deleteMany({});
+    await prisma.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
     await trading.resetAccount({ vaultThb: '1000', botThb: '10000', skimMode: 'HYBRID_50_50' });
   });
 
@@ -588,7 +590,7 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
     jest.spyOn(exTrading, 'dispatchAlert').mockResolvedValue({ ok: true });
 
-    await expect(exTrading.onModuleInit()).rejects.toThrow(ConflictException);
+    await expect(exTrading.onModuleInit()).resolves.toBeUndefined();
     const acc = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
     expect(acc.circuitBreakerTripped).toBe(true);
 

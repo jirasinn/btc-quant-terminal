@@ -10,6 +10,10 @@ CREATE TYPE "ExchangeOrderStatus" AS ENUM ('PENDING', 'NEW', 'PARTIALLY_FILLED',
 -- AlterTable
 ALTER TABLE "positions" ADD COLUMN "venue" "ExecutionVenue" NOT NULL DEFAULT 'PAPER';
 
+-- Backfill historical exchange positions from entry_note marker
+UPDATE "positions" SET "venue" = 'BINANCE_TESTNET' WHERE "entry_note" LIKE '%[EXEC:BINANCE_TESTNET%';
+UPDATE "positions" SET "venue" = 'BINANCE_LIVE' WHERE "entry_note" LIKE '%[EXEC:BINANCE_LIVE%';
+
 -- CreateTable
 CREATE TABLE "exchange_orders" (
     "id" TEXT NOT NULL,
