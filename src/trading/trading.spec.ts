@@ -482,6 +482,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     const ledgerBatches: any[] = [];
     const accountUpdates: any[] = [];
     const { svc } = makeTradingMock();
+    (svc as any).prisma.position.findUnique = jest.fn(async () => ({ ...posLoss, venue: 'PAPER' }));
     (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
       fn({
         $queryRaw: jest.fn(async () => []),
@@ -538,6 +539,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     (svc as any).prisma.position.findMany = jest.fn(async () => [
       {
         id: 'pos-missed-sl',
+        venue: 'PAPER',
         side: 'LONG',
         status: 'OPEN',
         isSimulated: false,
@@ -586,7 +588,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     const origTx = (svc as any).prisma.$transaction;
     (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
       origTx(async (tx: any) => {
-        tx.position.findMany = jest.fn(async () => [{ marginUsedThb: { toString: () => '250' } }]);
+        tx.position.findMany = jest.fn(async (args?: any) =>
+          args?.where?.venue?.not ? [] : [{ marginUsedThb: { toString: () => '250' } }],
+        );
         return fn(tx);
       }),
     );
@@ -639,6 +643,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       (svc as any).prisma.position.findMany = jest.fn(async () => [
         {
           id: 'pos-err',
+          venue: 'PAPER',
           side: 'LONG',
           status: 'OPEN',
           isSimulated: false,
@@ -697,6 +702,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     (svc5 as any).prisma.position.findMany = jest.fn(async () => [
       {
         id: 'pos-t5',
+        venue: 'PAPER',
         side: 'LONG',
         status: 'OPEN',
         isSimulated: false,
@@ -735,6 +741,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     (svc4 as any).prisma.position.findMany = jest.fn(async () => [
       {
         id: 'pos-t4',
+        venue: 'PAPER',
         side: 'LONG',
         status: 'OPEN',
         isSimulated: false,
@@ -851,6 +858,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     (svc as any).prisma.position.findMany = jest.fn(async () => [
       {
         id: 'pos-multi',
+        venue: 'PAPER',
         side: 'LONG',
         status: 'OPEN',
         isSimulated: false,

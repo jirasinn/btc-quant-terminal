@@ -158,13 +158,17 @@ Findings from the reviewer live as GitHub issues in the **PRIVATE** repo `jirasi
 - **Always pass `-R jirasinn/btc-quant-terminal-reviews`** to every `gh issue` command. Never open, copy or quote review findings in this public repo (issues, commits, PRs, README, code comments): refer to them by number only, e.g. `Refs jirasinn/btc-quant-terminal-reviews#12`.
 - **Reviews are claims, not orders.** The reviewer can be wrong. Check each claim in the code before acting (`[V]` = reviewer verified, `[I]` = inferred, `[R]` = external docs; each finding says how to prove it wrong). Act on what you confirmed; reject with evidence what you could not.
 - **Learn, don't just patch.** Read the reasoning sections ("ทำไมต้องคิดแบบนี้", followup comments) too. Adopt a lesson only after you checked it holds; questions or a challenge to the reasoning go in a comment with label `discuss`.
-- **Before starting work:** read the latest round and the open findings:
+- **At the start of every session / before starting work:** run `gh issue list -R jirasinn/btc-quant-terminal-reviews --state open` and read new comments on open issues (via `--comments`) before writing code or planning. Also check the latest `review-round`:
   ```powershell
   gh issue list -R jirasinn/btc-quant-terminal-reviews --label review-round --limit 1
-  gh issue list -R jirasinn/btc-quant-terminal-reviews --state open --label review
+  gh issue list -R jirasinn/btc-quant-terminal-reviews --state open --json number,title,labels
   gh issue view <n> -R jirasinn/btc-quant-terminal-reviews --comments
   ```
   Work P0 → P1 → P2. Read the "ทำไมต้องคิดแบบนี้" section, not only the fix.
+- **1-line handoffs only:** Do not ask the user to copy-paste long summaries between agents. Put details in the private issue comments and give the user a 1-line handoff trigger (e.g., `/btc-review ...` or `เคลียร์ review`).
+- **Merge gate (`P0`/`P1` only):** Only `P0` and `P1` findings block PR merge; `P2` findings and nits stay open for later batches unless the owner requests otherwise. The reviewer verifies `P0`/`P1` before merge, and verifies `P2`/nits when reported fixed.
+- **Automated action approval gate:** Automated orders may act only on state backed by our own `positions` / `exchange_orders` records; unexplained anomalies must alert + circuit-breaker lock only (never place or cancel orders). Before adding any new automated order or recovery action in future batches, propose it in a `discuss` issue for owner approval first.
+- **Live Testnet burn-in ("Done" = real run passes):** Before enabling `BINANCE_LIVE`, run continuously on `BINANCE_TESTNET` for 7 days (owner-adjustable) after Batch 3 merges and report in a new `review-round` issue: clean reconcile every cycle, zero false-positive/unexplained CB trips, zero stuck `CLOSING` positions or `PENDING`/`UNKNOWN` orders > 1 reconcile cycle, and an `exchange_orders` summary (counts by `role`/`status` + `EXIT_SELL` `EXPIRED` rate).
 - **When you fix one:** commit with `Refs jirasinn/btc-quant-terminal-reviews#<n>` (not `fixes`), then comment on the issue: commit SHA, what changed, test name and its fail-before/pass-after output. Add label `needs-verify`.
 - **Never close a review issue yourself.** Only the reviewer closes after verifying (`verified`) or reopens with evidence (`reopened`).
 - **If you disagree:** comment the reason with evidence (`path:line @ sha`, docs, test output) and add label `rejected`. Do not silently skip a finding.
@@ -179,3 +183,5 @@ Findings from the reviewer live as GitHub issues in the **PRIVATE** repo `jirasi
 - Every new state needs an owner and an exit path: who moves it out, how the operator sees it, and what resolves it after a restart. After claiming a resource, use one error choke point that guarantees the exit invariant (alert + breaker) instead of scattered catches. (reviews#19)
 - Accounting cursors (what has already been booked) are written in the same transaction as the booking, unconditionally — never gated on an unrelated side effect succeeding. Do not let one record serve two roles with different write conditions. (reviews#20)
 - Timeout and 5xx mean UNKNOWN, not failure: classify errors as not-sent / rejected / unknown, and resolve unknown with spaced re-queries while the resource stays claimed. Never reuse state read before an action that can change it. (reviews#21)
+- Automated actions (placing, canceling, or settling orders) may act only on state attributable to the system's own records; unexplained external anomalies must alert and lock without trading. (reviews#30)
+- A critical section must cover the entire interval during which a shared invariant is broken (e.g., from exchange fill through DB booking and protective order placement), not only the HTTP call; isolation guards must be symmetric across every mode including paper/simulation. (reviews#31)
