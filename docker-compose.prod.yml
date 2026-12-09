@@ -35,8 +35,7 @@ services:
       retries: 12
 
   db-init:
-    image: ghcr.io/jirasinn/btc-quant-terminal:migrate
-    pull_policy: always
+    image: ghcr.io/jirasinn/btc-quant-terminal:migrate-${BTC_IMAGE_TAG:?Set BTC_IMAGE_TAG=sha-<commit> in .env.prod}
     logging: *default-logging
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btc_terminal}?schema=public
@@ -47,8 +46,7 @@ services:
     restart: "no"
 
   btc-terminal:
-    image: ghcr.io/jirasinn/btc-quant-terminal:latest
-    pull_policy: always
+    image: ghcr.io/jirasinn/btc-quant-terminal:${BTC_IMAGE_TAG:?Set BTC_IMAGE_TAG=sha-<commit> in .env.prod}
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -87,8 +85,7 @@ services:
       retries: 3
 
   line-bot:
-    image: ghcr.io/jirasinn/line-webhook-bot-go:latest
-    pull_policy: always
+    image: ghcr.io/jirasinn/line-webhook-bot-go:${LINE_BOT_IMAGE_TAG:?Set LINE_BOT_IMAGE_TAG=sha-<commit> in .env.prod}
     restart: unless-stopped
     logging: *default-logging
     ports:

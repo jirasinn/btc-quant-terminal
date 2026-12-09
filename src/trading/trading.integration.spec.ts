@@ -1,8 +1,9 @@
+import { ConflictException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { buildDeterministicClientOrderId } from './execution.adapter';
+import { buildDeterministicClientOrderId, ExecutionAdapterService } from './execution.adapter';
 import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
 const RUN_INTEGRATION =
@@ -283,5 +284,184 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
       where: { key: 'last_processed_tick_at' },
     });
     expect(wm?.at).toBeInstanceOf(Date);
+  });
+
+  it('claims OPEN -> CLOSING atomically in exchange mode so concurrent closePosition calls send only 1 SELL', async () => {
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      setupTag: 'P0-6 Exchange Race',
+      entryNote: 'Real PG16 claim-then-act race',
+    });
+    expect(pos).not.toBeNull();
+    const qtyStr = new Decimal(pos!.quantity.toString()).toFixed(5);
+
+    const mockMarket = {
+      getLatest: () => ({
+        symbol: 'BTCUSDT',
+        price: '93000.00',
+        bestBid: '93000.00',
+        bestAsk: '93001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: () => '34.00',
+    } as unknown as MarketService;
+
+    let slQ = 0;
+    const exAdapter = {
+      isExchangeMode: () => true,
+      getMode: () => 'BINANCE_TESTNET',
+      queryOrderByClientId: jest.fn().mockImplementation(async () => ({
+        kind: 'found',
+        order: {
+          symbol: 'BTCUSDT',
+          orderId: 901,
+          clientOrderId: buildDeterministicClientOrderId('sl', pos!.id, 'SELL'),
+          origQty: qtyStr,
+          executedQty: '0',
+          status: ++slQ === 1 ? 'NEW' : 'CANCELED',
+        },
+      })),
+      cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+      executeSpotOrder: jest.fn(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '902',
+          clientOrderId: buildDeterministicClientOrderId('cls', pos!.id, 'SELL'),
+          status: 'FILLED',
+          executedQtyBtc: qtyStr,
+          netReceivedQtyBtc: qtyStr,
+          avgFillPriceUsd: '93000.00',
+          commissionUsd: '0.10',
+          signalPriceUsd: '93000.00',
+          slippageBps: '0.00',
+          latencyMs: 50,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    const settled = await Promise.allSettled([
+      exTrading.closePosition(pos!.id, 'MANUAL'),
+      exTrading.closePosition(pos!.id, 'MANUAL'),
+      exTrading.closePosition(pos!.id, 'TRAILING_EXIT'),
+    ]);
+    exTrading.onModuleDestroy();
+
+    const closedResults = settled
+      .filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<TradingService['closePosition']>>> => r.status === 'fulfilled')
+      .map((r) => r.value)
+      .filter(Boolean);
+    expect(closedResults).toHaveLength(1);
+    expect(exAdapter.executeSpotOrder).toHaveBeenCalledTimes(1);
+
+    const dbPos = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
+    expect(dbPos.status).toBe('CLOSED');
+
+    const sumRow = await prisma.ledgerEntry.aggregate({
+      where: { accountId: PERSONAL_ACCOUNT_ID },
+      _sum: { amountThb: true },
+    });
+    expect(new Decimal(sumRow._sum.amountThb?.toString() ?? '0').toFixed(4)).toBe('0.0000');
+  });
+
+  it('books partial exchange close accurately in PG16, reduces quantity & margin, restores rsl_ stop event, and keeps ledger sum 0', async () => {
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      explicitRiskThb: '100',
+      setupTag: 'P0-2 Partial Close',
+      entryNote: 'Real PG16 partial close + SL restore',
+    });
+    expect(pos).not.toBeNull();
+    const origQty = new Decimal(pos!.quantity.toString());
+    const partialQty = origQty.mul('0.4').toDecimalPlaces(5, Decimal.ROUND_DOWN);
+    const remQty = origQty.minus(partialQty).toDecimalPlaces(5, Decimal.ROUND_DOWN);
+
+    const mockMarket = {
+      getLatest: () => ({
+        symbol: 'BTCUSDT',
+        price: '93000.00',
+        bestBid: '93000.00',
+        bestAsk: '93001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: () => '34.00',
+    } as unknown as MarketService;
+
+    let slQ8 = 0;
+    const exAdapter = {
+      isExchangeMode: () => true,
+      getMode: () => 'BINANCE_TESTNET',
+      queryOrderByClientId: jest.fn().mockImplementation(async () => ({
+        kind: 'found',
+        order: {
+          symbol: 'BTCUSDT',
+          orderId: 911,
+          clientOrderId: buildDeterministicClientOrderId('sl', pos!.id, 'SELL'),
+          origQty: origQty.toFixed(5),
+          executedQty: '0',
+          status: ++slQ8 === 1 ? 'NEW' : 'CANCELED',
+        },
+      })),
+      cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+      executeSpotOrder: jest.fn().mockResolvedValue({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '912',
+        clientOrderId: buildDeterministicClientOrderId('cls', pos!.id, 'SELL'),
+        status: 'PARTIALLY_FILLED',
+        executedQtyBtc: partialQty.toFixed(5),
+        netReceivedQtyBtc: partialQty.toFixed(5),
+        avgFillPriceUsd: '93000.00',
+        commissionUsd: '0.05',
+        signalPriceUsd: '93000.00',
+        slippageBps: '0.00',
+        latencyMs: 20,
+        rawFillsCount: 1,
+        executedAt: new Date().toISOString(),
+      }),
+      placeSpotStopLossOrder: jest.fn().mockResolvedValue({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '913',
+        clientOrderId: buildDeterministicClientOrderId('rsl', `${pos!.id.slice(-10)}_${remQty.mul(100000).toFixed(0)}`, 'SELL'),
+        stopPriceUsd: '88500.00',
+        limitPriceUsd: '88057.50',
+        status: 'NEW',
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    await expect(exTrading.closePosition(pos!.id, 'MANUAL')).rejects.toThrow(ConflictException);
+    exTrading.onModuleDestroy();
+
+    const dbPos = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
+    expect(dbPos.status).toBe('OPEN');
+    expect(new Decimal(dbPos.quantity.toString()).toFixed(5)).toBe(remQty.toFixed(5));
+
+    const rslEvents = await prisma.positionStopEvent.findMany({
+      where: { positionId: pos!.id, stopClientOrderId: { startsWith: 'rsl_' } },
+    });
+    expect(rslEvents).toHaveLength(1);
+
+    const acc = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+    expect(acc.circuitBreakerTripped).toBe(true);
+    expect(acc.botEnabled).toBe(false);
+
+    const sumRow = await prisma.ledgerEntry.aggregate({
+      where: { accountId: PERSONAL_ACCOUNT_ID },
+      _sum: { amountThb: true },
+    });
+    expect(new Decimal(sumRow._sum.amountThb?.toString() ?? '0').toFixed(4)).toBe('0.0000');
   });
 });

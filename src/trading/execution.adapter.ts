@@ -6,11 +6,26 @@ import Decimal from 'decimal.js';
 export type ExecutionMode = 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE';
 export type SpotOrderType = 'LIMIT_IOC' | 'MARKET';
 
+/**
+ * Thrown when Binance returns a definite 4xx rejection with an API error code
+ * (order did not execute and does not need UNKNOWN spaced polling).
+ */
+export class ExchangeOrderRejectedError extends BadRequestException {
+  constructor(
+    message: string,
+    readonly httpStatus: number,
+    readonly binanceCode?: number,
+  ) {
+    super(message);
+  }
+}
+
 export const DEFAULT_TESTNET_BASE_URL = 'https://testnet.binance.vision';
 export const DEFAULT_LIVE_BASE_URL = 'https://api.binance.com';
 export const DEFAULT_MAX_SLIPPAGE_BPS = 35; // 0.35%
 export const DEFAULT_SL_LIMIT_BUFFER_BPS = 50; // 0.50% below stopPrice for STOP_LOSS_LIMIT
 const MAX_RECENT_EXECUTIONS = 25;
+const BINANCE_UNKNOWN_EXECUTION_CODES = new Set([-1006, -1007]);
 
 export interface PlaceSpotOrderRequest {
   symbol: string;
@@ -632,6 +647,12 @@ export class ExecutionAdapterService {
       const snippet = rawText.replace(/\s+/g, ' ').slice(0, 120);
       const errMsg = `Binance Spot API error (${res.status} / code=${payload?.code ?? 'non-json'}): ${payload?.msg ?? (snippet || 'Request failed')}`;
       this.logger.warn(errMsg);
+      if (payload && typeof payload.code === 'number' && BINANCE_UNKNOWN_EXECUTION_CODES.has(payload.code)) {
+        throw new BadRequestException(errMsg);
+      }
+      if (res.status >= 400 && res.status < 500 && payload && typeof payload.code === 'number') {
+        throw new ExchangeOrderRejectedError(errMsg, res.status, payload.code);
+      }
       throw new BadRequestException(errMsg);
     }
 
