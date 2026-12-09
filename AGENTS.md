@@ -119,7 +119,7 @@
 - Commit messages say what changed, without adjectives.
 
 ## 6. Process
-- Never commit to main. Use a branch and a PR; the owner reviews and merges.
+- Never push directly to main, force-push, rewrite history, or commit secrets. Work on a branch and open a PR; once the P0/P1 merge gate is verified and CI is green, agy merges the PR and deploys Testnet autonomously.
 - Get a cross-model review: before merging, give the diff to a different agent or model with no context and ask it to refute the change.
 - Pin deploy images by commit SHA. Never use `:latest` for anything that can trade.
 - Keep a claims ledger: every public number (README, CV, UI) maps to the script or test that produces it, and CI checks they match.
@@ -129,7 +129,7 @@
 > "Before writing code: restate the goal and non-goals. For every external call, list SUCCESS / FAILURE / UNKNOWN / PARTIAL and how each is handled. Draw the state machine, list the invariants, cite docs for every API assumption, and name the failing test. Do not write code yet."
 
 **CODE:**
-> "Implement only the approved plan. Write the failing test first and show its output on the old code. Then implement, then show the passing output and a mutation check. Follow the money/exchange rules. No commits."
+> "Implement only the approved plan. Write the failing test first and show its output on the old code. Then implement, then show the passing output and a mutation check. Follow the money/exchange rules. Commit and push to the feature branch once tests pass."
 
 **REVIEW:**
 > "Review this diff with each lens separately: bugs, edge cases, error handling (rate 1–10), compatibility, missing tests (write them), senior view, simplify. Then try to refute each claimed fix by tracing all callers. Then list every doc/UI/portfolio claim affected. Cite path:line for everything. Say 'none' explicitly when a lens finds nothing."
@@ -145,7 +145,7 @@
     npx prisma migrate deploy
     $env:RUN_INTEGRATION_TESTS="true"; npx jest src/trading/trading.integration.spec.ts
     ```
-- **Branch & PR flow:** Work on `fix/*` (or `feat/*`) branches and open a PR; the owner reviews and merges. Never commit or push directly to `main`.
+- **Branch & PR flow:** Work on `fix/*` (or `feat/*`) branches and open a PR; agy merges once the P0/P1 merge gate is verified and CI is green. Never commit or push directly to `main`.
 - **VPS / Execution safety:** Never switch `EXECUTION_MODE` on the VPS while any position is `OPEN`.
 - **Strategy discipline:** Never tune strategy parameters.
 - **Claims & numbers:** Every performance number in `README.md` must come from `research/results.json` with a reproducible command.
@@ -170,6 +170,7 @@ Findings from the reviewer live as GitHub issues in the **PRIVATE** repo `jirasi
 - **Automated action approval gate:** Automated orders may act only on state backed by our own `positions` / `exchange_orders` records; unexplained anomalies must alert + circuit-breaker lock only (never place or cancel orders). Before adding any new automated order or recovery action in future batches, propose it in a `discuss` issue for owner approval first.
 - **Live Testnet burn-in ("Done" = real run passes):** Before enabling `BINANCE_LIVE`, run continuously on `BINANCE_TESTNET` for 7 days (owner-adjustable) after Batch 3 merges and report in a new `review-round` issue: clean reconcile every cycle, zero false-positive/unexplained CB trips, zero stuck `CLOSING` positions or `PENDING`/`UNKNOWN` orders > 1 reconcile cycle, and an `exchange_orders` summary (counts by `role`/`status` + `EXIT_SELL` `EXPIRED` rate).
 - **Follow-up & backlog scope (Owner Rule 4):** Follow-up reviews verify only the `needs-verify` fixes submitted. Any newly discovered out-of-scope issue is filed with label `backlog` and does not block merge or burn-in (except `P0` immediate-loss risks); backlog items are worked only when the owner selects them or when burn-in hits them in practice.
+- **Autonomous project ownership (Owner Rule 5):** Across `btc-quant-terminal` and `line-webhook-bot-go`, agy autonomously owns commit, branch push, PR creation, PR merge (once P0/P1 review gate is verified and CI is green), and Testnet deploys. Still forbidden: direct push to `main`, force-push/history rewrite, and committing secrets/env files. The owner still decides `BINANCE_LIVE` (real money) and product/risk policy changes.
 - **When you fix one:** commit with `Refs jirasinn/btc-quant-terminal-reviews#<n>` (not `fixes`), then comment on the issue: commit SHA, what changed, test name and its fail-before/pass-after output. Add label `needs-verify`.
 - **Never close a review issue yourself.** Only the reviewer closes after verifying (`verified`) or reopens with evidence (`reopened`).
 - **If you disagree:** comment the reason with evidence (`path:line @ sha`, docs, test output) and add label `rejected`. Do not silently skip a finding.
