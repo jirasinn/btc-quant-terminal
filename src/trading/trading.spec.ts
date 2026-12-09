@@ -578,7 +578,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('resets botPeakEquityThb to live equity when unlocking Circuit Breaker via botEnabled=true', async () => {
+  it('refuses botEnabled=true while Circuit Breaker is tripped and resets botPeakEquityThb via resetCircuitBreaker()', async () => {
     const { svc, accountUpdateCalls } = makeTradingMock({
       circuitBreakerTripped: true,
       botEnabled: false,
@@ -586,16 +586,22 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       botPeakEquityThb: { toString: () => '3000' },
     });
     const origTx = (svc as any).prisma.$transaction;
+    (svc as any).prisma.position.findMany = jest.fn(async () => []);
     (svc as any).prisma.$transaction = jest.fn(async (fn: any) =>
       origTx(async (tx: any) => {
         tx.position.findMany = jest.fn(async (args?: any) =>
-          args?.where?.venue?.not ? [] : [{ marginUsedThb: { toString: () => '250' } }],
+          args?.where?.venue?.not || args?.where?.status === 'CLOSING'
+            ? []
+            : [{ marginUsedThb: { toString: () => '250' } }],
         );
         return fn(tx);
       }),
     );
 
-    await svc.updateBotConfig({ botEnabled: true });
+    await expect(svc.updateBotConfig({ botEnabled: true })).rejects.toThrow(ConflictException);
+    expect(accountUpdateCalls).toHaveLength(0);
+
+    await svc.resetCircuitBreaker({ enableBot: true });
     expect(accountUpdateCalls).toHaveLength(1);
     // 1800 free + 250 locked margin = 2050.0000
     expect(accountUpdateCalls[0].data.botPeakEquityThb.toFixed(4)).toBe('2050.0000');

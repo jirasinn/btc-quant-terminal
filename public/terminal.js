@@ -728,7 +728,7 @@
 
     await withButtonLock(btn, async () => {
       try {
-        await api('/api/trading/bot/config', { method: 'PATCH', body: JSON.stringify({ botEnabled: true }) });
+        await api('/api/trading/execution/reset-circuit-breaker', { method: 'POST', body: JSON.stringify({ enableBot: true }) });
         showToast('ปลดล็อก Circuit Breaker แล้ว');
         await refreshAll();
       } catch (e) { showToast(e.message); }

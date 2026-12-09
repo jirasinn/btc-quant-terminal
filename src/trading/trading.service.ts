@@ -47,6 +47,7 @@ import {
   evaluateReconciliationDrift,
   ExchangeOrderRejectedError,
   ExecutionAdapterService,
+  isProtectiveOrder,
   parseBinanceSpotOrderResponse,
   PlaceStopLossRequest,
   QueryOrderResult,
@@ -436,6 +437,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
       if (dto.botEnabled !== undefined) {
         if (dto.botEnabled) {
+          if (account.circuitBreakerTripped) {
+            throw new ConflictException(
+              'Circuit Breaker กำลังล็อกอยู่ — กรุณาใช้คำสั่งปลดล็อก Circuit Breaker (resetCircuitBreaker) หลัง Reconcile ผ่าน',
+            );
+          }
           const activeVenue = this.getActiveVenue();
           const crossVenue = await tx.position.findMany({
             where: {
@@ -455,22 +461,6 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           this.crossVenueLocked = false;
         }
         data.botEnabled = dto.botEnabled;
-        if (dto.botEnabled) {
-          data.circuitBreakerTripped = false;
-          data.circuitBreakerReason = null;
-          if (account.circuitBreakerTripped) {
-            const openMarginRows = await tx.position.findMany({
-              where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
-              select: { marginUsedThb: true },
-            });
-            const lockedMargin = openMarginRows.reduce(
-              (sum, r) => sum.plus(r.marginUsedThb.toString()),
-              new Decimal(0),
-            );
-            const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(lockedMargin);
-            data.botPeakEquityThb = new Prisma.Decimal(liveBotEquity.toFixed(4));
-          }
-        }
       }
       if (dto.turtleEnabled !== undefined) data.turtleEnabled = dto.turtleEnabled;
       if (dto.macroGuardEnabled !== undefined) data.macroGuardEnabled = dto.macroGuardEnabled;
@@ -499,6 +489,123 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       await tx.paperAccount.update({ where: { id: PERSONAL_ACCOUNT_ID }, data });
     }, MONEY_TX_OPTIONS);
     return this.getAccountState();
+  }
+
+  /**
+   * Explicitly resets the Circuit Breaker after verifying cross-venue isolation,
+   * zero CLOSING positions, and a clean exchange reconciliation.
+   */
+  async resetCircuitBreaker(opts?: { enableBot?: boolean }) {
+    await this.ensureAccount();
+    const activeVenue = this.getActiveVenue();
+
+    const preCrossVenue = await this.prisma.position.findMany({
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: { in: ['OPEN', 'CLOSING'] },
+        isSimulated: false,
+        venue: { not: activeVenue },
+      },
+      select: { id: true },
+    });
+    if (preCrossVenue.length > 0) {
+      this.crossVenueLocked = true;
+      throw new ConflictException(
+        `ไม่สามารถปลดล็อก Circuit Breaker ได้: พบไม้ค้างจาก Venue อื่น (${preCrossVenue.map((p) => p.id).join(', ')})`,
+      );
+    }
+
+    const preClosing = await this.prisma.position.findMany({
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: 'CLOSING',
+        isSimulated: false,
+        venue: activeVenue,
+      },
+      select: { id: true },
+    });
+    if (preClosing.length > 0) {
+      throw new ConflictException(
+        `ไม่สามารถปลดล็อก Circuit Breaker ได้: พบไม้ค้างสถานะ CLOSING (${preClosing.map((p) => p.id).join(', ')})`,
+      );
+    }
+
+    if (this.execution?.isExchangeMode()) {
+      const report = await this.reconcileExchangeState();
+      if (!report.ok) {
+        throw new ConflictException(
+          `ไม่สามารถปลดล็อก Circuit Breaker ได้: Exchange Reconciliation ไม่ผ่าน (${report.reasonTh ?? 'Drift/Missing SL'})`,
+        );
+      }
+    }
+
+    const enableBot = opts?.enableBot ?? true;
+    const updatedAcc = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      const account = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+      const crossVenue = await tx.position.findMany({
+        where: {
+          accountId: PERSONAL_ACCOUNT_ID,
+          status: { in: ['OPEN', 'CLOSING'] },
+          isSimulated: false,
+          venue: { not: activeVenue },
+        },
+        select: { id: true },
+      });
+      if (crossVenue.length > 0) {
+        this.crossVenueLocked = true;
+        throw new ConflictException(
+          `ไม่สามารถปลดล็อก Circuit Breaker ได้: พบไม้ค้างจาก Venue อื่น (${crossVenue.map((p) => p.id).join(', ')})`,
+        );
+      }
+      const closing = await tx.position.findMany({
+        where: {
+          accountId: PERSONAL_ACCOUNT_ID,
+          status: 'CLOSING',
+          isSimulated: false,
+          venue: activeVenue,
+        },
+        select: { id: true },
+      });
+      if (closing.length > 0) {
+        throw new ConflictException(
+          `ไม่สามารถปลดล็อก Circuit Breaker ได้: พบไม้ค้างสถานะ CLOSING (${closing.map((p) => p.id).join(', ')})`,
+        );
+      }
+
+      const openMarginRows = await tx.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
+        select: { marginUsedThb: true },
+      });
+      const lockedMargin = openMarginRows.reduce(
+        (sum, r) => sum.plus(r.marginUsedThb.toString()),
+        new Decimal(0),
+      );
+      const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(lockedMargin);
+
+      return tx.paperAccount.update({
+        where: { id: PERSONAL_ACCOUNT_ID },
+        data: {
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          botEnabled: enableBot,
+          botPeakEquityThb: new Prisma.Decimal(liveBotEquity.toFixed(4)),
+        },
+      });
+    }, MONEY_TX_OPTIONS);
+
+    this.crossVenueLocked = false;
+    this.lastReconcileFailKey = null;
+
+    await this.dispatchAlert(updatedAcc, {
+      event: 'CIRCUIT_BREAKER',
+      title: '🔓 ปลดล็อก Circuit Breaker แล้ว',
+      description: `Reconcile ผ่านเรียบร้อย${enableBot ? ' และเปิดบอทอัตโนมัติแล้ว' : ' (บอทยังพักอยู่)'}`,
+      color: 'good',
+    }).catch(() => undefined);
+
+    const state = await this.getAccountState();
+    return { ok: true, reconcileOk: true, ...state };
   }
 
   async transferWallet(dto: TransferWalletDto) {
@@ -1349,8 +1456,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async closePosition(positionId: string, reason: CloseReason, explicitExitPrice?: string) {
-    const latest = this.market.getLatest();
+  async closePosition(
+    positionId: string,
+    reason: CloseReason,
+    explicitExitPrice?: string,
+    opts?: { overrideQuote?: BtcTick },
+  ) {
+    const getEffectiveLatest = () => opts?.overrideQuote ?? this.market.getLatest();
+    const latest = getEffectiveLatest();
     if (!explicitExitPrice && !this.isFreshQuote(latest)) {
       throw new ConflictException(
         'ราคาสดจาก Binance ขาดหายหรือค้างเกิน 15 วินาที — ปฏิเสธการปิดไม้เพื่อป้องกันราคาปลอม',
@@ -1481,18 +1594,28 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               });
             }
 
-            // Owner Option 1 Exit Ladder (#22/#28): ONLY on definite EXPIRED (0 filled, not REJECTED, not UNKNOWN/not_found)
-            // retry ONCE with SL-anchored wider cap (DEFAULT_EXIT_LADDER_RETRY_BPS = 75) if fresh live bid >= floor
+            // Owner Option 1 Exit Ladder (#22/#28/#34): ONLY on definite EXPIRED (0 filled, not REJECTED, not UNKNOWN/not_found)
+            // STOP_LOSS/TRAILING_EXIT use SL-anchored floor; MANUAL uses max(SL-anchored, fresh bid * (1 - 75bps))
             if (sell1.definiteExpired && sell1Exec.lte(0)) {
               const anchor =
                 pos.stopLoss && new Decimal(pos.stopLoss.toString()).gt(0)
                   ? new Decimal(pos.stopLoss.toString())
                   : new Decimal(refExit);
-              const retryFloor = computeLimitIocPrice('SELL', anchor.toFixed(2), DEFAULT_EXIT_LADDER_RETRY_BPS);
-              const freshRetryQuote = this.market.getLatest();
+              const slFloor = computeLimitIocPrice('SELL', anchor.toFixed(2), DEFAULT_EXIT_LADDER_RETRY_BPS);
+              const freshRetryQuote = getEffectiveLatest();
               const retryRef = this.isFreshQuote(freshRetryQuote)
                 ? freshRetryQuote.bestBid
                 : refExit;
+              const manualFloor =
+                reason === 'MANUAL'
+                  ? computeLimitIocPrice('SELL', refExit, DEFAULT_EXIT_LADDER_RETRY_BPS)
+                  : null;
+              const retryFloor = manualFloor
+                ? Decimal.max(slFloor, manualFloor).toFixed(2)
+                : slFloor;
+              const signalAnchor = manualFloor
+                ? Decimal.max(anchor, refExit).toFixed(2)
+                : anchor.toFixed(2);
 
               if (new Decimal(retryRef).gte(retryFloor)) {
                 stage = 'execute_sell_ladder_2';
@@ -1501,7 +1624,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   venue: activeMode,
                   symbol: pos.symbol,
                   quantityBtc: remainingQty.toFixed(5),
-                  signalPriceUsd: anchor.toFixed(2),
+                  signalPriceUsd: signalAnchor,
                   referenceBookPriceUsd: retryRef,
                   maxSlippageBps: DEFAULT_EXIT_LADDER_RETRY_BPS,
                   limitPriceOverrideUsd: retryFloor,
@@ -1547,7 +1670,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             stage = 'restore_sl';
             const totalQuoteNow = slCumQuote.plus(sellQuote);
             const avgPartialExit = totalSoldNow.gt(0) ? totalQuoteNow.div(totalSoldNow).toFixed(2) : refExit;
-            const freshForRestore = this.market.getLatest();
+            const freshForRestore = getEffectiveLatest();
             const lastPriceRef = this.isFreshQuote(freshForRestore)
               ? freshForRestore.price
               : refExit;
@@ -2859,8 +2982,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Emergency Kill Switch: disables bot, trips circuit breaker, cancels all open exchange orders,
-   * and optionally flattens open live positions.
+   * Emergency Kill Switch (P0-4 / #32):
+   * - Always disables bot + trips CB.
+   * - Cancels ONLY non-protective (entry) orders so position SLs (`sl_`/`tsl_`/`rsl_`) and `osl_` stay intact.
+   * - When flatten=true: closes each position individually in try/catch (fetching REST bookTicker when WS is stale),
+   *   and dispatches summary alert in `finally`.
    */
   async emergencyKillSwitch(opts?: { reason?: string; flatten?: boolean }) {
     const reason = opts?.reason?.trim() || 'Emergency Kill Switch ถูกสั่งงานโดยผู้ใช้';
@@ -2874,39 +3000,123 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     });
 
     let canceledOrders = 0;
-    if (this.execution?.isExchangeMode()) {
-      const cancelRes = await this.execution.cancelOpenOrders(PRIMARY_SYMBOL);
-      canceledOrders = cancelRes.canceledCount;
-    }
-
+    const cancelErrors: string[] = [];
     let closedPositions = 0;
-    if (opts?.flatten) {
-      const activeVenue = this.getActiveVenue();
-      const openLive = await this.prisma.position.findMany({
-        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
-      });
-      for (const pos of openLive) {
-        const closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
-        if (closed) closedPositions += 1;
-      }
-    }
+    const slRestoredPositions: string[] = [];
+    const failedPositions: string[] = [];
+    const results: Array<{ positionId: string; outcome: 'CLOSED' | 'SL_RESTORED' | 'FAILED'; error?: string }> = [];
 
-    void this.dispatchAlert(acc, {
-      event: 'CIRCUIT_BREAKER',
-      title: '🛑 Emergency Kill Switch ทำงานแล้ว',
-      description: reason,
-      color: 'bad',
-      fields: [
-        { name: 'Cancel Open Orders', value: String(canceledOrders) },
+    try {
+      if (this.execution?.isExchangeMode()) {
+        await this.runSerialized(async () => {
+          try {
+            const openOrders = await this.execution!.getOpenOrders(PRIMARY_SYMBOL);
+            for (const ord of openOrders) {
+              if (isProtectiveOrder(ord)) continue;
+              try {
+                const res = await this.execution!.cancelOrderByClientId(ord.symbol || PRIMARY_SYMBOL, ord.clientOrderId);
+                if (res.canceled) canceledOrders += 1;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                cancelErrors.push(`${ord.clientOrderId}: ${msg}`);
+                this.logger.warn(`Kill switch cancel entry (${ord.clientOrderId}) failed: ${msg}`);
+              }
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            cancelErrors.push(`getOpenOrders: ${msg}`);
+            this.logger.warn(`Kill switch getOpenOrders failed: ${msg}`);
+          }
+        });
+      }
+
+      if (opts?.flatten) {
+        const activeVenue = this.getActiveVenue();
+        const openLive = await this.prisma.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
+        });
+        for (const pos of openLive) {
+          try {
+            const wsQuote = this.market.getLatest();
+            let closed: { status?: string } | null = null;
+            if (this.isFreshQuote(wsQuote)) {
+              closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
+            } else if (this.execution?.isExchangeMode()) {
+              const restBook = await this.execution.getRestBookTicker(pos.symbol);
+              const usdThb = this.market.getUsdThb();
+              const restTick: BtcTick = {
+                symbol: pos.symbol,
+                price: restBook.bidPrice,
+                bestBid: restBook.bidPrice,
+                bestAsk: restBook.askPrice,
+                spreadUsd: new Decimal(restBook.askPrice).minus(restBook.bidPrice).toFixed(2),
+                spreadBps: '0.00',
+                hasBook: true,
+                open24h: '0',
+                high24h: '0',
+                low24h: '0',
+                volume24hQuote: '0',
+                changePct24h: '0',
+                usdThb,
+                btcThbPrice: new Decimal(restBook.bidPrice).mul(usdThb).toFixed(0),
+                session: 'ASIA',
+                updatedAt: new Date().toISOString(),
+              };
+              closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER', restBook.bidPrice, {
+                overrideQuote: restTick,
+              });
+            } else {
+              closed = await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
+            }
+
+            if (closed?.status === 'CLOSED') {
+              closedPositions += 1;
+              results.push({ positionId: pos.id, outcome: 'CLOSED' });
+            } else {
+              slRestoredPositions.push(pos.id);
+              results.push({ positionId: pos.id, outcome: 'SL_RESTORED' });
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            failedPositions.push(pos.id);
+            results.push({ positionId: pos.id, outcome: 'FAILED', error: msg });
+            this.logger.error(`Kill switch flatten(${pos.id}) failed: ${msg}`);
+          }
+        }
+      }
+    } finally {
+      const fields = [
+        { name: 'Cancel Entry Orders', value: String(canceledOrders) },
         { name: 'Flattened Positions', value: String(closedPositions) },
-      ],
-    });
+      ];
+      if (slRestoredPositions.length > 0) {
+        fields.push({ name: 'SL Restored', value: slRestoredPositions.join(', ') });
+      }
+      if (failedPositions.length > 0) {
+        fields.push({ name: 'Failed Positions', value: failedPositions.join(', ') });
+      }
+      if (cancelErrors.length > 0) {
+        fields.push({ name: 'Cancel Errors', value: cancelErrors.join(' | ').slice(0, 200) });
+      }
+      await this.dispatchAlert(acc, {
+        event: 'CIRCUIT_BREAKER',
+        title: '🛑 Emergency Kill Switch ทำงานแล้ว',
+        description: reason,
+        color: 'bad',
+        fields,
+      }).catch((err) =>
+        this.logger.warn(`Kill switch alert failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }
 
     return {
-      ok: true,
+      ok: failedPositions.length === 0 && cancelErrors.length === 0,
       mode: this.execution?.getMode() ?? 'PAPER',
       canceledOrders,
       closedPositions,
+      slRestoredPositions,
+      failedPositions,
+      results,
       reason,
     };
   }

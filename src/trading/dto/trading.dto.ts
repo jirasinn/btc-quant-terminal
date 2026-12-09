@@ -227,3 +227,9 @@ export class KillSwitchDto {
   @IsBoolean()
   flatten?: boolean;
 }
+
+export class ResetCircuitBreakerDto {
+  @IsOptional()
+  @IsBoolean()
+  enableBot?: boolean;
+}

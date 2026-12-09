@@ -6,6 +6,7 @@ import {
   KillSwitchDto,
   OpenPositionDto,
   ResetAccountDto,
+  ResetCircuitBreakerDto,
   SimulateOutcomeDto,
   SimulateSignalDto,
   TestWebhookDto,
@@ -46,6 +47,11 @@ export class TradingController {
   @Post('execution/kill-switch')
   triggerKillSwitch(@Body() dto?: KillSwitchDto) {
     return this.trading.emergencyKillSwitch(dto);
+  }
+
+  @Post('execution/reset-circuit-breaker')
+  resetCircuitBreaker(@Body() dto?: ResetCircuitBreakerDto) {
+    return this.trading.resetCircuitBreaker(dto);
   }
 
   @Get('account')

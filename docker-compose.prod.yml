@@ -69,6 +69,7 @@ services:
       BINANCE_LIVE_ARMED: ${BINANCE_LIVE_ARMED:-false}
       SPOT_ORDER_TYPE: ${SPOT_ORDER_TYPE:-LIMIT_IOC}
       MAX_SLIPPAGE_BPS: ${MAX_SLIPPAGE_BPS:-35}
+      EXCHANGE_BASELINE_BTC: ${EXCHANGE_BASELINE_BTC:-0}
     ports:
       # Bound privately to Tailscale IP (100.x.y.z) — unreachable from public internet!
       - "${DASHBOARD_BIND:-127.0.0.1}:3006:3006"
