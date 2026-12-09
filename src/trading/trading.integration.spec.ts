@@ -348,6 +348,7 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     } as unknown as ExecutionAdapterService;
 
     const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    await prisma.position.update({ where: { id: pos!.id }, data: { venue: 'BINANCE_TESTNET' } });
     const settled = await Promise.allSettled([
       exTrading.closePosition(pos!.id, 'MANUAL'),
       exTrading.closePosition(pos!.id, 'MANUAL'),
@@ -442,6 +443,7 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     } as unknown as ExecutionAdapterService;
 
     const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    await prisma.position.update({ where: { id: pos!.id }, data: { venue: 'BINANCE_TESTNET' } });
     await expect(exTrading.closePosition(pos!.id, 'MANUAL')).rejects.toThrow(ConflictException);
     exTrading.onModuleDestroy();
 
@@ -463,5 +465,212 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
       _sum: { amountThb: true },
     });
     expect(new Decimal(sumRow._sum.amountThb?.toString() ?? '0').toFixed(4)).toBe('0.0000');
+  });
+
+  it('persists exchange_orders intent + bookedQty, auto-resolves stuck CLOSING in PG16, and keeps ledger sum 0', async () => {
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      explicitRiskThb: '100',
+      setupTag: 'PG16 CLOSING Resolver',
+      entryNote: 'Real PG16 exchange_orders + resolver',
+    });
+    expect(pos).not.toBeNull();
+    const qtyStr = new Decimal(pos!.quantity.toString()).toFixed(5);
+    await prisma.position.update({ where: { id: pos!.id }, data: { venue: 'BINANCE_TESTNET', status: 'CLOSING' } });
+    const exitIntent = await prisma.exchangeOrder.create({
+      data: {
+        positionId: pos!.id,
+        venue: 'BINANCE_TESTNET',
+        symbol: 'BTCUSDT',
+        role: 'EXIT_SELL',
+        side: 'SELL',
+        clientOrderId: `cls_pg16_${pos!.id.slice(-8)}_S`,
+        status: 'UNKNOWN',
+        origQty: new Decimal(qtyStr),
+      },
+    });
+
+    const mockMarket = {
+      getLatest: () => ({
+        symbol: 'BTCUSDT',
+        price: '93000.00',
+        bestBid: '93000.00',
+        bestAsk: '93001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: () => '34.00',
+    } as unknown as MarketService;
+
+    const exAdapter = {
+      isExchangeMode: () => true,
+      getMode: () => 'BINANCE_TESTNET',
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+        if (cid === exitIntent.clientOrderId) {
+          return {
+            kind: 'found',
+            order: {
+              symbol: 'BTCUSDT',
+              orderId: 9901,
+              clientOrderId: cid,
+              status: 'FILLED',
+              origQty: qtyStr,
+              executedQty: qtyStr,
+              cummulativeQuoteQty: new Decimal(qtyStr).mul('93000').toFixed(2),
+            },
+          };
+        }
+        return { kind: 'not_found' };
+      }),
+      getExchangeBalances: jest.fn().mockResolvedValue({
+        mode: 'BINANCE_TESTNET',
+        balances: [{ asset: 'BTC', free: '0', locked: '0' }, { asset: 'USDT', free: '9000', locked: '0' }],
+      }),
+      getOpenOrders: jest.fn().mockResolvedValue([]),
+      setLastReconciliation: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    const closedCount = await exTrading.reconcileMissedStops();
+    expect(closedCount).toBe(1);
+
+    const dbPos = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
+    expect(dbPos.status).toBe('CLOSED');
+    const dbEo = await prisma.exchangeOrder.findUniqueOrThrow({ where: { id: exitIntent.id } });
+    expect(dbEo.status).toBe('FILLED');
+    expect(new Decimal(dbEo.bookedQty.toString()).toFixed(5)).toBe(qtyStr);
+
+    const sumRow = await prisma.ledgerEntry.aggregate({
+      where: { accountId: PERSONAL_ACCOUNT_ID },
+      _sum: { amountThb: true },
+    });
+    expect(new Decimal(sumRow._sum.amountThb?.toString() ?? '0').toFixed(4)).toBe('0.0000');
+    exTrading.onModuleDestroy();
+  });
+
+  it('enforces positions.venue isolation on real PG16 (boot guard + cross-venue close refusal)', async () => {
+    const paperPos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '90000',
+      slDistanceUsd: 1500,
+      explicitRiskThb: '100',
+      setupTag: 'PG16 Venue Isolation',
+      entryNote: 'PAPER position blocks BINANCE_TESTNET boot/close',
+    });
+    expect(paperPos).not.toBeNull();
+    expect(paperPos!.venue).toBe('PAPER');
+
+    const mockMarket = {
+      getLatest: () => ({
+        symbol: 'BTCUSDT',
+        price: '91000.00',
+        bestBid: '91000.00',
+        bestAsk: '91001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: () => '34.00',
+    } as unknown as MarketService;
+
+    const exAdapter = {
+      isExchangeMode: () => true,
+      getMode: () => 'BINANCE_TESTNET',
+      queryOrderByClientId: jest.fn(),
+      executeSpotOrder: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    jest.spyOn(exTrading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+    await expect(exTrading.onModuleInit()).rejects.toThrow(ConflictException);
+    const acc = await prisma.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+    expect(acc.circuitBreakerTripped).toBe(true);
+
+    await expect(exTrading.closePosition(paperPos!.id, 'MANUAL')).rejects.toThrow(ConflictException);
+    expect(exAdapter.queryOrderByClientId).not.toHaveBeenCalled();
+    expect(exAdapter.executeSpotOrder).not.toHaveBeenCalled();
+    exTrading.onModuleDestroy();
+  });
+
+  it('enforces exchange-first ratchetTrailingStops on real PG16 (failed SL preserves old stopLoss; succeeded SL updates DB + exchange_orders)', async () => {
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '92000',
+      slDistanceUsd: 2000,
+      explicitRiskThb: '100',
+      setupTag: 'PG16 Exchange-First Ratchet',
+      entryNote: 'Ratchet confirms exchange SL before DB write',
+    });
+    expect(pos).not.toBeNull();
+    await prisma.position.update({ where: { id: pos!.id }, data: { venue: 'BINANCE_TESTNET' } });
+
+    const mockMarket = {
+      getLatest: () => ({
+        symbol: 'BTCUSDT',
+        price: '95000.00',
+        bestBid: '95000.00',
+        bestAsk: '95001.00',
+        hasBook: true,
+        usdThb: '34.00',
+        updatedAt: new Date().toISOString(),
+      }),
+      getUsdThb: () => '34.00',
+    } as unknown as MarketService;
+
+    let failNewSl = true;
+    let canceled = false;
+    const exAdapter = {
+      isExchangeMode: () => true,
+      getMode: () => 'BINANCE_TESTNET',
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 9801, clientOrderId: cid, origQty: new Decimal(pos!.quantity.toString()).toFixed(5), executedQty: '0', status: canceled ? 'CANCELED' : 'NEW' },
+      })),
+      cancelOrderByClientId: jest.fn(async () => {
+        canceled = true;
+        return { canceled: true };
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => {
+        if (failNewSl) {
+          throw new Error('Binance 503');
+        }
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '9802',
+          clientOrderId: req.clientOrderId,
+          stopPriceUsd: req.stopPriceUsd,
+          limitPriceUsd: '93032.50',
+          status: 'NEW',
+        };
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const exTrading = new TradingService(prisma, mockMarket, new EventEmitter2(), exAdapter);
+    jest.spyOn(exTrading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+    const countFail = await exTrading.ratchetTrailingStops(96000, 93500);
+    expect(countFail).toBe(0);
+    const afterFail = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
+    expect(new Decimal(afterFail.stopLoss!.toString()).toFixed(2)).toBe('90000.00');
+
+    failNewSl = false;
+    canceled = false;
+    const countOk = await exTrading.ratchetTrailingStops(96000, 93500);
+    expect(countOk).toBe(1);
+    const afterOk = await prisma.position.findUniqueOrThrow({ where: { id: pos!.id } });
+    expect(new Decimal(afterOk.stopLoss!.toString()).toFixed(2)).toBe('93500.00');
+    const tslRows = await prisma.exchangeOrder.findMany({
+      where: { positionId: pos!.id, role: 'TRAILING_SL', status: 'NEW' },
+    });
+    expect(tslRows).toHaveLength(1);
+    expect(tslRows[0].status).toBe('NEW');
+    exTrading.onModuleDestroy();
   });
 });

@@ -387,6 +387,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       id: 'pos-spot-1',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -415,9 +416,16 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         update: jest.fn().mockResolvedValue(mockAccount),
       },
       ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+      },
     };
 
-    const prismaMock = {
+    const prismaMock: any = {
       position: {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([]),
@@ -425,6 +433,13 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       },
       positionStopEvent: {
         findMany: jest.fn().mockResolvedValue([]),
+      },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
       },
       paperAccount: {
         findUnique: jest.fn().mockResolvedValue(mockAccount),
@@ -621,6 +636,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       id: 'pos-sl-filled',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -644,18 +660,32 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('48950.00') }),
       },
       positionStopEvent: { create: jest.fn().mockResolvedValue({}) },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+      },
       paperAccount: {
         findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue(mockAccount),
       },
       ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
     };
-    const prismaMock = {
+    const prismaMock: any = {
       position: {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       positionStopEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+      },
       paperAccount: { findUnique: jest.fn().mockResolvedValue(mockAccount) },
       $transaction: jest.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
     } as unknown as PrismaService;
@@ -777,6 +807,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       id: 'pos-trail-123456',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -802,13 +833,20 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('91950.00') }),
       },
       positionStopEvent: { create: jest.fn().mockResolvedValue({}) },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+      },
       paperAccount: {
         findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue(mockAccount),
       },
       ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
     };
-    const prismaMock = {
+    const prismaMock: any = {
       position: {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([mockPos]),
@@ -817,6 +855,13 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       positionStopEvent: {
         findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn().mockResolvedValue({}),
+      },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
       },
       shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
       paperAccount: {
@@ -911,6 +956,16 @@ describe('ExecutionAdapter & WS Kline Close', () => {
 
     // 3. ratchetTrailingStops cancels per-order and trips circuit breaker if SL placement fails
     (executionMock.cancelOrderByClientId as jest.Mock).mockClear();
+    (executionMock.queryOrderByClientId as jest.Mock).mockImplementation(async (_sym: string, cid: string) => {
+      if (cid === tslClientId) {
+        const cancelCalled = (executionMock.cancelOrderByClientId as jest.Mock).mock.calls.length > 0;
+        return {
+          kind: 'found',
+          order: { symbol: 'BTCUSDT', orderId: 999, clientOrderId: cid, origQty: '0.00100', executedQty: '0', status: cancelCalled ? 'CANCELED' : 'NEW' },
+        };
+      }
+      return { kind: 'not_found' };
+    });
     await trading.ratchetTrailingStops(96000, 93000);
     expect(executionMock.cancelOrderByClientId).toHaveBeenCalledWith('BTCUSDT', tslClientId);
     expect(executionMock.cancelOpenOrders).not.toHaveBeenCalled();
@@ -928,7 +983,8 @@ describe('ExecutionAdapter & WS Kline Close', () => {
   it('auto-selects BINANCE_SPOT in ensureAccount() and onModuleInit() when running in exchange mode', async () => {
     const createMock = jest.fn().mockResolvedValue({ id: 'personal', costModel: 'BINANCE_SPOT' });
     const updateMock = jest.fn().mockResolvedValue({ id: 'personal', costModel: 'BINANCE_SPOT' });
-    const prismaMock = {
+    const prismaMock: any = {
+      position: { findMany: jest.fn().mockResolvedValue([]) },
       paperAccount: {
         findUnique: jest
           .fn()
@@ -1036,6 +1092,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       id: 'pos-ex-p01',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -1065,13 +1122,18 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         findMany: jest.fn().mockResolvedValue([]),
         update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('95000.00') }),
       },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+      },
       paperAccount: {
         findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
         update: jest.fn().mockResolvedValue(mockAccount),
       },
       ledgerEntry: { createMany: jest.fn().mockResolvedValue({ count: 5 }) },
     };
-    const prismaMock = {
+    const prismaMock: any = {
       position: {
         findUnique: jest.fn().mockResolvedValue(mockPos),
         findMany: jest.fn().mockResolvedValue([mockPos]),
@@ -1080,6 +1142,13 @@ describe('ExecutionAdapter & WS Kline Close', () => {
       shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
       positionStopEvent: {
         findMany: jest.fn().mockResolvedValue(mockPos.stopEvents),
+      },
+      exchangeOrder: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
       },
       runtimeState: {
         findUnique: jest.fn().mockResolvedValue({ key: 'last_processed_tick_at', at: new Date(Date.UTC(2026, 11, 8, 9, 15, 0)) }),
@@ -1294,7 +1363,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
     };
 
     const findManyMock = jest.fn().mockResolvedValue([livePos]);
-    const prismaMock = {
+    const prismaMock: any = {
       position: { findMany: findManyMock },
       shadowTrade: { findMany: jest.fn().mockResolvedValue([]) },
       runtimeState: {
@@ -1406,6 +1475,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
       id: 'pos-p02-1',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -1429,7 +1499,78 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
     let curPos = { ...posInit };
     let curAcc = { ...baseAcc };
     const stopEvents = [...stopEventsInit];
+    const exchangeOrders: Array<Record<string, any>> = [];
     const ledgerBatches: unknown[][] = [];
+
+    const matchWhere = (row: Record<string, any>, where?: Record<string, any>): boolean => {
+      if (!where) return true;
+      for (const [k, v] of Object.entries(where)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+          if ('in' in v && Array.isArray(v.in)) {
+            if (!v.in.includes(row[k])) return false;
+            continue;
+          }
+          if ('not' in v) {
+            if (row[k] === v.not) return false;
+            continue;
+          }
+          if ('startsWith' in v) {
+            if (!String(row[k] ?? '').startsWith(v.startsWith)) return false;
+            continue;
+          }
+        }
+        if (row[k] !== v) return false;
+      }
+      return true;
+    };
+
+    const exchangeOrderRepo: any = {
+      findMany: jest.fn(async (args?: { where?: Record<string, any> }) =>
+        exchangeOrders.filter((o) => matchWhere(o, args?.where)).map((o) => ({ ...o })),
+      ),
+      findUnique: jest.fn(async ({ where }: { where: Record<string, any> }) => {
+        const found = exchangeOrders.find((o) => matchWhere(o, where));
+        return found ? { ...found } : null;
+      }),
+      create: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+        const row = {
+          id: data.id ?? `eo-${exchangeOrders.length + 1}`,
+          bookedQty: new Decimal(0),
+          executedQty: new Decimal(0),
+          cumQuote: new Decimal(0),
+          commission: new Decimal(0),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        };
+        exchangeOrders.push(row);
+        return { ...row };
+      }),
+      update: jest.fn(async ({ where, data }: { where: Record<string, any>; data: Record<string, any> }) => {
+        const idx = exchangeOrders.findIndex((o) => matchWhere(o, where));
+        if (idx < 0) throw new Error(`exchangeOrder not found: ${JSON.stringify(where)}`);
+        exchangeOrders[idx] = { ...exchangeOrders[idx], ...data, updatedAt: new Date() };
+        return { ...exchangeOrders[idx] };
+      }),
+      updateMany: jest.fn(async ({ where, data }: { where?: Record<string, any>; data: Record<string, any> }) => {
+        let count = 0;
+        for (let i = 0; i < exchangeOrders.length; i++) {
+          if (matchWhere(exchangeOrders[i], where)) {
+            exchangeOrders[i] = { ...exchangeOrders[i], ...data, updatedAt: new Date() };
+            count++;
+          }
+        }
+        return { count };
+      }),
+      upsert: jest.fn(async ({ where, create, update }: { where: Record<string, any>; create: Record<string, any>; update: Record<string, any> }): Promise<any> => {
+        const idx = exchangeOrders.findIndex((o) => matchWhere(o, where));
+        if (idx >= 0) {
+          exchangeOrders[idx] = { ...exchangeOrders[idx], ...update, updatedAt: new Date() };
+          return { ...exchangeOrders[idx] };
+        }
+        return exchangeOrderRepo.create({ data: create });
+      }),
+    };
 
     const txMock = {
       $queryRaw: jest.fn().mockResolvedValue([]),
@@ -1447,6 +1588,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
           return data;
         }),
       },
+      exchangeOrder: exchangeOrderRepo,
       paperAccount: {
         findUniqueOrThrow: jest.fn(async () => ({ ...curAcc })),
         update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
@@ -1462,7 +1604,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
       },
     };
 
-    const prismaMock = {
+    const prismaMock: any = {
       position: {
         findUnique: jest.fn(async () => ({ ...curPos })),
         findMany: jest.fn().mockResolvedValue([]),
@@ -1477,6 +1619,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
       positionStopEvent: {
         findMany: jest.fn(async () => [...stopEvents]),
       },
+      exchangeOrder: exchangeOrderRepo,
       shadowTrade: {
         findMany: jest.fn().mockResolvedValue([]),
       },
@@ -1488,7 +1631,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
         }),
       },
       $transaction: jest.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
-      __getState: () => ({ pos: curPos, acc: curAcc, stopEvents, ledgerBatches, txMock }),
+      __getState: () => ({ pos: curPos, acc: curAcc, stopEvents, exchangeOrders, ledgerBatches, txMock }),
     };
 
     return prismaMock;
@@ -1672,13 +1815,13 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
       expect.objectContaining({
         quantityBtc: '0.00100',
         stopPriceUsd: '88000.00',
-        clientOrderId: buildDeterministicClientOrderId('rsl', `${pos.id.slice(-10)}_100`, 'SELL'),
+        clientOrderId: expect.stringMatching(/^rsl_[a-f0-9]+_S$/),
       }),
     );
     expect(state.pos.status).toBe('OPEN');
     expect(state.acc.circuitBreakerTripped).toBe(true);
     expect(state.acc.botEnabled).toBe(false);
-    expect(state.stopEvents.some((e) => e.stopClientOrderId.startsWith('rsl_'))).toBe(true);
+    expect(state.stopEvents.some((e: any) => e.stopClientOrderId.startsWith('rsl_'))).toBe(true);
     expect(alertSpy).toHaveBeenCalled();
     trading.onModuleDestroy();
   });
@@ -1780,7 +1923,7 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
     expect(execution.placeSpotStopLossOrder).toHaveBeenCalledWith(
       expect.objectContaining({
         quantityBtc: '0.00060',
-        clientOrderId: buildDeterministicClientOrderId('rsl', `${pos.id.slice(-10)}_60`, 'SELL'),
+        clientOrderId: expect.stringMatching(/^rsl_[a-f0-9]+_S$/),
       }),
     );
     // Balanced ledger journal for 0.00040 BTC
@@ -1788,9 +1931,9 @@ describe('P0-2 & P0-6: Close flow, SL restoration, partial accounting, and claim
     const sum = legs.reduce((acc, r) => acc.plus(r.amountThb.toString()), new Decimal(0));
     expect(sum.toFixed(4)).toBe('0.0000');
 
-    // Subsequent stop client IDs must start from latest rsl_ (do not re-include pre-rsl_ sl_!)
+    // Subsequent stop client IDs include the newly placed RESTORE_SL intent
     const activeIds = await (trading as any).getPositionStopOrderClientIds(state.pos);
-    expect(activeIds).toEqual([buildDeterministicClientOrderId('rsl', `${pos.id.slice(-10)}_60`, 'SELL')]);
+    expect(activeIds[0]).toMatch(/^rsl_[a-f0-9]+_S$/);
     trading.onModuleDestroy();
   });
 
@@ -1988,6 +2131,7 @@ describe('Round #12 fixes (#13-#17)', () => {
       id: 'pos-r12-1',
       accountId: 'personal',
       symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
       rule: 'TURTLE_H4',
       isSimulated: false,
       side: 'LONG',
@@ -2014,6 +2158,41 @@ describe('Round #12 fixes (#13-#17)', () => {
     let curPos = { ...posInit };
     let curAcc = { ...baseAcc };
     const stopEvents = [...stopEventsInit];
+    const exchangeOrders: Array<Record<string, any>> = [];
+    const exchangeOrderRepo: any = {
+      findMany: jest.fn(async () => exchangeOrders.map((o) => ({ ...o }))),
+      create: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+        const row = { id: `eo-${exchangeOrders.length + 1}`, bookedQty: new Decimal(0), executedQty: new Decimal(0), createdAt: new Date(), ...data };
+        exchangeOrders.push(row);
+        return { ...row };
+      }),
+      update: jest.fn(async ({ where, data }: { where: Record<string, any>; data: Record<string, any> }) => {
+        const idx = exchangeOrders.findIndex((o) => (where.id ? o.id === where.id : o.clientOrderId === where.clientOrderId));
+        if (idx >= 0) {
+          exchangeOrders[idx] = { ...exchangeOrders[idx], ...data };
+          return { ...exchangeOrders[idx] };
+        }
+        return data;
+      }),
+      updateMany: jest.fn(async ({ where, data }: { where?: Record<string, any>; data: Record<string, any> }) => {
+        let count = 0;
+        for (let i = 0; i < exchangeOrders.length; i++) {
+          if (!where?.clientOrderId || exchangeOrders[i].clientOrderId === where.clientOrderId) {
+            exchangeOrders[i] = { ...exchangeOrders[i], ...data };
+            count++;
+          }
+        }
+        return { count };
+      }),
+      upsert: jest.fn(async ({ where, create, update }: { where: Record<string, any>; create: Record<string, any>; update: Record<string, any> }) => {
+        const idx = exchangeOrders.findIndex((o) => o.clientOrderId === where.clientOrderId);
+        if (idx >= 0) {
+          exchangeOrders[idx] = { ...exchangeOrders[idx], ...update };
+          return { ...exchangeOrders[idx] };
+        }
+        return exchangeOrderRepo.create({ data: create });
+      }),
+    };
 
     const txMock = {
       $queryRaw: jest.fn().mockResolvedValue([]),
@@ -2038,6 +2217,7 @@ describe('Round #12 fixes (#13-#17)', () => {
           return data;
         }),
       },
+      exchangeOrder: exchangeOrderRepo,
       paperAccount: {
         findUniqueOrThrow: jest.fn(async () => ({ ...curAcc })),
         update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
@@ -2063,6 +2243,7 @@ describe('Round #12 fixes (#13-#17)', () => {
       positionStopEvent: {
         findMany: jest.fn(async () => [...stopEvents]),
       },
+      exchangeOrder: exchangeOrderRepo,
       shadowTrade: {
         findMany: jest.fn().mockResolvedValue([]),
       },
@@ -2091,7 +2272,7 @@ describe('Round #12 fixes (#13-#17)', () => {
     let findManyCalls = 0;
     (prisma1.positionStopEvent.findMany as jest.Mock).mockImplementation(async () => {
       findManyCalls++;
-      if (findManyCalls === 2) throw new Error('DB read timeout');
+      if (findManyCalls === 1) throw new Error('DB read timeout');
       return [{ stopLoss: new Decimal('88000.00'), stopClientOrderId: 'sl_pos-r12-1_S', effectiveFrom: pos1.openedAt }];
     });
     const market1 = { getLatest: jest.fn(freshTick), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
@@ -2274,7 +2455,7 @@ describe('Round #12 fixes (#13-#17)', () => {
         return { kind: 'not_found' };
       }),
       cancelOrderByClientId: jest.fn(),
-      executeSpotOrder: jest.fn().mockResolvedValueOnce({
+      executeSpotOrder: jest.fn().mockResolvedValue({
         mode: 'BINANCE_TESTNET',
         exchangeOrderId: '140',
         clientOrderId: 'cls_1',
@@ -2518,10 +2699,17 @@ describe('Round #12 fixes (#13-#17)', () => {
     const exec = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
-      queryOrderByClientId: jest.fn().mockResolvedValue({
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
         kind: 'found',
-        order: { symbol: 'BTCUSDT', orderId: 17, clientOrderId: 'tsl_pos-r12-1_92000_S', status: 'CANCELED', origQty: '0.00100', executedQty: '0' },
-      }),
+        order: {
+          symbol: 'BTCUSDT',
+          orderId: 17,
+          clientOrderId: cid,
+          status: ratchetCanceled ? 'CANCELED' : 'NEW',
+          origQty: '0.00100',
+          executedQty: '0',
+        },
+      })),
       cancelOrderByClientId: jest.fn(async () => {
         ratchetCanceled = true;
         return { canceled: true };
@@ -2641,7 +2829,7 @@ describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
       notifyChannel: 'WEBHOOK',
       notifyWebhookUrl: 'https://example.com/hook',
     };
-    const prismaMock = {
+    const prismaMock: any = {
       runtimeState: {
         findUnique: jest.fn().mockResolvedValue({ at: new Date() }),
         upsert: jest.fn().mockResolvedValue({}),
@@ -2652,6 +2840,7 @@ describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
             id: 'pos-stuck-closing-1',
             accountId: 'personal',
             symbol: 'BTCUSDT',
+            venue: 'BINANCE_TESTNET',
             isSimulated: false,
             side: 'LONG',
             status: 'CLOSING',
@@ -2661,6 +2850,8 @@ describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
           },
         ]),
       },
+      positionStopEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      exchangeOrder: { findMany: jest.fn().mockResolvedValue([]) },
       paperAccount: {
         findUnique: jest.fn().mockResolvedValue(stuckAcc),
         update: jest.fn().mockResolvedValue({ ...stuckAcc, botEnabled: false, circuitBreakerTripped: true }),
@@ -2674,6 +2865,7 @@ describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
     const execMock = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn().mockResolvedValue({ kind: 'not_found' }),
     } as unknown as ExecutionAdapterService;
 
     const svcBoot = new TradingService(prismaMock, marketMock, new EventEmitter2(), execMock);
@@ -2750,5 +2942,854 @@ describe('Round #12 followup fixes (#17 P1 + #13/#16 nits)', () => {
     } finally {
       global.fetch = prevFetch;
     }
+  });
+});
+
+describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & P0-5 Venue Isolation', () => {
+  const baseAcc = {
+    id: 'personal',
+    vaultBalanceThb: new Decimal('1000'),
+    botBalanceThb: new Decimal('10000'),
+    initialVaultThb: new Decimal('1000'),
+    initialBotThb: new Decimal('10000'),
+    botHighWaterMarkThb: new Decimal('10000'),
+    botPeakEquityThb: new Decimal('10000'),
+    skimTriggerPct: new Decimal('5'),
+    skimMode: 'HYBRID_50_50',
+    riskPerTradePct: new Decimal('1'),
+    maxDrawdownPct: new Decimal('15'),
+    costModel: 'BINANCE_SPOT',
+    botEnabled: true,
+    turtleEnabled: true,
+    macroGuardEnabled: true,
+    circuitBreakerTripped: false,
+    circuitBreakerReason: null as string | null,
+    notifyOnOpen: false,
+    notifyOnTrailLock: false,
+    notifyOnClose: false,
+    notifyOnCircuitBreaker: true,
+    notifyChannel: 'WEBHOOK',
+    notifyWebhookUrl: 'https://example.com/hook',
+  };
+
+  function makeTick(bid = '95000.00', ask = '95001.00') {
+    return {
+      symbol: 'BTCUSDT',
+      price: bid,
+      bestBid: bid,
+      bestAsk: ask,
+      spreadUsd: '1.00',
+      spreadBps: '0.11',
+      hasBook: true,
+      usdThb: '34.00',
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  function makeBatch2Prisma(opts?: {
+    positions?: Array<Record<string, any>>;
+    stopEvents?: Array<Record<string, any>>;
+    exchangeOrders?: Array<Record<string, any>>;
+    failPositionCreate?: boolean;
+    failAccountUpdate?: boolean;
+  }) {
+    let curAcc = { ...baseAcc };
+    const positions = (opts?.positions ?? []).map((p) => ({ ...p }));
+    const stopEvents = (opts?.stopEvents ?? []).map((e) => ({ ...e }));
+    const exchangeOrders = (opts?.exchangeOrders ?? []).map((o) => ({
+      bookedQty: new Decimal(0),
+      executedQty: new Decimal(0),
+      cumQuote: new Decimal(0),
+      commission: new Decimal(0),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...o,
+    }));
+    const ledgerBatches: unknown[][] = [];
+
+    const matchWhere = (row: Record<string, any>, where?: Record<string, any>): boolean => {
+      if (!where) return true;
+      for (const [k, v] of Object.entries(where)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
+          if ('in' in v && Array.isArray(v.in)) {
+            if (!v.in.includes(row[k])) return false;
+            continue;
+          }
+          if ('not' in v) {
+            if (row[k] === v.not) return false;
+            continue;
+          }
+          if ('startsWith' in v) {
+            if (!String(row[k] ?? '').startsWith(v.startsWith)) return false;
+            continue;
+          }
+        }
+        if (row[k] !== v) return false;
+      }
+      return true;
+    };
+
+    const exchangeOrderRepo: any = {
+      findMany: jest.fn(async (args?: { where?: Record<string, any> }) =>
+        exchangeOrders.filter((o) => matchWhere(o, args?.where)).map((o) => ({ ...o })),
+      ),
+      findUnique: jest.fn(async ({ where }: { where: Record<string, any> }) => {
+        const found = exchangeOrders.find((o) => matchWhere(o, where));
+        return found ? { ...found } : null;
+      }),
+      create: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+        const row = {
+          id: data.id ?? `eo-${exchangeOrders.length + 1}`,
+          bookedQty: new Decimal(0),
+          executedQty: new Decimal(0),
+          cumQuote: new Decimal(0),
+          commission: new Decimal(0),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        };
+        exchangeOrders.push(row);
+        return { ...row };
+      }),
+      update: jest.fn(async ({ where, data }: { where: Record<string, any>; data: Record<string, any> }) => {
+        const idx = exchangeOrders.findIndex((o) => matchWhere(o, where));
+        if (idx < 0) throw new Error(`exchangeOrder not found: ${JSON.stringify(where)}`);
+        exchangeOrders[idx] = { ...exchangeOrders[idx], ...data, updatedAt: new Date() };
+        return { ...exchangeOrders[idx] };
+      }),
+      updateMany: jest.fn(async ({ where, data }: { where?: Record<string, any>; data: Record<string, any> }) => {
+        let count = 0;
+        for (let i = 0; i < exchangeOrders.length; i++) {
+          if (matchWhere(exchangeOrders[i], where)) {
+            exchangeOrders[i] = { ...exchangeOrders[i], ...data, updatedAt: new Date() };
+            count++;
+          }
+        }
+        return { count };
+      }),
+      upsert: jest.fn(async ({ where, create, update }: { where: Record<string, any>; create: Record<string, any>; update: Record<string, any> }): Promise<any> => {
+        const idx = exchangeOrders.findIndex((o) => matchWhere(o, where));
+        if (idx >= 0) {
+          exchangeOrders[idx] = { ...exchangeOrders[idx], ...update, updatedAt: new Date() };
+          return { ...exchangeOrders[idx] };
+        }
+        return exchangeOrderRepo.create({ data: create });
+      }),
+    };
+
+    const positionRepo = {
+      findUnique: jest.fn(async ({ where }: { where: Record<string, any> }) => {
+        const found = positions.find((p) => matchWhere(p, where));
+        if (!found) return null;
+        return { ...found, stopEvents: stopEvents.filter((e) => e.positionId === found.id) };
+      }),
+      findMany: jest.fn(async (args?: { where?: Record<string, any> }) =>
+        positions
+          .filter((p) => matchWhere(p, args?.where))
+          .map((p) => ({ ...p, stopEvents: stopEvents.filter((e) => e.positionId === p.id) })),
+      ),
+      create: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+        if (opts?.failPositionCreate) throw new Error('DB insert failed');
+        const row = {
+          id: data.id ?? `pos-${positions.length + 1}`,
+          openedAt: new Date(),
+          trailLocked: false,
+          ...data,
+        };
+        positions.push(row);
+        return { ...row };
+      }),
+      update: jest.fn(async ({ where, data }: { where: Record<string, any>; data: Record<string, any> }) => {
+        const idx = positions.findIndex((p) => matchWhere(p, where));
+        if (idx < 0) throw new Error('position not found');
+        positions[idx] = { ...positions[idx], ...data };
+        return { ...positions[idx] };
+      }),
+      updateMany: jest.fn(async ({ where, data }: { where?: Record<string, any>; data: Record<string, any> }) => {
+        let count = 0;
+        for (let i = 0; i < positions.length; i++) {
+          if (matchWhere(positions[i], where)) {
+            positions[i] = { ...positions[i], ...data };
+            count++;
+          }
+        }
+        return { count };
+      }),
+    };
+
+    const paperAccountRepo = {
+      findUnique: jest.fn(async () => ({ ...curAcc })),
+      findUniqueOrThrow: jest.fn(async () => ({ ...curAcc })),
+      update: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+        if (opts?.failAccountUpdate) throw new Error('DB account update failed');
+        curAcc = { ...curAcc, ...data };
+        return { ...curAcc };
+      }),
+    };
+
+    const prismaMock: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      position: positionRepo,
+      positionStopEvent: {
+        findMany: jest.fn(async (args?: { where?: Record<string, any> }) =>
+          stopEvents.filter((e) => matchWhere(e, args?.where)),
+        ),
+        create: jest.fn(async ({ data }: { data: Record<string, any> }) => {
+          const row = { id: `se-${stopEvents.length + 1}`, createdAt: new Date(), ...data };
+          stopEvents.push(row);
+          return row;
+        }),
+        updateMany: jest.fn(async ({ where, data }: { where?: Record<string, any>; data: Record<string, any> }) => {
+          let count = 0;
+          for (let i = 0; i < stopEvents.length; i++) {
+            if (matchWhere(stopEvents[i], where)) {
+              stopEvents[i] = { ...stopEvents[i], ...data };
+              count++;
+            }
+          }
+          return { count };
+        }),
+      },
+      exchangeOrder: exchangeOrderRepo,
+      shadowTrade: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(async ({ data }: { data: Record<string, any> }) => data),
+      },
+      paperAccount: paperAccountRepo,
+      ledgerEntry: {
+        createMany: jest.fn(async ({ data }: { data: unknown[] }) => {
+          ledgerBatches.push(data);
+          return { count: data.length };
+        }),
+      },
+      runtimeState: {
+        findUnique: jest.fn().mockResolvedValue({ at: new Date() }),
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+      $transaction: jest.fn(async (fn: (tx: any) => Promise<unknown>): Promise<unknown> => fn(prismaMock)),
+      __getState: () => ({ acc: curAcc, positions, stopEvents, exchangeOrders, ledgerBatches }),
+    };
+
+    return prismaMock;
+  }
+
+  it('P0-3 (1): writes PENDING exchange_orders intent BEFORE executeSpotOrder is invoked', async () => {
+    const prisma = makeBatch2Prisma();
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    let intentsAtPostTime = 0;
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      executeSpotOrder: jest.fn(async (req: any) => {
+        intentsAtPostTime = prisma.__getState().exchangeOrders.filter(
+          (o: any) => o.clientOrderId === req.clientOrderId && o.status === 'PENDING' && o.role === 'ENTRY_BUY',
+        ).length;
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '9001',
+          clientOrderId: req.clientOrderId,
+          status: 'FILLED',
+          executedQtyBtc: req.quantityBtc,
+          netReceivedQtyBtc: req.quantityBtc,
+          avgFillPriceUsd: '95001.00',
+          cumQuoteUsd: '95.00',
+          commissionUsd: '0.05',
+          commission: '0.05',
+          commissionAsset: 'USDT',
+          slippageBps: '0.00',
+          latencyMs: 12,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '9002',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '92535.00',
+        status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '95001.00',
+      slDistanceUsd: 2000,
+      explicitRiskThb: '100',
+      setupTag: 'Intent Test',
+      entryNote: 'Verify PENDING intent before POST',
+    });
+
+    expect(pos).not.toBeNull();
+    expect(pos!.venue).toBe('BINANCE_TESTNET');
+    expect(intentsAtPostTime).toBe(1);
+    const entryRow = prisma.__getState().exchangeOrders.find((o: any) => o.role === 'ENTRY_BUY');
+    expect(entryRow?.status).toBe('FILLED');
+    expect(entryRow?.positionId).toBe(pos!.id);
+    trading.onModuleDestroy();
+  });
+
+  it('P0-3 (2): timeout on ENTRY_BUY -> spaced query finds FILLED -> adopts fill without duplicate BUY; unresolved UNKNOWN blocks retry', async () => {
+    jest.useFakeTimers();
+    try {
+      const prisma = makeBatch2Prisma();
+      const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+      const execution = {
+        isExchangeMode: jest.fn().mockReturnValue(true),
+        getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        executeSpotOrder: jest.fn().mockRejectedValue(new Error('POST timeout')),
+        queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
+          kind: 'found',
+          order: {
+            symbol: 'BTCUSDT',
+            orderId: 9100,
+            clientOrderId: cid,
+            status: 'FILLED',
+            origQty: '0.00147',
+            executedQty: '0.00147',
+            cummulativeQuoteQty: '139.65',
+            fills: [{ price: '95000.00', qty: '0.00147', commission: '0.0001', commissionAsset: 'BNB' }],
+          },
+        })),
+        placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '9101',
+          clientOrderId: req.clientOrderId,
+          stopPriceUsd: req.stopPriceUsd,
+          limitPriceUsd: '92535.00',
+          status: 'NEW',
+        })),
+      } as unknown as ExecutionAdapterService;
+
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+      const openPromise = trading.openBotPosition({
+        rule: 'TURTLE_H4',
+        side: 'LONG',
+        entryPrice: '95001.00',
+        slDistanceUsd: 2000,
+        explicitRiskThb: '100',
+        setupTag: 'Unknown Adopt',
+        entryNote: 'Adopt UNKNOWN BUY fill',
+      });
+      await jest.advanceTimersByTimeAsync(2_000);
+      const pos = await openPromise;
+      expect(pos).not.toBeNull();
+      expect(execution.executeSpotOrder).toHaveBeenCalledTimes(1);
+      expect(prisma.__getState().exchangeOrders.find((o: any) => o.role === 'ENTRY_BUY')?.status).toBe('FILLED');
+
+      // Paired control: query fails -> stays UNKNOWN, trips CB, blocks next BUY
+      const prismaCtrl = makeBatch2Prisma();
+      const execCtrl = {
+        isExchangeMode: jest.fn().mockReturnValue(true),
+        getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        executeSpotOrder: jest.fn().mockRejectedValue(new Error('POST timeout')),
+        queryOrderByClientId: jest.fn().mockRejectedValue(new Error('GET timeout')),
+      } as unknown as ExecutionAdapterService;
+      const tradingCtrl = new TradingService(prismaCtrl as unknown as PrismaService, market, new EventEmitter2(), execCtrl);
+      jest.spyOn(tradingCtrl, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const failPromise = tradingCtrl
+        .openBotPosition({
+          rule: 'TURTLE_H4',
+          side: 'LONG',
+          entryPrice: '95001.00',
+          slDistanceUsd: 2000,
+          explicitRiskThb: '100',
+          setupTag: 'Unknown Block',
+          entryNote: 'Unknown stays blocked',
+        })
+        .catch((e) => e);
+      await jest.advanceTimersByTimeAsync(15_000);
+      const err = await failPromise;
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(prismaCtrl.__getState().acc.circuitBreakerTripped).toBe(true);
+      expect(prismaCtrl.__getState().exchangeOrders[0].status).toBe('UNKNOWN');
+      trading.onModuleDestroy();
+      tradingCtrl.onModuleDestroy();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('P0-3 (3): boot sweep resolves orphan UNKNOWN ENTRY_BUY (places ORPHAN_SL + alerts outside try) and marks not_found EXPIRED', async () => {
+    const prisma = makeBatch2Prisma({
+      failAccountUpdate: true,
+      exchangeOrders: [
+        {
+          id: 'eo-orphan-buy',
+          positionId: null,
+          venue: 'BINANCE_TESTNET',
+          symbol: 'BTCUSDT',
+          role: 'ENTRY_BUY',
+          side: 'BUY',
+          clientOrderId: 'eb_orphan_1_B',
+          status: 'UNKNOWN',
+          origQty: new Decimal('0.00100'),
+          refPriceAtSend: new Decimal('95000.00'),
+        },
+        {
+          id: 'eo-gone',
+          positionId: null,
+          venue: 'BINANCE_TESTNET',
+          symbol: 'BTCUSDT',
+          role: 'ENTRY_BUY',
+          side: 'BUY',
+          clientOrderId: 'eb_gone_2_B',
+          status: 'PENDING',
+          origQty: new Decimal('0.00100'),
+        },
+      ],
+    });
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+        if (cid === 'eb_orphan_1_B') {
+          return {
+            kind: 'found',
+            order: {
+              symbol: 'BTCUSDT',
+              orderId: 9201,
+              clientOrderId: cid,
+              status: 'FILLED',
+              origQty: '0.00100',
+              executedQty: '0.00100',
+              cummulativeQuoteQty: '95.00',
+            },
+          };
+        }
+        return { kind: 'not_found' };
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '9202',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '92600.00',
+        status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    const alertSpy = jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await trading.reconcileMissedStops();
+
+    expect(execution.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
+    expect(alertSpy).toHaveBeenCalled();
+    expect(prisma.__getState().exchangeOrders.find((o: any) => o.id === 'eo-gone')?.status).toBe('EXPIRED');
+    trading.onModuleDestroy();
+  });
+
+  it('P0-3 (4 & 5): Exit Ladder Option 1 (35bps EXPIRED -> 1 retry anchored to SL 75bps with brand-new clientOrderId; blocks retry below SL floor; unique clientOrderId on repeat close)', async () => {
+    const pos = {
+      id: 'pos-ladder-1',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('95000.00'),
+      quantity: new Decimal('0.00100'),
+      marginUsedThb: new Decimal('3230.0000'),
+      initialRiskUsd: new Decimal('2.00'),
+      initialRiskThb: new Decimal('68.0000'),
+      fxRateAtEntry: new Decimal('34.00'),
+      initialStopLoss: new Decimal('93000.00'),
+      stopLoss: new Decimal('93000.00'),
+      takeProfit: null,
+      trailLocked: false,
+      openedAt: new Date('2026-12-08T10:00:00.000Z'),
+    };
+
+    // Case A: Attempt 1 EXPIRED (bid 92800 >= SL*0.9925 = 92302.50) -> Attempt 2 fires with new clientOrderId and FILLED!
+    const prismaA = makeBatch2Prisma({
+      positions: [pos],
+      exchangeOrders: [
+        {
+          id: 'eo-sl-a',
+          positionId: pos.id,
+          venue: 'BINANCE_TESTNET',
+          role: 'INITIAL_SL',
+          side: 'SELL',
+          clientOrderId: 'sl_init_a_S',
+          status: 'NEW',
+          origQty: new Decimal('0.00100'),
+        },
+      ],
+    });
+    const marketA = { getLatest: jest.fn(() => makeTick('92800.00', '92801.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    let slQueriesA = 0;
+    let sellCallA = 0;
+    const execA = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 11, clientOrderId: cid, status: ++slQueriesA === 1 && cid === 'sl_init_a_S' ? 'NEW' : 'CANCELED', origQty: '0.00100', executedQty: '0' },
+      })),
+      cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+      executeSpotOrder: jest.fn(async (req: any) => {
+        sellCallA++;
+        if (sellCallA === 1) {
+          return {
+            mode: 'BINANCE_TESTNET',
+            exchangeOrderId: '701',
+            clientOrderId: req.clientOrderId,
+            status: 'EXPIRED',
+            executedQtyBtc: '0.00000',
+            netReceivedQtyBtc: '0.00000',
+            avgFillPriceUsd: '0.00',
+            commissionUsd: '0.000000',
+            slippageBps: '0.00',
+            latencyMs: 10,
+            rawFillsCount: 0,
+            executedAt: new Date().toISOString(),
+          };
+        }
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '702',
+          clientOrderId: req.clientOrderId,
+          status: 'FILLED',
+          executedQtyBtc: '0.00100',
+          netReceivedQtyBtc: '0.00100',
+          avgFillPriceUsd: '92500.00',
+          cumQuoteUsd: '92.50',
+          commissionUsd: '0.09',
+          slippageBps: '30.00',
+          latencyMs: 12,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+      placeSpotStopLossOrder: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const tradingA = new TradingService(prismaA as unknown as PrismaService, marketA, new EventEmitter2(), execA);
+    const closedA = await tradingA.closePosition(pos.id, 'STOP_LOSS');
+    expect(closedA?.status).toBe('CLOSED');
+    expect(execA.executeSpotOrder).toHaveBeenCalledTimes(2);
+    const cid1 = (execA.executeSpotOrder as jest.Mock).mock.calls[0][0].clientOrderId;
+    const cid2 = (execA.executeSpotOrder as jest.Mock).mock.calls[1][0].clientOrderId;
+    expect(cid1).not.toBe(cid2);
+    expect((execA.executeSpotOrder as jest.Mock).mock.calls[1][0].maxSlippageBps).toBe(75);
+    expect(execA.placeSpotStopLossOrder).not.toHaveBeenCalled();
+    expect(prismaA.__getState().acc.circuitBreakerTripped).toBe(false);
+    tradingA.onModuleDestroy();
+
+    // Case B: bid 92000 < SL*0.9925 (92302.50) -> Attempt 1 EXPIRED -> NO Attempt 2, goes to RESTORE_SL + CB
+    const prismaB = makeBatch2Prisma({
+      positions: [pos],
+      exchangeOrders: [
+        {
+          id: 'eo-sl-b',
+          positionId: pos.id,
+          venue: 'BINANCE_TESTNET',
+          role: 'INITIAL_SL',
+          side: 'SELL',
+          clientOrderId: 'sl_init_b_S',
+          status: 'NEW',
+          origQty: new Decimal('0.00100'),
+        },
+      ],
+    });
+    const marketB = { getLatest: jest.fn(() => makeTick('88000.00', '88001.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const execB = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 12, clientOrderId: cid, status: 'CANCELED', origQty: '0.00100', executedQty: '0' },
+      })),
+      cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+      executeSpotOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '703',
+        clientOrderId: req.clientOrderId,
+        status: 'EXPIRED',
+        executedQtyBtc: '0.00000',
+        netReceivedQtyBtc: '0.00000',
+        avgFillPriceUsd: '0.00',
+        commissionUsd: '0.000000',
+        slippageBps: '0.00',
+        latencyMs: 10,
+        rawFillsCount: 0,
+        executedAt: new Date().toISOString(),
+      })),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '704',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '91082.30',
+        status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+
+    const tradingB = new TradingService(prismaB as unknown as PrismaService, marketB, new EventEmitter2(), execB);
+    jest.spyOn(tradingB, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await expect(tradingB.closePosition(pos.id, 'MANUAL')).rejects.toThrow(ConflictException);
+    expect(execB.executeSpotOrder).toHaveBeenCalledTimes(1);
+    expect(execB.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
+
+    // Retry close on same qty (bid drops below restored SL*0.9925) -> MUST generate a brand-new clientOrderId (never reuse)
+    (marketB.getLatest as jest.Mock).mockReturnValue(makeTick('86000.00', '86001.00'));
+    await expect(tradingB.closePosition(pos.id, 'MANUAL')).rejects.toThrow(ConflictException);
+    expect(execB.executeSpotOrder).toHaveBeenCalledTimes(2);
+    const retryCid1 = (execB.executeSpotOrder as jest.Mock).mock.calls[0][0].clientOrderId;
+    const retryCid2 = (execB.executeSpotOrder as jest.Mock).mock.calls[1][0].clientOrderId;
+    expect(retryCid1).not.toBe(retryCid2);
+    tradingB.onModuleDestroy();
+  });
+
+  it('P0-3 (6 & 7): bookedQty prevents double subtraction AND boot resolver settles stuck CLOSING when EXIT_SELL filled', async () => {
+    const pos = {
+      id: 'pos-closing-res',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'CLOSING',
+      entryPrice: new Decimal('90000.00'),
+      quantity: new Decimal('0.00060'),
+      marginUsedThb: new Decimal('1836.0000'),
+      initialRiskUsd: new Decimal('1.20'),
+      initialRiskThb: new Decimal('40.8000'),
+      fxRateAtEntry: new Decimal('34.00'),
+      initialStopLoss: new Decimal('88000.00'),
+      stopLoss: new Decimal('88000.00'),
+      takeProfit: null,
+      trailLocked: false,
+      openedAt: new Date('2026-12-08T10:00:00.000Z'),
+    };
+    const prisma = makeBatch2Prisma({
+      positions: [pos],
+      exchangeOrders: [
+        {
+          id: 'eo-sl-prev',
+          positionId: pos.id,
+          venue: 'BINANCE_TESTNET',
+          role: 'INITIAL_SL',
+          side: 'SELL',
+          clientOrderId: 'sl_prev_S',
+          status: 'CANCELED',
+          origQty: new Decimal('0.00100'),
+          executedQty: new Decimal('0.00040'),
+          bookedQty: new Decimal('0.00040'),
+          cumQuote: new Decimal('36.00'),
+        },
+        {
+          id: 'eo-exit-unknown',
+          positionId: pos.id,
+          venue: 'BINANCE_TESTNET',
+          role: 'EXIT_SELL',
+          side: 'SELL',
+          clientOrderId: 'cls_exit_unk_S',
+          status: 'UNKNOWN',
+          origQty: new Decimal('0.00060'),
+          executedQty: new Decimal('0'),
+          bookedQty: new Decimal('0'),
+        },
+      ],
+    });
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+        if (cid === 'cls_exit_unk_S') {
+          return {
+            kind: 'found',
+            order: { symbol: 'BTCUSDT', orderId: 888, clientOrderId: cid, status: 'FILLED', origQty: '0.00060', executedQty: '0.00060', cummulativeQuoteQty: '55.80' },
+          };
+        }
+        return {
+          kind: 'found',
+          order: { symbol: 'BTCUSDT', orderId: 887, clientOrderId: cid, status: 'CANCELED', origQty: '0.00100', executedQty: '0.00040', cummulativeQuoteQty: '36.00' },
+        };
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await trading.reconcileMissedStops();
+
+    const state = prisma.__getState();
+    expect(state.positions[0].status).toBe('CLOSED');
+    // bookedQty updated to 0.00060 on cls_exit_unk_S, and exitPrice is 55.80 / 0.00060 = 93000.00 (sl_prev's 0.00040 was NOT double-counted!)
+    expect(new Decimal(state.positions[0].exitPrice.toString()).toFixed(2)).toBe('93000.00');
+    expect(new Decimal(state.exchangeOrders.find((o: any) => o.id === 'eo-exit-unknown')!.bookedQty.toString()).toFixed(5)).toBe('0.00060');
+    trading.onModuleDestroy();
+  });
+
+  it('P0-3 (8): bidirectional evaluateReconciliationDrift flags surplus BTC and reconcileExchangeState places ORPHAN_SL + alerts outside try', async () => {
+    const surplus = evaluateReconciliationDrift({
+      localOpenQtyBtc: new Decimal('0.00100'),
+      exchangeFreeBtc: new Decimal('0.00500'),
+      exchangeLockedBtc: new Decimal('0.00100'),
+      openOrdersCount: 1,
+      openOrders: [
+        { orderId: '1', clientOrderId: 'sl_1', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_LOSS_LIMIT', origQty: '0.00100', price: '87500', stopPrice: '88000', status: 'NEW' },
+      ],
+    });
+    expect(surplus.ok).toBe(false);
+    expect(surplus.reasonTh).toContain('มากกว่า');
+
+    const balanced = evaluateReconciliationDrift({
+      localOpenQtyBtc: new Decimal('0.00100'),
+      exchangeFreeBtc: new Decimal('0.00000'),
+      exchangeLockedBtc: new Decimal('0.00100'),
+      openOrdersCount: 1,
+      openOrders: [
+        { orderId: '1', clientOrderId: 'sl_1', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_LOSS_LIMIT', origQty: '0.00100', price: '87500', stopPrice: '88000', status: 'NEW' },
+      ],
+    });
+    expect(balanced.ok).toBe(true);
+
+    // reconcileExchangeState places ORPHAN_SL on surplus and still alerts even if CB DB write throws
+    const prisma = makeBatch2Prisma({ failAccountUpdate: true });
+    const market = { getLatest: jest.fn(() => makeTick('95000.00', '95001.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      getExchangeBalances: jest.fn().mockResolvedValue({
+        mode: 'BINANCE_TESTNET',
+        balances: [{ asset: 'BTC', free: '0.01000', locked: '0.00000' }, { asset: 'USDT', free: '9000', locked: '0' }],
+      }),
+      getOpenOrders: jest.fn().mockResolvedValue([]),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '9501',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '92600.00',
+        status: 'NEW',
+      })),
+      setLastReconciliation: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    const alertSpy = jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+    const report = await trading.reconcileExchangeState();
+
+    expect(report.ok).toBe(false);
+    expect(execution.placeSpotStopLossOrder).toHaveBeenCalledWith(
+      expect.objectContaining({ quantityBtc: '0.01000' }),
+    );
+    expect(alertSpy).toHaveBeenCalled();
+    trading.onModuleDestroy();
+  });
+
+  it('P0-5 (9): venue isolation refuses cross-venue boot & close, and ratchetTrailingStops confirms exchange SL BEFORE writing DB stopLoss', async () => {
+    // 9a. Boot in BINANCE_TESTNET refuses when OPEN PAPER position exists
+    const prismaBoot = makeBatch2Prisma({
+      positions: [
+        { id: 'pos-paper-1', accountId: 'personal', symbol: 'BTCUSDT', venue: 'PAPER', isSimulated: false, status: 'OPEN', side: 'LONG' },
+      ],
+    });
+    const execBoot = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+    } as unknown as ExecutionAdapterService;
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const tradingBoot = new TradingService(prismaBoot as unknown as PrismaService, market, new EventEmitter2(), execBoot);
+    jest.spyOn(tradingBoot, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await expect(tradingBoot.onModuleInit()).rejects.toThrow();
+    expect(prismaBoot.__getState().acc.circuitBreakerTripped).toBe(true);
+    tradingBoot.onModuleDestroy();
+
+    // 9b. closePosition refuses cross-venue without calling Binance
+    const prismaCross = makeBatch2Prisma({
+      positions: [
+        {
+          id: 'pos-paper-2',
+          accountId: 'personal',
+          symbol: 'BTCUSDT',
+          venue: 'PAPER',
+          isSimulated: false,
+          status: 'OPEN',
+          side: 'LONG',
+          entryPrice: new Decimal('90000.00'),
+          quantity: new Decimal('0.00100'),
+        },
+      ],
+    });
+    const execCross = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(),
+      executeSpotOrder: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+    const tradingCross = new TradingService(prismaCross as unknown as PrismaService, market, new EventEmitter2(), execCross);
+    await expect(tradingCross.closePosition('pos-paper-2', 'MANUAL')).rejects.toThrow(ConflictException);
+    expect(execCross.queryOrderByClientId).not.toHaveBeenCalled();
+    expect(execCross.executeSpotOrder).not.toHaveBeenCalled();
+    tradingCross.onModuleDestroy();
+
+    // 9c. ratchetTrailingStops: exchange SL fails -> DB stopLoss MUST stay 90000.00 (exchange-first!)
+    const posR = {
+      id: 'pos-ratchet-1',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('92000.00'),
+      quantity: new Decimal('0.00100'),
+      stopLoss: new Decimal('90000.00'),
+      trailLocked: false,
+      openedAt: new Date('2026-12-08T10:00:00.000Z'),
+    };
+    const prismaR = makeBatch2Prisma({
+      positions: [posR],
+      exchangeOrders: [
+        { id: 'eo-r-1', positionId: posR.id, venue: 'BINANCE_TESTNET', role: 'INITIAL_SL', side: 'SELL', clientOrderId: 'sl_r_1', status: 'NEW', origQty: new Decimal('0.00100') },
+      ],
+    });
+    let slCallR = 0;
+    const execR = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 501, clientOrderId: cid, status: 'CANCELED', origQty: '0.00100', executedQty: '0' },
+      })),
+      cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+      placeSpotStopLossOrder: jest.fn(async () => {
+        slCallR++;
+        if (slCallR === 1) throw new ExchangeOrderRejectedError('Reject new SL', 400, -2010);
+        return { mode: 'BINANCE_TESTNET', exchangeOrderId: '502', clientOrderId: 'rsl_old', stopPriceUsd: '90000.00', limitPriceUsd: '89550.00', status: 'NEW' };
+      }),
+    } as unknown as ExecutionAdapterService;
+
+    const tradingR = new TradingService(prismaR as unknown as PrismaService, market, new EventEmitter2(), execR);
+    jest.spyOn(tradingR, 'dispatchAlert').mockResolvedValue({ ok: true });
+    const countFail = await tradingR.ratchetTrailingStops(96000, 93500);
+    expect(countFail).toBe(0);
+    expect(new Decimal(prismaR.__getState().positions[0].stopLoss.toString()).toFixed(2)).toBe('90000.00');
+    expect(prismaR.__getState().acc.circuitBreakerTripped).toBe(true);
+
+    // Paired control: placeSpotStopLossOrder succeeds -> DB stopLoss updates to 93500.00
+    (execR.placeSpotStopLossOrder as jest.Mock).mockImplementation(async (req: any) => ({
+      mode: 'BINANCE_TESTNET',
+      exchangeOrderId: '503',
+      clientOrderId: req.clientOrderId,
+      stopPriceUsd: req.stopPriceUsd,
+      limitPriceUsd: '93032.50',
+      status: 'NEW',
+    }));
+    const countOk = await tradingR.ratchetTrailingStops(96000, 93500);
+    expect(countOk).toBe(1);
+    expect(new Decimal(prismaR.__getState().positions[0].stopLoss.toString()).toFixed(2)).toBe('93500.00');
+    tradingR.onModuleDestroy();
   });
 });

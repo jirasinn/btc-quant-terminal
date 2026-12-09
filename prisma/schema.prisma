@@ -76,6 +76,32 @@ enum LedgerEntryType {
   RESET
 }
 
+enum ExecutionVenue {
+  PAPER
+  BINANCE_TESTNET
+  BINANCE_LIVE
+}
+
+enum ExchangeOrderRole {
+  ENTRY_BUY
+  INITIAL_SL
+  TRAILING_SL
+  EXIT_SELL
+  RESTORE_SL
+  ORPHAN_SL
+}
+
+enum ExchangeOrderStatus {
+  PENDING
+  NEW
+  PARTIALLY_FILLED
+  FILLED
+  CANCELED
+  EXPIRED
+  REJECTED
+  UNKNOWN
+}
+
 model PaperAccount {
   id                     String        @id @default("personal")
   vaultBalanceThb        Decimal       @default(1000) @map("vault_balance_thb") @db.Decimal(18, 4)
@@ -119,6 +145,7 @@ model Position {
   id               String         @id @default(cuid())
   accountId        String         @default("personal") @map("account_id")
   symbol           String         @default("BTCUSDT")
+  venue            ExecutionVenue @default(PAPER)
   rule             StrategyRule   @default(MANUAL)
   isSimulated      Boolean        @default(false) @map("is_simulated")
   side             Side
@@ -153,10 +180,43 @@ model Position {
 
   account          PaperAccount        @relation(fields: [accountId], references: [id], onDelete: Cascade)
   stopEvents       PositionStopEvent[]
+  exchangeOrders   ExchangeOrder[]
 
   @@index([status, symbol])
+  @@index([venue, status])
   @@index([accountId, closedAt(sort: Desc)])
   @@map("positions")
+}
+
+model ExchangeOrder {
+  id              String              @id @default(cuid())
+  positionId      String?             @map("position_id")
+  venue           ExecutionVenue
+  symbol          String              @default("BTCUSDT")
+  role            ExchangeOrderRole
+  side            String
+  clientOrderId   String              @unique @map("client_order_id")
+  exchangeOrderId String?             @map("exchange_order_id")
+  status          ExchangeOrderStatus @default(PENDING)
+  origQty         Decimal             @map("orig_qty") @db.Decimal(18, 8)
+  executedQty     Decimal             @default(0) @map("executed_qty") @db.Decimal(18, 8)
+  bookedQty       Decimal             @default(0) @map("booked_qty") @db.Decimal(18, 8)
+  cumQuote        Decimal             @default(0) @map("cum_quote") @db.Decimal(18, 8)
+  commission      Decimal             @default(0) @map("commission") @db.Decimal(18, 8)
+  commissionAsset String?             @map("commission_asset")
+  requestedLimit  Decimal?            @map("requested_limit") @db.Decimal(18, 8)
+  refPriceAtSend  Decimal?            @map("ref_price_at_send") @db.Decimal(18, 8)
+  quoteAgeMs      Int?                @map("quote_age_ms")
+  latencyMs       Int?                @map("latency_ms")
+  rejectReason    String?             @map("reject_reason")
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
+
+  position        Position?           @relation(fields: [positionId], references: [id], onDelete: SetNull)
+
+  @@index([positionId, role])
+  @@index([venue, status])
+  @@map("exchange_orders")
 }
 
 model PositionStopEvent {

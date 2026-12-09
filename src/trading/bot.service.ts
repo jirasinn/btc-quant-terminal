@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   OnModuleDestroy,
@@ -19,7 +20,6 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { SimulateSignalDto } from './dto/trading.dto';
-import { buildDeterministicClientOrderId } from './execution.adapter';
 import {
   computeD1MacroRegime,
   computeTurtleH4Snapshot,
@@ -383,11 +383,6 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
     const signalPriceUsd =
       this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;
-    const clientOrderId = buildDeterministicClientOrderId(
-      'btc',
-      `${tf}-${barTime}`,
-      signal === 'LONG' ? 'BUY' : 'SELL',
-    );
     const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));
     const tfTag = tf === '1h' ? '1H Fast' : '4H Steady';
 
@@ -399,7 +394,6 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         side: signal,
         entryPrice,
         signalPriceUsd,
-        clientOrderId,
         slDistanceUsd: slDist,
         tpDistanceUsd: null,
         setupTag: `Turtle ${tfTag} · Donchian 20/10`,
@@ -410,11 +404,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         },
       });
     } catch (err) {
-      await this.redis.releaseKey(claimKey);
+      if (!(err instanceof ConflictException)) {
+        await this.redis.releaseKey(claimKey);
+      }
       this.pushLog(
         'TURTLE_H4',
         'WARN',
-        `เปิดไม้ ${signal} ไม่สำเร็จ (${err instanceof Error ? err.message : String(err)}) — คืนสิทธิ์แท่งเทียนแล้ว`,
+        `เปิดไม้ ${signal} ไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`,
         `Failed to open ${signal}: ${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
