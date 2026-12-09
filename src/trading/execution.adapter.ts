@@ -178,6 +178,15 @@ export function buildUniqueIntentClientOrderId(prefix: string, side: 'BUY' | 'SE
   return `${cleanPrefix}_${token}_${sideCode}`.slice(0, 36);
 }
 
+/** Returns true if an open exchange order is a protective stop (SL / TSL / RSL / OSL) that must NOT be canceled by /kill. */
+export function isProtectiveOrder(o: OpenExchangeOrder): boolean {
+  const cid = (o.clientOrderId || '').trim();
+  if (/^(sl_|tsl_|rsl_|osl_)/.test(cid)) return true;
+  const side = (o.side || '').toUpperCase();
+  const type = (o.type || '').toUpperCase();
+  return side === 'SELL' && (type === 'STOP_LOSS' || type === 'STOP_LOSS_LIMIT');
+}
+
 /** Signs a Binance REST query string using HMAC-SHA256 hex digest. */
 export function signBinanceQuery(queryString: string, apiSecret: string): string {
   return createHmac('sha256', apiSecret).update(queryString).digest('hex');
@@ -899,6 +908,38 @@ export class ExecutionAdapterService {
       stopPrice: o.stopPrice ?? '0',
       status: o.status,
     }));
+  }
+
+  async getRestBookTicker(
+    symbol = 'BTCUSDT',
+  ): Promise<{ bidPrice: string; askPrice: string; price: string }> {
+    const { baseUrl } = this.assertExchangeReady();
+    const qs = new URLSearchParams({ symbol: symbol.toUpperCase() });
+    const res = await fetch(`${baseUrl}/api/v3/ticker/bookTicker?${qs.toString()}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { json: payload, rawText } = await this.safeReadJson<{
+      bidPrice?: string;
+      askPrice?: string;
+      code?: number;
+      msg?: string;
+    }>(res);
+    if (!res.ok || !payload) {
+      throw new BadRequestException(
+        `Binance bookTicker error (${res.status}): ${payload?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
+      );
+    }
+    const bid = new Decimal(payload.bidPrice || '0');
+    const ask = new Decimal(payload.askPrice || '0');
+    if (!bid.isFinite() || bid.lte(0) || !ask.isFinite() || ask.lte(0)) {
+      throw new BadRequestException('Binance bookTicker returned invalid bid/ask prices');
+    }
+    return {
+      bidPrice: bid.toFixed(2),
+      askPrice: ask.toFixed(2),
+      price: bid.toFixed(2),
+    };
   }
 
   async cancelOpenOrders(symbol = 'BTCUSDT'): Promise<{ canceledCount: number }> {
