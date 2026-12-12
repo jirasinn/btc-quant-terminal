@@ -13,6 +13,8 @@ Usage:
   python3 scripts/soak-events.py preflight
   python3 scripts/soak-events.py rounds [N]     # E2, E6, E4, E7, E5, E7 per round (default 2)
   python3 scripts/soak-events.py e1 [N]         # N tight-SL positions, waits for each fill (default 2)
+  python3 scripts/soak-events.py e1x [N]        # exchange-first SL fill: app stopped until testnet SL fills
+                                                # (with testnet priced above mainnet, e1 always exits locally first)
   python3 scripts/soak-events.py all            # preflight + rounds 2 + e1 2
   python3 scripts/soak-events.py summary        # exchange_orders summary for the report
 
@@ -320,6 +322,56 @@ def e1(n):
     log(RESULTS[-1]["detail"])
 
 
+def binance_order(client_order_id):
+    import hashlib
+    import hmac
+    import urllib.parse
+
+    base = ENV.get("BINANCE_BASE_URL") or "https://testnet.binance.vision"
+    if "testnet" not in base:
+        raise Fail(f"refusing signed call to non-testnet {base}")
+    params = urllib.parse.urlencode({"symbol": "BTCUSDT", "origClientOrderId": client_order_id,
+                                     "timestamp": int(time.time() * 1000), "recvWindow": 10000})
+    sig = hmac.new(ENV["BINANCE_API_SECRET"].encode(), params.encode(), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(f"{base}/api/v3/order?{params}&signature={sig}",
+                                 headers={"X-MBX-APIKEY": ENV["BINANCE_API_KEY"]})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+
+def e1x(n):
+    """Exchange-first SL fill: the app is stopped while the testnet SL fills, so only
+    reconcile can settle it after boot (the #35 path). Local exit cannot win the race."""
+    pid = open_long(f"SOAK-E1X-n{n}-{int(time.time())}", TIGHT_SL_PCT)
+    sl = [o for o in orders(pid) if o["role"] in SL_ROLES and o["status"] == "NEW"][-1]["clientOrderId"]
+    log(f"E1x n{n}: stopping btc-terminal, waiting up to {E1_MAX_WAIT_SEC}s for {sl} to fill on testnet")
+    subprocess.run(COMPOSE + ["stop", "btc-terminal"], check=True)
+    try:
+        start = time.time()
+        while True:
+            o = binance_order(sl)
+            if o.get("status") == "FILLED":
+                log(f"E1x n{n}: testnet SL FILLED qty={o.get('executedQty')} quote={o.get('cummulativeQuoteQty')}")
+                break
+            if o.get("status") not in ("NEW", "PARTIALLY_FILLED"):
+                raise Fail(f"E1x n{n}: testnet SL ended {o.get('status')}")
+            if time.time() - start > E1_MAX_WAIT_SEC:
+                raise Fail(f"E1x n{n}: SL not filled within {E1_MAX_WAIT_SEC}s")
+            time.sleep(20)
+    finally:
+        subprocess.run(COMPOSE + ["up", "-d", "btc-terminal"], check=True)
+    wait_health()
+    time.sleep(20)
+    reconcile_ok(f"E1x n{n}")
+    p = wait_closed(pid, 300, 10)
+    sl_row = [o for o in orders(pid) if o["clientOrderId"] == sl][0]
+    check_closed_clean(f"E1x exchange-first SL fill n{n}", pid)
+    RESULTS[-1]["detail"] += f" reason={p['closeReason']} slRow={sl_row['status']}"
+    if p["closeReason"] != "STOP_LOSS" or sl_row["status"] != "FILLED":
+        record(f"E1x settle shape n{n}", False, RESULTS[-1]["detail"])
+    log(RESULTS[-1]["detail"])
+
+
 def preflight():
     if ENV.get("EXECUTION_MODE") != "BINANCE_TESTNET" or "testnet" not in (ENV.get("BINANCE_BASE_URL") or "https://testnet.binance.vision"):
         raise Fail(f"refusing: EXECUTION_MODE={ENV.get('EXECUTION_MODE')} BINANCE_BASE_URL={ENV.get('BINANCE_BASE_URL')}")
@@ -378,6 +430,10 @@ def main():
             preflight()
             for i in range(1, n + 1):
                 e1(i)
+        elif cmd == "e1x":
+            preflight()
+            for i in range(1, n + 1):
+                e1x(i)
         elif cmd == "all":
             rounds(2)
             for i in range(1, 3):
