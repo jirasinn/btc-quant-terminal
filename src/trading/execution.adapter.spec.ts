@@ -4710,6 +4710,17 @@ describe('Batch 3 (P0-4 #32, P0-7, #34)', () => {
           }
           return null;
         }),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          let count = 0;
+          state.exchangeOrders = state.exchangeOrders.map((eo) => {
+            if (where.clientOrderId && eo.clientOrderId === where.clientOrderId) {
+              count++;
+              return { ...eo, ...data };
+            }
+            return eo;
+          });
+          return { count };
+        }),
         upsert: jest.fn(async ({ where, create, update }: any) => {
           const idx = state.exchangeOrders.findIndex((eo) => eo.clientOrderId === where.clientOrderId);
           if (idx >= 0) {
@@ -5131,5 +5142,342 @@ describe('Batch 3 (P0-4 #32, P0-7, #34)', () => {
     expect(sentOrdersD).toHaveLength(2);
     expect(sentOrdersD[1].limitPriceOverrideUsd).toBe('94287.50');
     tradingD.onModuleDestroy();
+  });
+});
+
+describe('Soak Day 3-4 fixes (filled SL reconcile & exchange_orders status sync)', () => {
+  function makeSoakPrisma(opts: {
+    positions: Array<Record<string, any>>;
+    exchangeOrders: Array<Record<string, any>>;
+    stopEvents: Array<Record<string, any>>;
+  }) {
+    const state = {
+      acc: {
+        id: 'personal',
+        vaultBalanceThb: new Decimal('1000'),
+        botBalanceThb: new Decimal('10000'),
+        initialVaultThb: new Decimal('1000'),
+        initialBotThb: new Decimal('10000'),
+        botHighWaterMarkThb: new Decimal('10000'),
+        botPeakEquityThb: new Decimal('10000'),
+        skimMode: 'HYBRID_50_50',
+        skimTriggerPct: new Decimal('10'),
+        riskPerTradePct: new Decimal('1'),
+        maxDrawdownPct: new Decimal('15'),
+        costModel: 'BINANCE_SPOT',
+        botEnabled: true,
+        turtleEnabled: true,
+        macroGuardEnabled: true,
+        strategyTimeframe: '4h',
+        circuitBreakerTripped: false,
+        circuitBreakerReason: null as string | null,
+        notifyChannel: 'WEBHOOK',
+        notifyWebhookUrl: 'http://127.0.0.1:8080/api/notify',
+        lineUserId: null,
+        lineChannelToken: null,
+        notifyApiKey: null,
+        notifyOnOpen: true,
+        notifyOnTrailLock: true,
+        notifyOnClose: true,
+        notifyOnCircuitBreaker: true,
+        notifyDailySummary: false,
+        createdAt: new Date(),
+      },
+      positions: opts.positions,
+      exchangeOrders: opts.exchangeOrders,
+      stopEvents: opts.stopEvents,
+      ledgerEntries: [] as Array<Record<string, any>>,
+    };
+
+    const txClient: any = {
+      $queryRaw: jest.fn(async () => [{ id: 'personal' }]),
+      paperAccount: {
+        findUnique: jest.fn(async () => ({ ...state.acc })),
+        findUniqueOrThrow: jest.fn(async () => ({ ...state.acc })),
+        update: jest.fn(async ({ data }: any) => {
+          state.acc = { ...state.acc, ...data };
+          return { ...state.acc };
+        }),
+      },
+      position: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          state.positions
+            .filter((p) => {
+              if (!where) return true;
+              if (where.status?.in && !where.status.in.includes(p.status)) return false;
+              if (typeof where.status === 'string' && p.status !== where.status) return false;
+              if (where.isSimulated !== undefined && p.isSimulated !== where.isSimulated) return false;
+              if (typeof where.venue === 'string' && p.venue !== where.venue) return false;
+              return true;
+            })
+            .map((p) => ({
+              ...p,
+              stopEvents: state.stopEvents.filter((se) => se.positionId === p.id),
+            })),
+        ),
+        findUnique: jest.fn(async ({ where }: any) => {
+          const p = state.positions.find((x) => x.id === where.id);
+          return p ? { ...p, stopEvents: state.stopEvents.filter((se) => se.positionId === p.id) } : null;
+        }),
+        update: jest.fn(async ({ where, data }: any) => {
+          const idx = state.positions.findIndex((p) => p.id === where.id);
+          state.positions[idx] = { ...state.positions[idx], ...data };
+          return { ...state.positions[idx] };
+        }),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          let count = 0;
+          state.positions = state.positions.map((p) => {
+            if (p.id === where.id && (!where.status || p.status === where.status)) {
+              count++;
+              return { ...p, ...data };
+            }
+            return p;
+          });
+          return { count };
+        }),
+      },
+      exchangeOrder: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          state.exchangeOrders.filter((eo) => {
+            if (!where) return true;
+            if (where.positionId !== undefined && eo.positionId !== where.positionId) return false;
+            if (where.venue !== undefined && eo.venue !== where.venue) return false;
+            if (where.role?.in && !where.role.in.includes(eo.role)) return false;
+            if (typeof where.role === 'string' && eo.role !== where.role) return false;
+            if (where.status?.in && !where.status.in.includes(eo.status)) return false;
+            return true;
+          }),
+        ),
+        upsert: jest.fn(async ({ where, create, update }: any) => {
+          const idx = state.exchangeOrders.findIndex((eo) => eo.clientOrderId === where.clientOrderId);
+          if (idx >= 0) {
+            state.exchangeOrders[idx] = { ...state.exchangeOrders[idx], ...update };
+            return state.exchangeOrders[idx];
+          }
+          const row = { id: `eo-${state.exchangeOrders.length + 1}`, createdAt: new Date(), ...create };
+          state.exchangeOrders.push(row);
+          return row;
+        }),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          let count = 0;
+          state.exchangeOrders = state.exchangeOrders.map((eo) => {
+            if (where.clientOrderId && eo.clientOrderId === where.clientOrderId) {
+              count++;
+              return { ...eo, ...data };
+            }
+            return eo;
+          });
+          return { count };
+        }),
+      },
+      positionStopEvent: {
+        findMany: jest.fn(async ({ where }: any) => state.stopEvents.filter((se) => se.positionId === where.positionId)),
+      },
+      shadowTrade: { updateMany: jest.fn(async () => ({ count: 0 })) },
+      ledgerEntry: { createMany: jest.fn(async ({ data }: any) => { state.ledgerEntries.push(...data); return { count: data.length }; }) },
+      runtimeState: { findUnique: jest.fn(async () => null), upsert: jest.fn(async ({ create }: any) => create) },
+    };
+
+    return { ...txClient, $transaction: jest.fn(async (fn: any) => fn(txClient)), __getState: () => state };
+  }
+
+  function makePos(id: string) {
+    return {
+      id,
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'MANUAL',
+      venue: 'BINANCE_TESTNET',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('46888.94'),
+      quantity: new Decimal('0.00157'),
+      marginUsedThb: new Decimal('2499.25'),
+      initialRiskThb: new Decimal('50'),
+      initialRiskUsd: new Decimal('1.47'),
+      slDistanceUsd: new Decimal('937.81'),
+      stopLoss: new Decimal('45951.13'),
+      takeProfit: null,
+      trailLocked: false,
+      openedAt: new Date(),
+      entryNote: '[EXEC:BINANCE_TESTNET]',
+    };
+  }
+
+  it('Soak Bug 1 (happy path): periodic reconcile settles FILLED server-side SL instead of tripping false-positive CB', async () => {
+    const prevBase = process.env.EXCHANGE_BASELINE_BTC;
+    process.env.EXCHANGE_BASELINE_BTC = '1.00000';
+    try {
+      const prisma = makeSoakPrisma({
+        positions: [makePos('pos-soak-1')],
+        exchangeOrders: [
+          {
+            id: 'eo-sl-1',
+            positionId: 'pos-soak-1',
+            venue: 'BINANCE_TESTNET',
+            symbol: 'BTCUSDT',
+            role: 'INITIAL_SL',
+            side: 'SELL',
+            clientOrderId: 'sl_soak1_S',
+            status: 'NEW',
+            origQty: new Decimal('0.00157'),
+            executedQty: new Decimal('0'),
+            bookedQty: new Decimal('0'),
+          },
+        ],
+        stopEvents: [
+          { positionId: 'pos-soak-1', stopLoss: new Decimal('45951.13'), stopClientOrderId: 'sl_soak1_S', effectiveFrom: new Date() },
+        ],
+      });
+      const market = {
+        getLatest: jest.fn(() => ({
+          symbol: 'BTCUSDT', price: '46500.00', bestBid: '46500.00', bestAsk: '46501.00',
+          hasBook: true, usdThb: '33.95', updatedAt: new Date().toISOString(),
+        })),
+        getUsdThb: jest.fn().mockReturnValue('33.95'),
+      } as unknown as MarketService;
+      const exec = {
+        isExchangeMode: jest.fn().mockReturnValue(true),
+        getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        getExchangeBalances: jest.fn(async () => ({
+          mode: 'BINANCE_TESTNET',
+          balances: [{ asset: 'BTC', free: '1.00000', locked: '0.00000' }, { asset: 'USDT', free: '9998.15', locked: '0' }],
+        })),
+        getOpenOrders: jest.fn(async () => []),
+        queryOrderByClientId: jest.fn(async () => ({
+          kind: 'found',
+          order: { symbol: 'BTCUSDT', orderId: 901, clientOrderId: 'sl_soak1_S', status: 'FILLED', origQty: '0.00157', executedQty: '0.00157', cummulativeQuoteQty: '72.14' },
+        })),
+        setLastReconciliation: jest.fn(),
+      } as unknown as ExecutionAdapterService;
+
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+      const report = await trading.reconcileExchangeState();
+      expect(report.ok).toBe(true);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(false);
+      expect(prisma.__getState().acc.botEnabled).toBe(true);
+      expect(prisma.__getState().positions[0].status).toBe('CLOSED');
+      expect(prisma.__getState().positions[0].closeReason).toBe('STOP_LOSS');
+      expect(prisma.__getState().exchangeOrders[0].status).toBe('FILLED');
+      expect(new Decimal(prisma.__getState().exchangeOrders[0].executedQty.toString()).toFixed(5)).toBe('0.00157');
+      trading.onModuleDestroy();
+    } finally {
+      if (prevBase === undefined) delete process.env.EXCHANGE_BASELINE_BTC;
+      else process.env.EXCHANGE_BASELINE_BTC = prevBase;
+    }
+  });
+
+  it('Soak Bug 1 (paired control): genuine deficit/missing SL (not FILLED) still trips CB fail-closed', async () => {
+    const prevBase = process.env.EXCHANGE_BASELINE_BTC;
+    process.env.EXCHANGE_BASELINE_BTC = '1.00000';
+    try {
+      const prisma = makeSoakPrisma({
+        positions: [makePos('pos-soak-ctrl')],
+        exchangeOrders: [
+          {
+            id: 'eo-sl-ctrl',
+            positionId: 'pos-soak-ctrl',
+            venue: 'BINANCE_TESTNET',
+            symbol: 'BTCUSDT',
+            role: 'INITIAL_SL',
+            side: 'SELL',
+            clientOrderId: 'sl_soak_ctrl_S',
+            status: 'NEW',
+            origQty: new Decimal('0.00157'),
+            executedQty: new Decimal('0'),
+            bookedQty: new Decimal('0'),
+          },
+        ],
+        stopEvents: [
+          { positionId: 'pos-soak-ctrl', stopLoss: new Decimal('45951.13'), stopClientOrderId: 'sl_soak_ctrl_S', effectiveFrom: new Date() },
+        ],
+      });
+      const market = {
+        getLatest: jest.fn(() => ({
+          symbol: 'BTCUSDT', price: '46500.00', bestBid: '46500.00', bestAsk: '46501.00',
+          hasBook: true, usdThb: '33.95', updatedAt: new Date().toISOString(),
+        })),
+        getUsdThb: jest.fn().mockReturnValue('33.95'),
+      } as unknown as MarketService;
+      const exec = {
+        isExchangeMode: jest.fn().mockReturnValue(true),
+        getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        getExchangeBalances: jest.fn(async () => ({
+          mode: 'BINANCE_TESTNET',
+          balances: [{ asset: 'BTC', free: '1.00000', locked: '0.00000' }],
+        })),
+        getOpenOrders: jest.fn(async () => []),
+        queryOrderByClientId: jest.fn(async () => ({
+          kind: 'found',
+          order: { symbol: 'BTCUSDT', orderId: 902, clientOrderId: 'sl_soak_ctrl_S', status: 'CANCELED', origQty: '0.00157', executedQty: '0', cummulativeQuoteQty: '0' },
+        })),
+        setLastReconciliation: jest.fn(),
+      } as unknown as ExecutionAdapterService;
+
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+      const report = await trading.reconcileExchangeState();
+      expect(report.ok).toBe(false);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      expect(prisma.__getState().positions[0].status).toBe('OPEN');
+      trading.onModuleDestroy();
+    } finally {
+      if (prevBase === undefined) delete process.env.EXCHANGE_BASELINE_BTC;
+      else process.env.EXCHANGE_BASELINE_BTC = prevBase;
+    }
+  });
+
+  it('Soak Bug 2: settlePositionInDb updates existing NEW INITIAL_SL row to FILLED and syncs executedQty', async () => {
+    const prisma = makeSoakPrisma({
+      positions: [makePos('pos-soak-2')],
+      exchangeOrders: [
+        {
+          id: 'eo-sl-2',
+          positionId: 'pos-soak-2',
+          venue: 'BINANCE_TESTNET',
+          symbol: 'BTCUSDT',
+          role: 'INITIAL_SL',
+          side: 'SELL',
+          clientOrderId: 'sl_soak2_S',
+          status: 'NEW',
+          origQty: new Decimal('0.00157'),
+          executedQty: new Decimal('0'),
+          bookedQty: new Decimal('0'),
+        },
+      ],
+      stopEvents: [
+        { positionId: 'pos-soak-2', stopLoss: new Decimal('45951.13'), stopClientOrderId: 'sl_soak2_S', effectiveFrom: new Date() },
+      ],
+    });
+    const market = {
+      getLatest: jest.fn(() => ({
+        symbol: 'BTCUSDT', price: '45950.00', bestBid: '45950.00', bestAsk: '45951.00',
+        hasBook: true, usdThb: '33.95', updatedAt: new Date().toISOString(),
+      })),
+      getUsdThb: jest.fn().mockReturnValue('33.95'),
+    } as unknown as MarketService;
+    const exec = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async () => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 903, clientOrderId: 'sl_soak2_S', status: 'FILLED', origQty: '0.00157', executedQty: '0.00157', cummulativeQuoteQty: '72.14' },
+      })),
+      cancelOrderByClientId: jest.fn(),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+    jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+    const closed = await trading.closePosition('pos-soak-2', 'STOP_LOSS');
+    expect(closed?.status).toBe('CLOSED');
+    expect(prisma.__getState().exchangeOrders[0].status).toBe('FILLED');
+    expect(new Decimal(prisma.__getState().exchangeOrders[0].executedQty.toString()).toFixed(5)).toBe('0.00157');
+    expect(new Decimal(prisma.__getState().exchangeOrders[0].bookedQty.toString()).toFixed(5)).toBe('0.00157');
+    trading.onModuleDestroy();
   });
 });
