@@ -1889,7 +1889,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           const status = item.status ?? 'UNKNOWN';
           await tx.exchangeOrder.upsert({
             where: { clientOrderId: item.clientOrderId },
-            update: { bookedQty: new Prisma.Decimal(item.executedQty) },
+            update: {
+              bookedQty: new Prisma.Decimal(item.executedQty),
+              executedQty: new Prisma.Decimal(item.executedQty),
+              ...(item.status ? { status: item.status } : {}),
+            },
             create: {
               positionId: lockedPos.id,
               venue: lockedPos.venue,
@@ -2074,7 +2078,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         const status = item.status ?? 'UNKNOWN';
         await tx.exchangeOrder.upsert({
           where: { clientOrderId: item.clientOrderId },
-          update: { bookedQty: new Prisma.Decimal(item.executedQty) },
+          update: {
+            bookedQty: new Prisma.Decimal(item.executedQty),
+            executedQty: new Prisma.Decimal(item.executedQty),
+            ...(item.status ? { status: item.status } : {}),
+          },
           create: {
             positionId: pos.id,
             venue: pos.venue,
@@ -2741,8 +2749,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const origQty = new Decimal(ord.origQty || '0');
 
       if (ord.status === 'FILLED' && execQty.gt(0)) {
+        const filledCid = ord.clientOrderId || cid;
         await this.settleFromExchangeFill(pos, ord, 'OPEN', [
-          { clientOrderId: ord.clientOrderId || cid, executedQty: execQty.toFixed(8) },
+          {
+            clientOrderId: filledCid,
+            executedQty: execQty.toFixed(8),
+            role: this.inferOrderRoleFromClientId(filledCid),
+            status: 'FILLED',
+          },
         ]);
         return { closed: true, needsRetry: false };
       }
@@ -2815,7 +2829,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return this.runSerialized(() => this.reconcileExchangeStateInternal());
   }
 
-  private async reconcileExchangeStateInternal(): Promise<ReconciliationReport> {
+  private async reconcileExchangeStateInternal(allowSettleFilledSl = true): Promise<ReconciliationReport> {
     const checkedAt = new Date().toISOString();
     if (!this.execution?.isExchangeMode()) {
       const skippedReport: ReconciliationReport = {
@@ -2844,7 +2858,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false, side: 'LONG' },
         select: {
           id: true,
+          symbol: true,
+          status: true,
           quantity: true,
+          stopLoss: true,
           venue: true,
           stopEvents: { select: { stopClientOrderId: true } },
         },
@@ -2918,6 +2935,57 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       knownDustBtc: knownDustBtc.plus(unlinkedEntryBtc),
       knownPositionSlClientIds,
     });
+
+    // If exchange SL filled before WS tick arrived, settle from exchange fill instead of tripping a false-positive CB
+    if (
+      allowSettleFilledSl &&
+      !evalRes.ok &&
+      (evalRes.missingStopOrder || new Decimal(evalRes.driftBtc).lt(0))
+    ) {
+      const openOrderCids = new Set(openOrders.map((o) => o.clientOrderId));
+      let settledAny = false;
+      for (const pos of sameVenueLongs) {
+        if (pos.status !== 'OPEN') continue;
+        const posSlIds = new Set<string>();
+        for (const o of activeSlOrders) {
+          if (o.positionId === pos.id) posSlIds.add(o.clientOrderId);
+        }
+        const evs = (pos as { stopEvents?: Array<{ stopClientOrderId?: string | null }> }).stopEvents ?? [];
+        for (const ev of evs) {
+          if (ev.stopClientOrderId) posSlIds.add(ev.stopClientOrderId);
+        }
+        if (Array.from(posSlIds).some((cid) => openOrderCids.has(cid))) continue;
+
+        for (const cid of posSlIds) {
+          try {
+            const qRes = await this.execution.queryOrderByClientId(pos.symbol || PRIMARY_SYMBOL, cid);
+            if (qRes.kind !== 'found') continue;
+            const ord = qRes.order;
+            const execQty = new Decimal(ord.executedQty || '0');
+            if (ord.status === 'FILLED' && execQty.gt(0)) {
+              const filledCid = ord.clientOrderId || cid;
+              await this.settleFromExchangeFill(pos, ord, 'OPEN', [
+                {
+                  clientOrderId: filledCid,
+                  executedQty: execQty.toFixed(8),
+                  role: this.inferOrderRoleFromClientId(filledCid),
+                  status: 'FILLED',
+                },
+              ]);
+              settledAny = true;
+              break;
+            }
+          } catch (err) {
+            this.logger.warn(
+              `reconcileExchangeState SL fill check (${pos.id}/${cid}) failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+      if (settledAny) {
+        return this.reconcileExchangeStateInternal(false);
+      }
+    }
 
     const crossVenueSuffix =
       crossVenueLongs.length > 0
@@ -3925,6 +3993,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           } else {
             markBookedOrders.push(item);
           }
+        } else if (
+          recheck.order.status === 'CANCELED' ||
+          recheck.order.status === 'EXPIRED' ||
+          recheck.order.status === 'FILLED'
+        ) {
+          await this.prisma.exchangeOrder
+            .updateMany({
+              where: { clientOrderId: cid },
+              data: { status: this.mapExchangeOrderStatus(recheck.order.status) },
+            })
+            .catch(() => undefined);
         }
       }
     }
