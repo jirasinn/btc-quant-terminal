@@ -76,8 +76,9 @@ nano .env.prod
 ## ขั้นที่ 3: สั่งเปิดระบบทั้ง 6 ตัวในคำสั่งเดียว!
 
 ```bash
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
 ```
+*(image มาจาก GHCR ตาม `BTC_IMAGE_TAG` / `LINE_BOT_IMAGE_TAG` ใน `.env.prod` ไม่ได้ build บนเครื่อง)*
 รอประมาณ 2–3 นาที (ครั้งแรกมันจะสร้างตัวบอท NestJS + Go Bot + ฐานข้อมูล + Cloudflare + Portainer ให้ครบอัตโนมัติ)
 
 เช็กว่าทุกตัวเขียว (`healthy` / `Up`):
@@ -114,9 +115,20 @@ docker compose -f docker-compose.prod.yml logs cloudflared | grep trycloudflare.
 ---
 
 ## วิธีอัปเดตโค้ดในอนาคต (เมื่อเราปรับสูตรใหม่)
-เข้า SSH แล้วรันแค่ 2 บรรทัด:
+`docker-compose.prod.yml` ดึง image สำเร็จรูปจาก GHCR ตาม `BTC_IMAGE_TAG` / `LINE_BOT_IMAGE_TAG` ใน `.env.prod` (ไม่ได้ build จากโค้ดบนเครื่อง) ดังนั้น **`git pull` + `--build` อย่างเดียวจะไม่เปลี่ยนโค้ดที่รันอยู่** ต้องเปลี่ยน tag ด้วย:
+
+1. รอ CI บน `main` ผ่าน (job `Build & Push GHCR Images` ต้อง success) แล้วจด commit SHA เต็ม 40 ตัว
+2. เข้า SSH แล้วรัน (แทน `<SHA>` ด้วย SHA เต็ม):
 ```bash
 cd ~/btc-quant-terminal && git pull
-docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+grep IMAGE_TAG .env.prod   # จดค่าเดิมไว้ ใช้ rollback
+sed -i 's/^BTC_IMAGE_TAG=.*/BTC_IMAGE_TAG=sha-<SHA>/' .env.prod
+docker compose -f docker-compose.prod.yml --env-file .env.prod pull
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+docker inspect --format '{{.Config.Image}}' btc-quant-terminal-btc-terminal-1   # ต้องเป็น sha ใหม่
+curl -s http://<tailscale-ip>:3006/api/health   # uptimeSec ต้องเริ่มนับใหม่ (ค่าน้อย)
 ```
+ถ้าแก้ `line-webhook-bot-go` ให้เปลี่ยน `LINE_BOT_IMAGE_TAG` แบบเดียวกัน (SHA จาก repo นั้น)
+
+**Rollback:** ใส่ tag เดิมที่จดไว้กลับใน `.env.prod` แล้ว `up -d` อีกรอบ
 *(ข้อมูลพอร์ตและสมุดบัญชีใน PostgreSQL ไม่หายเพราะเก็บไว้ใน Docker Volume แยกต่างหาก)*
