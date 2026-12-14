@@ -18,6 +18,10 @@ export interface WebhookAlertPayload {
   description: string;
   color: 'good' | 'gold' | 'bad' | 'blue';
   fields?: WebhookField[];
+  /** Where the money in this alert lives (e.g. position.venue). Defaults to the active execution mode. */
+  venue?: string;
+  /** Rendered venue label, stamped by TradingService.dispatchAlert (owner-copy.util getVenueLabel). */
+  venueLabelTh?: string;
 }
 
 const DISCORD_COLORS: Record<WebhookAlertPayload['color'], number> = {
@@ -88,7 +92,7 @@ export function buildLineFlexPushBody(
   const contents: Array<Record<string, unknown>> = [
     {
       type: 'text',
-      text: `BTC QUANT BOT · ${alert.event}`,
+      text: `BTC QUANT · ${alert.venueLabelTh ?? alert.event}`,
       weight: 'bold',
       size: 'xs',
       color: accent,
@@ -178,7 +182,7 @@ export function buildWebhookBody(url: string, alert: WebhookAlertPayload): Recor
             value: f.value,
             inline: f.inline ?? true,
           })),
-          footer: { text: 'BTC Quant Terminal · Turtle H4 Paper Forward-Test' },
+          footer: { text: `BTC Quant Terminal · ${alert.venueLabelTh ?? 'ไม่ทราบโหมด'}` },
           timestamp: new Date().toISOString(),
         },
       ],

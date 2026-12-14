@@ -1,0 +1,265 @@
+import { CloseReason, CostModel, Side } from '@prisma/client';
+
+/**
+ * Owner-facing words are derived state: every label below has exactly one source here,
+ * and is computed from the mode/config the backend already knows (lesson reviews#45).
+ */
+
+export type VenueMode = 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE';
+
+export interface VenueLabel {
+  mode: VenueMode | 'UNKNOWN';
+  /** Long label for dashboard / LINE header, e.g. "Testnet (เงินทดสอบ)". */
+  labelTh: string;
+  /** Short tag that prefixes every LINE / webhook title, e.g. "[TESTNET]". */
+  tag: string;
+  /** True only when orders move real money on Binance. */
+  isRealMoney: boolean;
+}
+
+const VENUE_LABELS: Record<VenueMode, VenueLabel> = {
+  PAPER: { mode: 'PAPER', labelTh: 'Paper (จำลอง)', tag: '[PAPER]', isRealMoney: false },
+  BINANCE_TESTNET: {
+    mode: 'BINANCE_TESTNET',
+    labelTh: 'Testnet (เงินทดสอบ)',
+    tag: '[TESTNET]',
+    isRealMoney: false,
+  },
+  BINANCE_LIVE: { mode: 'BINANCE_LIVE', labelTh: '💰 เงินจริง (LIVE)', tag: '[💰 เงินจริง]', isRealMoney: true },
+};
+
+/** Unknown modes are never shown as "Paper": that would understate the risk. */
+const UNKNOWN_VENUE: VenueLabel = { mode: 'UNKNOWN', labelTh: 'ไม่ทราบโหมด', tag: '[?]', isRealMoney: false };
+
+export function getVenueLabel(mode: string | null | undefined): VenueLabel {
+  const key = (mode ?? '').trim().toUpperCase();
+  return key in VENUE_LABELS ? VENUE_LABELS[key as VenueMode] : UNKNOWN_VENUE;
+}
+
+/** Prefixes a LINE/webhook title with the venue tag exactly once. */
+export function stampVenueTitle(title: string, venue: VenueLabel): string {
+  const clean = title.trim();
+  return clean.startsWith(venue.tag) ? clean : `${venue.tag} ${clean}`;
+}
+
+const CLOSE_REASON_TH: Record<CloseReason, string> = {
+  TRAILING_EXIT: 'ออกตามจุดเลื่อนกำไร',
+  STOP_LOSS: 'ชนจุดตัดขาดทุน',
+  MANUAL: 'ปิดด้วยมือ',
+  CIRCUIT_BREAKER: 'ปิดฉุกเฉิน',
+  TAKE_PROFIT: 'ถึงเป้ากำไร',
+  TIME_EXIT: 'หมดเวลา',
+};
+
+export function closeReasonTh(reason: CloseReason | string | null | undefined): string {
+  if (!reason) return 'ไม่ระบุ';
+  return CLOSE_REASON_TH[reason as CloseReason] ?? String(reason);
+}
+
+export function sideTh(side: Side | string): string {
+  return side === 'LONG' ? 'ซื้อ' : side === 'SHORT' ? 'ขาย (SHORT)' : String(side);
+}
+
+/** Formats money for owner copy with thousands separators, e.g. 4912.34 -> "4,912". */
+export function fmtMoney(value: string | number | null | undefined, decimals = 0): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  return n.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+
+/** Description for the TRAIL_LOCKED card. Lock = stop >= entry on raw price, so fees / gaps can still lose. */
+export const TRAIL_LOCKED_DESCRIPTION_TH =
+  'จุดตัดขาดทุนเลื่อนพ้นราคาทุนแล้ว — ถ้าโดนจุดนี้ ส่วนใหญ่จะเสมอตัวหรือกำไรเล็กน้อย ' +
+  'แต่หลังหักค่าธรรมเนียมอาจติดลบเล็กน้อย และถ้าราคากระโดดผ่าน SL อาจเสียมากกว่านี้';
+
+// ---------------------------------------------------------------------------
+// Bot state (reviews#38): what the bot WILL do, not what the formula computes.
+// ---------------------------------------------------------------------------
+
+export type BotUiState = 'CIRCUIT_BREAKER' | 'PAUSED' | 'IN_POSITION' | 'IDLE_SPOT_BEAR' | 'WATCHING';
+
+export interface BotStatusCopyInput {
+  circuitBreakerTripped: boolean;
+  circuitBreakerReason?: string | null;
+  botEnabled: boolean;
+  turtleEnabled: boolean;
+  openLiveCount: number;
+  maxConcurrent: number;
+  costModel: CostModel;
+  macroGuardEnabled: boolean;
+  regime: 'BULL' | 'BEAR' | 'INSUFFICIENT_DATA';
+  ema50: number | null;
+  /** Live price used for the distance to EMA50 (falls back to last closed bar). */
+  curPrice: number | null;
+  hi20: number | null;
+  lo20: number | null;
+  tfTh: string;
+  nextBkkTime: string;
+  skippedStaleSignal: boolean;
+  staleSignal: Side | null;
+}
+
+export interface BotStatusCopy {
+  state: BotUiState;
+  plainStatusTh: string;
+  /** Set only when no entry is possible by design (Spot + D1 BEAR + macro guard). */
+  idleReasonTh: string | null;
+  /** Short one-liner for the radar note while idle (replaces the "waiting for breakout" text). */
+  idleNoteTh: string | null;
+  /** % the price must rise to reach D1 EMA50 (only meaningful while idle). */
+  distToEma50Pct: number | null;
+  /** Spot cannot open SHORT at all. */
+  canShort: boolean;
+}
+
+function fmtUsd(n: number): string {
+  return `$${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * The bot cannot open any trade when: Spot (LONG only) AND the macro guard is on AND D1 is BEAR
+ * (LONG is blocked by macro, SHORT is impossible on Spot). Mirrors the entry rules in
+ * computeTurtleH4Snapshot without changing them.
+ */
+export function isIdleSpotBear(input: Pick<BotStatusCopyInput, 'costModel' | 'macroGuardEnabled' | 'regime'>): boolean {
+  return input.costModel === 'BINANCE_SPOT' && input.macroGuardEnabled && input.regime === 'BEAR';
+}
+
+export function resolveBotUiState(input: BotStatusCopyInput): BotUiState {
+  if (input.circuitBreakerTripped) return 'CIRCUIT_BREAKER';
+  if (!input.botEnabled || !input.turtleEnabled) return 'PAUSED';
+  if (input.openLiveCount >= input.maxConcurrent) return 'IN_POSITION';
+  if (isIdleSpotBear(input)) return 'IDLE_SPOT_BEAR';
+  return 'WATCHING';
+}
+
+export function buildBotStatusCopy(input: BotStatusCopyInput): BotStatusCopy {
+  const state = resolveBotUiState(input);
+  const canShort = input.costModel !== 'BINANCE_SPOT';
+  const { tfTh, nextBkkTime, hi20, lo20, ema50, curPrice } = input;
+  const distToEma50Pct =
+    ema50 && curPrice ? Number((((ema50 - curPrice) / curPrice) * 100).toFixed(2)) : null;
+
+  let idleReasonTh: string | null = null;
+  let idleNoteTh: string | null = null;
+  let plainStatusTh = 'กำลังเชื่อมต่อข้อมูลตลาด BTCUSDT...';
+
+  if (state === 'CIRCUIT_BREAKER') {
+    plainStatusTh = 'หยุดทำงานอัตโนมัติเพราะขาดทุนสะสมถึงเกณฑ์ Circuit Breaker — ตรวจสอบพอร์ตก่อนกดเปิดใหม่';
+  } else if (state === 'PAUSED') {
+    plainStatusTh = 'บอทกำลังพักชั่วคราว (จะไม่เปิดไม้ใหม่ แต่ยังคอยเลื่อน SL/ปิดไม้ที่เปิดค้างอยู่ให้ตามปกติ)';
+  } else if (state === 'IN_POSITION') {
+    plainStatusTh = `โหมด ${tfTh} · กำลังถือไม้บอทอยู่ ${input.openLiveCount} ไม้ และจะเลื่อนจุดออกตามกำไรอัตโนมัติตอนปิดแท่งรอบ ${nextBkkTime} น.`;
+  } else if (state === 'IDLE_SPOT_BEAR') {
+    const emaTxt = ema50 ? fmtUsd(ema50) : 'เส้น EMA50';
+    const distTxt =
+      distToEma50Pct !== null && distToEma50Pct > 0 ? ` (ห่างจากราคาตอนนี้อีก +${distToEma50Pct.toFixed(1)}%)` : '';
+    idleReasonTh =
+      `ตลาดใหญ่ยังเป็นขาลง (ราคาปิดรายวันต่ำกว่าเส้น 50 วันที่ ${emaTxt}) — บอท Spot ซื้อได้อย่างเดียว ` +
+      `จึงงดเข้าไม้จนกว่าราคาปิดรายวันจะกลับขึ้นเหนือ ${emaTxt}${distTxt} · ช่วงแบบนี้อาจนานหลายเดือน และเป็นเรื่องปกติของสูตรนี้`;
+    idleNoteTh = `พักรอขาขึ้น: Spot ซื้อได้อย่างเดียว และตลาดใหญ่ยังขาลง — ไม่เข้าไม้จนกว่าราคาปิดรายวันจะขึ้นเหนือ EMA50 (${emaTxt})`;
+    plainStatusTh = `โหมด Spot (ซื้อได้อย่างเดียว) · พักรอขาขึ้น — ${idleReasonTh}`;
+  } else if (input.skippedStaleSignal) {
+    plainStatusTh = `โหมด ${tfTh} · แท่งก่อนหน้ามีสัญญาณ ${input.staleSignal} แต่เพิ่งเปิด/สลับโหมดจึงไม่ไล่ราคา — รอตรวจแท่งใหม่รอบ ${nextBkkTime} น.`;
+  } else if (!input.macroGuardEnabled && hi20) {
+    const hiTxt = `$${hi20.toLocaleString('en-US')}`;
+    plainStatusTh =
+      canShort && lo20
+        ? `โหมด ${tfTh} · ปิดตัวกรองเทรนด์ใหญ่อยู่ · รอแท่ง ${tfTh} ปิดทะลุ ${hiTxt} (ซื้อ) หรือหลุด $${lo20.toLocaleString('en-US')} (ขาย SHORT) (ตรวจรอบถัดไป ${nextBkkTime} น.)`
+        : `โหมด ${tfTh} · ปิดตัวกรองเทรนด์ใหญ่อยู่ · Spot ซื้อได้อย่างเดียว · รอแท่ง ${tfTh} ปิดทะลุ ${hiTxt} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
+  } else if (input.regime === 'BULL' && hi20) {
+    plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาขึ้น (เน้นซื้อ LONG) · รอแท่ง ${tfTh} ปิดทะลุ $${hi20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
+  } else if (input.regime === 'BEAR' && lo20 && canShort) {
+    // Futures only: Spot + BEAR is handled by IDLE_SPOT_BEAR above (or the macro-off branch).
+    plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาลง (เน้นขาย SHORT) · รอแท่ง ${tfTh} ปิดหลุด $${lo20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
+  } else {
+    plainStatusTh = `โหมด ${tfTh} · บอทกำลังเฝ้าตลาด BTCUSDT 24 ชม. (ตรวจสัญญาณรอบถัดไป ${nextBkkTime} น.)`;
+  }
+
+  return { state, plainStatusTh, idleReasonTh, idleNoteTh, distToEma50Pct, canShort };
+}
+
+/** Short Thai state line used at the top of the LINE daily summary. */
+export function botStateHeadlineTh(state: BotUiState, cbReason?: string | null): string {
+  switch (state) {
+    case 'CIRCUIT_BREAKER':
+      return `🚨 บอทหยุด (Circuit Breaker)${cbReason ? `: ${cbReason}` : ''}`;
+    case 'PAUSED':
+      return '⏸ บอทพักอยู่ (ไม่เปิดไม้ใหม่)';
+    case 'IN_POSITION':
+      return '📈 กำลังถือไม้';
+    case 'IDLE_SPOT_BEAR':
+      return '⏸ พักรอขาขึ้น (Spot ซื้อได้อย่างเดียว)';
+    default:
+      return '▶️ เปิดทำงาน · เฝ้าตลาด';
+  }
+}
+
+export function d1RegimeLineTh(
+  regime: 'BULL' | 'BEAR' | 'INSUFFICIENT_DATA',
+  d1Close: number | null,
+  ema50: number | null,
+): string {
+  if (regime === 'INSUFFICIENT_DATA' || !ema50) return 'กำลังโหลดข้อมูลรายวัน';
+  const closeTxt = d1Close ? fmtUsd(d1Close) : '—';
+  return regime === 'BULL'
+    ? `ขาขึ้น (ปิดรายวัน ${closeTxt} เหนือ EMA50 ${fmtUsd(ema50)})`
+    : `ขาลง (ปิดรายวัน ${closeTxt} ต่ำกว่า EMA50 ${fmtUsd(ema50)})`;
+}
+
+// ---------------------------------------------------------------------------
+// Expectancy confidence interval (reviews#56): p-value is secondary, show the CI of R/trade.
+// ---------------------------------------------------------------------------
+
+export interface ExpectancyCi {
+  n: number;
+  meanR: number | null;
+  medianR: number | null;
+  ci95LowR: number | null;
+  ci95HighR: number | null;
+  /** True when the 95% interval contains 0 (cannot rule out "no edge"). */
+  includesZero: boolean | null;
+  method: 't';
+}
+
+/** Two-sided 95% Student-t critical values for df = 1..30; df > 30 uses 1.96. */
+const T95: number[] = [
+  12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.16, 2.145, 2.131,
+  2.12, 2.11, 2.101, 2.093, 2.086, 2.08, 2.074, 2.069, 2.064, 2.06, 2.056, 2.052, 2.048, 2.045, 2.042,
+];
+
+function round3(n: number): number {
+  return Number(n.toFixed(3));
+}
+
+/**
+ * 95% t-interval of the mean R per trade (iid assumption: understates streak risk).
+ * Deterministic (no RNG) so it can be pinned in tests.
+ */
+export function computeExpectancyCi(rList: number[]): ExpectancyCi {
+  const xs = rList.filter((r) => Number.isFinite(r));
+  const n = xs.length;
+  if (n === 0) {
+    return { n, meanR: null, medianR: null, ci95LowR: null, ci95HighR: null, includesZero: null, method: 't' };
+  }
+  const mean = xs.reduce((a, b) => a + b, 0) / n;
+  const sorted = [...xs].sort((a, b) => a - b);
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  if (n < 2) {
+    return { n, meanR: round3(mean), medianR: round3(median), ci95LowR: null, ci95HighR: null, includesZero: null, method: 't' };
+  }
+  const variance = xs.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1);
+  const se = Math.sqrt(variance / n);
+  const t = n - 1 <= 30 ? T95[n - 2] : 1.96;
+  const lo = mean - t * se;
+  const hi = mean + t * se;
+  return {
+    n,
+    meanR: round3(mean),
+    medianR: round3(median),
+    ci95LowR: round3(lo),
+    ci95HighR: round3(hi),
+    includesZero: lo <= 0 && hi >= 0,
+    method: 't',
+  };
+}
