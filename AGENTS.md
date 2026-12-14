@@ -178,12 +178,12 @@ Findings from the reviewer live as GitHub issues in the **PRIVATE** repo `jirasi
 - **When you fix one:** commit with `Refs jirasinn/btc-quant-terminal-reviews#<n>` (not `fixes`), then comment on the issue: commit SHA, what changed, test name and its fail-before/pass-after output, and the table from skill `self-review`. Add label `needs-verify`.
 - **Who verifies (dated switch).**
   - **Until 2026-12-31:** the reviewer. Only the reviewer closes (`verified`) or reopens with evidence (`reopened`); never close a review issue yourself.
-  - **From 2027-01-01:** there is no outside reviewer. "Verified" means the **self-verify gate** passed; then you close with label `self-verified`. A `P0`/`P1` also needs label `owner-ok` (the owner read the gate evidence) before its PR merges.
+  - **From 2027-01-01:** there is no outside reviewer. "Verified" means the **self-verify gate** passed, checked by a reviewer conversation that did not write the fix (skill `btc-reviewer`, followup mode); only that conversation closes, with label `self-verified`. The conversation that wrote the fix stops at `needs-verify`. A `P0`/`P1` also needs label `owner-ok` (the owner read the gate evidence) before its PR merges.
 - **Self-verify gate** (from 2027-01-01; evidence in one issue comment, each item checkable):
   1. **Reverts the fix:** a `scripts/mutants/registry.json` entry whose `find` text is code the `Refs` commit added, so applying the mutant undoes the fix. Write it as `M<id> reverts <sha> lines a–b`. A mutant on any other line proves nothing.
   2. **Red in CI:** run id on the PR head SHA, `test` green, and that entry `KILLED` in the run log.
   3. **Self-review:** the `self-review` table, every row evidence or `n/a: <reason>`.
-  4. **Fresh eyes:** a separate context (a subagent given only the diff, the finding and the fresh-eyes prompt from `self-review`, never your own conversation) checks items 1–3 first, then the ten checks. Paste its output verbatim as its own comment. Every gap it names is fixed, or filed as a new review issue, before closing.
+  4. **Fresh eyes:** a separate context (a subagent given only the diff, the finding and the fresh-eyes prompt from `self-review`, never your own conversation) checks items 1–3 first, then the ten checks. Paste its output verbatim as its own comment. A gap in this fix keeps the issue open until it is fixed; only a gap unrelated to this finding may be filed as a new review issue instead.
   5. **Any item missing:** the issue stays open with `needs-verify`; the PR does not merge.
 - **If you disagree:** comment the reason with evidence (`path:line @ sha`, docs, test output) and add label `rejected`. Do not silently skip a finding.
 - **Lessons:** for each `lesson` issue you agree with, add a 1–3 line summary to the Lessons section below and comment "moved to AGENTS.md". If you disagree, argue it in the issue.
