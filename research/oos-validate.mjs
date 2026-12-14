@@ -164,6 +164,12 @@ function sha256(str) {
   return crypto.createHash('sha256').update(str).digest('hex').slice(0, 16);
 }
 
+// Known differences from the dashboard engine src/trading/replay.util.ts (reviews#76). They are kept
+// on purpose so results.json and the README stay reproducible; there is no parity test between the two:
+//  - no stop check on the entry bar and no Donchian-10 ratchet at the entry bar's close (replay does both, like live)
+//  - costRate 0.001 is used for the "Spot feed" rows, while replay BINANCE_SPOT charges 0.002 round trip
+//  - stop slippage is stopSlipRate here; replay uses stopSlippageBps / entrySlippageBps (default 0)
+//  - dataset checksums hash only [openTime, close] and are not verified when cached data is loaded
 function runFrozenTurtle({
   h4Bars,
   d1Bars,

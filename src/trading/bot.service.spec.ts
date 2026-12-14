@@ -75,7 +75,8 @@ function createHarness(
     skimTriggerPct: 5,
     skimMode: 'HYBRID_50_50',
     maxDrawdownPct: 15,
-    costModel: 'BINANCE_PERP',
+    // Production runs BINANCE_SPOT (exchange mode forces it); PERP-only cases opt in explicitly. reviews#40
+    costModel: 'BINANCE_SPOT',
     ...(opts.account ?? {}),
   };
 

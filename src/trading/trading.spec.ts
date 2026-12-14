@@ -173,23 +173,29 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     expect(r1.shadowMonteCarlo.pValue).toBe(r2.shadowMonteCarlo.pValue);
   });
 
-  it('disallows SHORT and caps notional to 1x when replay costModel is BINANCE_SPOT', () => {
+  it('disallows SHORT when replay costModel is BINANCE_SPOT (precondition: PERP shorts the same bars)', () => {
+    // reviews#76: the old fixture never broke its 20-bar low, so it produced 0 trades on every venue.
+    // Here each 40-bar cycle falls 150/bar (> the 120 low offset, so it breaks down) and then gaps up,
+    // which stops the SHORT out. The 1x-notional cap has its own hand-computed test in replay.util.spec.ts.
     const startSec = Math.floor(Date.UTC(2026, 0, 1) / 1000);
     const d1 = makeBars(120, startSec - 70 * 86_400, 86_400, (i) => 120_000 - i * 300);
-    const h4 = makeBars(200, startSec, 4 * 3600, (i) => 90_000 - i * 100);
-    const spotRes = runBtcHistoricalReplay(h4, d1, {
+    const h4 = makeBars(200, startSec, 4 * 3600, (i) => 90_000 - 150 * (i % 40) + 2_000 * Math.floor(i / 40));
+    const baseOpts = {
       days: 30,
       initialVaultThb: 0,
       initialBotThb: 3000,
       riskPerTradePct: 2,
       skimTriggerPct: 5,
-      skimMode: 'COMPOUND',
-      maxDrawdownPct: 25,
-      costModel: 'BINANCE_SPOT',
+      skimMode: 'COMPOUND' as const,
+      maxDrawdownPct: 100,
       macroGuardEnabled: true,
       usdThb: 34,
-    });
-    expect(spotRes.trades.some((t) => t.side === 'SHORT')).toBe(false);
+    };
+    const perpRes = runBtcHistoricalReplay(h4, d1, { ...baseOpts, costModel: 'BINANCE_PERP' });
+    const spotRes = runBtcHistoricalReplay(h4, d1, { ...baseOpts, costModel: 'BINANCE_SPOT' });
+    expect(perpRes.trades.filter((t) => t.side === 'SHORT').length).toBeGreaterThan(0);
+    expect(spotRes.trades.filter((t) => t.side === 'SHORT')).toHaveLength(0);
+    expect(spotRes.trades.length).toBeLessThanOrEqual(perpRes.trades.length);
   });
 
   it('produces deterministic regimeTimingNull, mtmMaxDrawdownR, and totalRWithoutTop5 in replay (P0-2)', () => {
@@ -213,8 +219,23 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     expect(r1.regimeTimingNull).toBeDefined();
     expect(r1.regimeTimingNull.samples).toBe(2_000);
     expect(r1.regimeTimingNull.pValue).toBe(r2.regimeTimingNull.pValue);
-    expect(typeof r1.botQuant.mtmMaxDrawdownR).toBe('number');
-    expect(typeof r1.botQuant.totalRWithoutTop5).toBe('number');
+    // reviews#76: values, not types. Independent oracles from the trade list (rounded to 2 dp per trade).
+    const rs = r1.trades.map((t) => t.rMultiple);
+    expect(rs.length).toBeGreaterThan(5); // precondition: dropping the top 5 leaves something
+    const withoutTop5 = [...rs].sort((a, b) => b - a).slice(5).reduce((a, b) => a + b, 0);
+    expect(Math.abs(r1.botQuant.totalRWithoutTop5 - withoutTop5)).toBeLessThan(0.005 * rs.length + 0.01);
+    let eq = 0;
+    let peak = 0;
+    let closedDd = 0;
+    for (const r of rs) {
+      eq += r;
+      peak = Math.max(peak, eq);
+      closedDd = Math.max(closedDd, peak - eq);
+    }
+    expect(closedDd).toBeGreaterThan(0); // precondition: the fixture has a drawdown
+    expect(Math.abs(r1.botQuant.maxDrawdownR - closedDd)).toBeLessThan(0.005 * rs.length + 0.01);
+    // MTM drawdown also sees intrabar excursions, so it can never be below the closed-trade drawdown
+    expect(r1.botQuant.mtmMaxDrawdownR).toBeGreaterThanOrEqual(r1.botQuant.maxDrawdownR);
   });
 
   it('updates HWM in COMPOUND mode on winning replay trades (E-M6)', () => {
@@ -238,7 +259,8 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       skimTriggerPct: { toString: () => '5' },
       skimMode: 'HYBRID_50_50',
       maxDrawdownPct: { toString: () => '18' },
-      costModel: 'BINANCE_PERP',
+      // Production runs BINANCE_SPOT (exchange mode forces it); PERP-only cases opt in explicitly. reviews#40
+      costModel: 'BINANCE_SPOT',
       botEnabled: true,
       turtleEnabled: true,
       macroGuardEnabled: true,

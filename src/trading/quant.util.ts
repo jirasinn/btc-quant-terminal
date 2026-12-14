@@ -9,10 +9,15 @@ export const MAX_CONCURRENT_TURTLE = 1; // Single focused BTC trend position at 
 
 export const D1_MACRO_EMA_PERIOD = 50;
 
-/** Round-trip trading cost (commission + half-spread slippage) as a fraction of notional. */
+/**
+ * Round-trip exchange commission (taker fee on both legs) as a fraction of notional.
+ * Slippage is NOT part of this rate: the replay models it separately through
+ * ReplayOptions.entrySlippageBps / stopSlippageBps (default 0 bps), and live R already uses the
+ * actual average fill prices. reviews#65
+ */
 export const COST_MODEL_ROUND_TRIP_RATE: Record<CostModel, number> = {
-  BINANCE_PERP: 0.001, // 0.10% round-trip (0.05% each side: taker + tight BTC book)
-  BINANCE_SPOT: 0.002, // 0.20% round-trip (0.10% each side: standard Spot taker)
+  BINANCE_PERP: 0.001, // 0.10% round-trip (0.05% taker fee each side)
+  BINANCE_SPOT: 0.002, // 0.20% round-trip (0.10% VIP0 Spot taker fee each side)
 };
 
 export const VENUE_ORDER_FILTERS: Record<
@@ -295,7 +300,8 @@ export function computeRatchetedTrailingStop(
 }
 
 /**
- * Computes round-trip BTC execution cost (fees + slippage) in USD.
+ * Computes round-trip BTC commission in USD (fees only, no slippage term; see
+ * COST_MODEL_ROUND_TRIP_RATE). reviews#65
  */
 export function computeBtcTradeCostsUsd(
   entryPrice: Decimal | string | number,
@@ -408,6 +414,9 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
       grossLossR += Math.abs(r);
       currentStreak = currentStreak < 0 ? currentStreak - 1 : -1;
       if (Math.abs(currentStreak) > maxLossStreak) maxLossStreak = Math.abs(currentStreak);
+    } else {
+      // A scratch (exactly 0R) trade is neither a win nor a loss and breaks any running streak. reviews#40
+      currentStreak = 0;
     }
   }
 
