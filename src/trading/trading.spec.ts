@@ -936,16 +936,19 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       usdThb: '34',
       updatedAt: new Date(t2).toISOString(),
     } as any);
-    jest.useRealTimers();
     // Positive control: happy-path ticks advance watermark!
     expect(upsertCalls.length).toBeGreaterThanOrEqual(1);
     expect(upsertCalls[upsertCalls.length - 1].getTime()).toBe(t2);
 
-    // position.findMany throws -> must NOT advance watermark
+    // position.findMany throws -> must NOT advance watermark.
+    // Keep fake time at the tick's own timestamp: with real timers this tick would be
+    // dropped as stale before findMany runs, and the assertion would pass vacuously (reviews#3).
     upsertCalls.length = 0;
-    (svc as any).prisma.position.findMany = jest.fn(async () => {
+    const throwingFindMany = jest.fn(async () => {
       throw new Error('DB blip');
     });
+    (svc as any).prisma.position.findMany = throwingFindMany;
+    jest.setSystemTime(t2 + 40_000);
     await svc.handleLiveTick({
       symbol: 'BTCUSDT',
       price: '95100',
@@ -957,6 +960,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       usdThb: '34',
       updatedAt: new Date(t2 + 40_000).toISOString(),
     } as any);
+    jest.useRealTimers();
+    // Reachability control: the tick was evaluated (not dropped as stale) and hit the failing read.
+    expect(throwingFindMany).toHaveBeenCalled();
     expect(upsertCalls).toHaveLength(0);
 
     // Monotonic watermark: older t1 < storedWatermark (t2) must NOT overwrite
@@ -1036,5 +1042,111 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
         entryNote: 'test',
       }),
     ).rejects.toThrow('stop_events insert failed');
+  });
+
+  it('ratchet: positionStopEvent.create failure rolls back the stop move and rejects; no TRAIL alert (#6)', async () => {
+    const { svc } = makeTradingMock();
+    // Committed state + a tiny tx emulation: writes inside $transaction are staged and only
+    // committed when the callback resolves, like Postgres. A stop event written outside the
+    // tx (or a swallowed create error) would leave the stop moved with no history row.
+    const committed = {
+      id: 'pos-r6',
+      venue: 'PAPER',
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      status: 'OPEN',
+      isSimulated: false,
+      trailLocked: false,
+      entryPrice: { toString: () => '90000' },
+      stopLoss: { toString: () => '88000' } as { toString(): string },
+      initialStopLoss: { toString: () => '88000' },
+      openedAt: new Date(Date.UTC(2026, 11, 8, 9, 0, 0)),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => [{ ...committed }]);
+    const createStopEvent = jest.fn(async () => {
+      throw new Error('stop_events insert failed');
+    });
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) => {
+      let staged: { toString(): string } | null = null;
+      const tx = {
+        position: {
+          updateMany: jest.fn(async ({ data }: any) => {
+            staged = data.stopLoss;
+            return { count: 1 };
+          }),
+        },
+        positionStopEvent: { create: createStopEvent },
+      };
+      const out = await fn(tx);
+      if (staged) committed.stopLoss = staged;
+      return out;
+    });
+    const alertSpy = jest.spyOn(svc as any, 'dispatchAlert').mockResolvedValue(undefined);
+
+    // Donchian low 10 = 89,000 > current stop 88,000 -> the ratchet wants to move the stop up.
+    await expect(svc.ratchetTrailingStops(96_000, 89_000)).rejects.toThrow('stop_events insert failed');
+
+    expect(createStopEvent).toHaveBeenCalledTimes(1); // reachability: the move was attempted
+    expect(committed.stopLoss.toString()).toBe('88000'); // rolled back with the failed history write
+    expect(alertSpy).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ event: 'TRAIL_LOCKED' }));
+    svc.onModuleDestroy();
+  });
+
+  it('runSerialized warns when an operation held the lock longer than 60s, and not below it (reviews#5)', async () => {
+    const { svc } = makeTradingMock();
+    const warnSpy = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+    jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 8, 10, 0, 0));
+    try {
+      const hold = (ms: number) =>
+        (svc as any).runSerialized(async () => {
+          jest.setSystemTime(Date.now() + ms); // the operation "takes" ms while holding the lock
+          return 'done';
+        });
+
+      await expect(hold(59_000)).resolves.toBe('done');
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('Serialized operation took'));
+
+      await expect(hold(61_000)).resolves.toBe('done');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Serialized operation took 61000ms'));
+    } finally {
+      jest.useRealTimers();
+      svc.onModuleDestroy();
+    }
+  });
+
+  it('PAPER replay with NO stop-event history never falls back to the current (trailed) stop from openedAt (#6)', async () => {
+    const t0 = Date.UTC(2026, 11, 8, 9, 50, 0);
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: new Date(t0) })),
+      upsert: jest.fn(async () => ({})),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-nohist',
+        venue: 'PAPER',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '95000' }, // trailed up from 88,000; history rows missing
+        openedAt: new Date(t0),
+      },
+    ]);
+    const historyRead = jest.fn(async () => []);
+    (svc as any).prisma.positionStopEvent = { findMany: historyRead };
+    // An old bar below the CURRENT stop (95k) but above the initial stop (88k).
+    (svc as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor((t0 + 60_000) / 1000), open: 89900, high: 90000, low: 89500, close: 89800, volume: 1 },
+    ]);
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue(null);
+    const errSpy = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+
+    expect(await svc.reconcileMissedStops()).toBe(0);
+
+    expect(historyRead).toHaveBeenCalled(); // reachability: the replay looked for history
+    expect(closeSpy).not.toHaveBeenCalled(); // no retroactive close at a stop that did not exist then
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('pos-nohist'));
+    svc.onModuleDestroy();
   });
 });

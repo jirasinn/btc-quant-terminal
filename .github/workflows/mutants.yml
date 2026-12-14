@@ -1,0 +1,33 @@
+name: Regression mutants
+
+# Re-introduces the shape of every fixed review finding (scripts/mutants/registry.json) in a
+# temp copy and requires the guarding tests to fail. Too slow for every PR, so it runs nightly,
+# on demand, and on PRs that change the registry itself. A red run means a test that used to
+# guard a fixed bug no longer does (or an entry needs re-anchoring after a refactor).
+on:
+  schedule:
+    - cron: '17 19 * * *' # 02:17 Asia/Bangkok
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'scripts/mutants/**'
+      - '.github/workflows/mutants.yml'
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Run regression mutants
+        run: node scripts/mutants/run.mjs
