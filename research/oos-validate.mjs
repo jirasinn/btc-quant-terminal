@@ -440,6 +440,8 @@ const trail365RetPct =
 
 const isBase = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.001 });
 const isRealisticSpotCost = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.002, stopSlipRate: 0.0005 });
+// reviews#49: the deployed BINANCE_SPOT mode is LONG-only; report that exact config (Spot 0.20% round trip + 0.05% stop slip).
+const isSpotLongOnly = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.002, stopSlipRate: 0.0005, longOnly: true });
 
 // 2. Real Binance Futures Perp + Real Historical 8h Funding (2023-12-15 -> 2026-12-04)
 const fapiH4 = await loadOrFetchKlines(
@@ -494,6 +496,16 @@ const oosBtc2019_2023 = runFrozenTurtle({
   costRate: 0.001,
   stopSlipRate: 0.0005,
 });
+// reviews#49: deployed Spot LONG-only config on the 2019-2023 out-of-sample window.
+const oosBtc2019_2023SpotLongOnly = runFrozenTurtle({
+  h4Bars: h4Oos,
+  d1Bars: d1Oos,
+  evalStartMs: OOS_START,
+  evalEndMs: OOS_END,
+  costRate: 0.002,
+  stopSlipRate: 0.0005,
+  longOnly: true,
+});
 
 // 4. Cross-Asset ETHUSDT & SOLUSDT (2023-12-15 -> 2026-12-04) — ZERO tuning!
 const ethH4 = await loadOrFetchKlines('ethusdt_4h_3y.json', 'https://api.binance.com/api/v3/klines', 'ETHUSDT', '4h', IS_START - 30 * 86400_000, IS_END);
@@ -521,8 +533,10 @@ const results = {
   },
   inSample_BTC_010pct: isBase,
   inSample_BTC_020pct_stopSlip: isRealisticSpotCost,
+  inSample_BTC_SpotLongOnly_020pct_stopSlip: isSpotLongOnly,
   inSample_BTC_Perp_RealFunding: isPerpWithFunding,
   oos_BTC_2019_2023: oosBtc2019_2023,
+  oos_BTC_2019_2023_SpotLongOnly_020pct_stopSlip: oosBtc2019_2023SpotLongOnly,
   oos_ETH_3Y: oosEth,
   oos_SOL_3Y: oosSol,
 };

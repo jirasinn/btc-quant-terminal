@@ -1,0 +1,268 @@
+# LIVE Runbook — ขั้นตอนก่อนและหลังเปิด `BINANCE_LIVE` (เงินจริง)
+
+เอกสารนี้คือขั้นตอนเปลี่ยนบอทจาก `BINANCE_TESTNET` ไปเป็น `BINANCE_LIVE`
+
+- **ตอนนี้ยังไม่เปิด LIVE**
+- การเปิด LIVE เป็นการตัดสินใจของเจ้าของเท่านั้น
+- ทุกขั้นต้องทำบน VPS ตาม [`DEPLOY-VPS-TH.md`](../DEPLOY-VPS-TH.md)
+- **ไม่มี secret ในเอกสารนี้ และห้ามใส่ secret ลงไป**
+
+> สัญลักษณ์
+> - `[R]` = อ้างเอกสาร Binance หรือเอกสารภายนอก ต้องตรวจกับเอกสารฉบับปัจจุบันก่อนทำ
+> - `⏳ pending` = ต้องรอโค้ดที่ยังไม่ได้ทำ
+> - `reviews#N` = เลข issue ใน review tracker ส่วนตัวของโปรเจกต์
+
+---
+
+## 0. เงื่อนไขก่อนเริ่ม (ต้องครบทุกข้อ)
+
+1. **Gate A ใน [`FORWARD_TEST.md`](../FORWARD_TEST.md) §8 ผ่านครบ**
+   - soak E1–E7 + สะอาด 3 วันบน SHA ที่จะใช้จริง
+   - รีวิวทั้งระบบผ่าน
+   - รายการก่อน LIVE ใน reviews#40 กลุ่ม (a) ปิดครบ
+   - มี mainnet twin / evaluator / version stamp แล้ว (reviews#46, #47, #48)
+2. **⏳ pending reviews#53:** ต้องมีขั้นตอนตั้งยอด "พอร์ตบอท" ในแอปให้ตรงกับ USDT จริงใน sub-account
+   - ตอนนี้ยังไม่มีวิธีที่ปลอดภัย: รีเซ็ตบัญชีถูกปิดในโหมด exchange และ**ห้ามใช้ปุ่มเติมเงิน/โอนจำลอง**
+   - **ยังไม่มีข้อนี้ = ห้ามเปิด LIVE**
+3. **⏳ pending reviews#51:**
+   - เพดานมูลค่าต่อคำสั่ง `LIVE_MAX_ORDER_NOTIONAL_USD`
+   - การตรวจสิทธิ์ key อัตโนมัติก่อน arm
+   - การตรวจ clock skew ในแอป
+   
+   **ยังไม่มีโค้ดเหล่านี้ = ห้ามเปิด LIVE**
+   - ข้อนี้เป็นส่วนหนึ่งของ Gate A (ข้อ 1) ไม่มีทางยกเว้น
+   - ขั้นตอนมือในหัวข้อ 2–4 ต้องทำทุกครั้ง**เพิ่มจาก**โค้ด ใช้แทนโค้ดไม่ได้
+4. **ทุนที่ใช้:** เงินที่ยอมเสียได้ทั้งก้อนเท่านั้น
+   - ที่ทุนเล็ก กำไรที่คาดหวังต่ำกว่าค่า VPS (README หัวข้อ *What to Expect*)
+   - LIVE ช่วงแรกคือการพิสูจน์ execution ไม่ใช่รายได้
+
+---
+
+## 1. Sub-account เฉพาะบอท
+
+1. ใน Binance สร้าง **sub-account** สำหรับบอทนี้โดยเฉพาะ
+   - ตรวจเงื่อนไขการเปิด sub-account ของบัญชีตัวเองใน Binance [R]
+   - ถ้าเปิดไม่ได้ **ให้หยุดและตัดสินใจร่วมกับ reviewer ก่อน** อย่าใช้บัญชีหลักที่มีเงินส่วนตัวปนอยู่
+2. โอนเข้าเฉพาะ **USDT ที่เป็นทุนบอท**
+   - **ไม่ถือ BTC ส่วนตัว และไม่ถือเหรียญอื่น**ใน sub-account นี้
+   - ตอนนี้ยังไม่มีเพดาน notional ในแอป **ยอดเงินใน sub-account จึงเป็นเพดานจริงตัวเดียว**
+3. **ห้ามซื้อขายด้วยมือใน sub-account นี้** และห้ามเปิดไม้ MANUAL ในโหมด LIVE
+   - ระบบกระทบยอด (reconcile) ถือว่า BTC ที่เกิน `EXCHANGE_BASELINE_BTC` เป็นของไม้บอท
+   - ถ้าซื้อมือเพิ่ม ยอดจะไม่ตรงและ Circuit Breaker จะล็อก
+4. อย่าเปิดใช้ "จ่ายค่าธรรมเนียมด้วย BNB" จนกว่าวิธีบันทึกค่าธรรมเนียมใน reviews#52 จะสรุป
+
+---
+
+## 2. API key: Spot อย่างเดียว ปิดถอน ล็อก IP
+
+สร้าง key **ใน sub-account** (ไม่ใช่บัญชีหลัก) [R]
+
+| ตั้งค่า | ต้องเป็น |
+| :--- | :--- |
+| ชนิด key | แบบ HMAC (System generated) เพราะแอป sign ด้วย HMAC-SHA256 [R] |
+| Enable Reading | เปิด |
+| Enable Spot & Margin Trading | เปิด (ต้องใช้สำหรับ Spot) โดย**ไม่เปิดใช้ margin account** ใน sub-account |
+| Enable Withdrawals | **ปิด** |
+| Enable Futures / Margin Loan / Universal Transfer / Internal Transfer / Options | **ปิดทั้งหมด** |
+| IP access restriction | **Restrict to trusted IPs** ใส่เฉพาะ IP public ของ VPS |
+
+หา IP ขาออกของ VPS
+```bash
+curl -4 -s https://checkip.amazonaws.com      # IPv4
+curl -6 -s https://checkip.amazonaws.com      # ถ้ามีผล แปลว่า VPS มี IPv6 ขาออกด้วย
+```
+ถ้า VPS มี IPv6 ให้ตรวจว่า Binance เห็นการเรียกจากแอปเป็น IP ไหน แล้วใส่ IP ที่ใช้จริงใน whitelist [R] ข้อ 7 จะยืนยันเส้นทางของแอปเองอีกชั้น
+
+- **เก็บ secret ไว้ในที่ปลอดภัย** (password manager)
+- ห้ามวางใน chat, ห้ามวางใน issue, ห้าม commit
+- หมุน key ใหม่ทุก ~90 วัน หรือทันทีที่สงสัยว่ารั่ว
+
+---
+
+## 3. ตรวจสิทธิ์ key จริงจากเครื่อง VPS
+
+ใช้ endpoint `GET /sapi/v1/account/apiRestrictions` [R: Binance Wallet API] ซึ่งต้อง sign
+
+- **ห้ามใช้ `curl` ที่พิมพ์ secret ลงไปในคำสั่ง** (จะติดอยู่ใน shell history)
+- สคริปต์ด้านล่างถาม key/secret แบบไม่แสดงบนจอ และไม่บันทึกลงไฟล์
+- **ต้องรันบน VPS** เพราะ key ล็อก IP ไว้
+
+```bash
+python3 - <<'EOF'
+import getpass, hashlib, hmac, json, time, urllib.parse, urllib.request
+key = getpass.getpass("LIVE API key: ").strip()
+secret = getpass.getpass("LIVE API secret: ").strip()
+BASE = "https://api.binance.com"
+
+def signed(path):
+    q = urllib.parse.urlencode({"timestamp": int(time.time() * 1000), "recvWindow": 5000})
+    sig = hmac.new(secret.encode(), q.encode(), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(f"{BASE}{path}?{q}&signature={sig}", headers={"X-MBX-APIKEY": key})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+r = signed("/sapi/v1/account/apiRestrictions")
+want = {  # [R] field names per Binance docs at time of writing; check the current docs
+    "ipRestrict": True, "enableReading": True, "enableSpotAndMarginTrading": True,
+    "enableWithdrawals": False, "enableInternalTransfer": False, "permitsUniversalTransfer": False,
+    "enableMargin": False, "enableFutures": False, "enableVanillaOptions": False,
+    "enablePortfolioMarginTrading": False,
+}
+ok = True
+for k, v in want.items():
+    got = r.get(k, "<missing>")
+    ok = ok and got == v
+    print(("OK  " if got == v else "BAD ") + f"{k} = {got} (want {v})")
+acct = signed("/api/v3/account")
+print("non-zero balances:", [(b["asset"], b["free"], b["locked"]) for b in acct.get("balances", [])
+                             if float(b["free"]) or float(b["locked"])])
+print("RESULT:", "PASS" if ok else "FAIL")
+EOF
+```
+
+**ต้องได้ `RESULT: PASS` และยอดที่ไม่เป็นศูนย์ต้องมีแค่ USDT ทุนบอท**
+
+- ถ้ามี field ไหนขึ้น `<missing>` ให้เทียบชื่อ field กับเอกสาร Binance ปัจจุบัน [R]
+- ถ้าได้ error เรื่อง IP หรือ signature ให้กลับไปตรวจข้อ 2
+
+ในอนาคตแอปจะตรวจข้อนี้เองตอนบูตและปฏิเสธการ arm ถ้าสิทธิ์ไม่ถูก ⏳ pending reviews#51
+
+---
+
+## 4. ตรวจนาฬิกา
+
+```bash
+timedatectl          # ต้องเป็น "System clock synchronized: yes"
+```
+แล้วรันสคริปต์เทียบเวลา Binance ใน `DEPLOY-VPS-TH.md` ขั้น 1.7 ต้องต่างกันไม่เกิน ±500 ms
+
+Binance ปฏิเสธคำสั่งที่ timestamp ล้ำหน้าเวลา server หรือเก่ากว่า `recvWindow` [R] (แอปตั้ง `recvWindow` ไว้ 5000 ms) ถ้านาฬิกาเพี้ยน บอทจะส่งคำสั่งใหม่ไม่ได้ แต่ SL ที่วางบน Binance แล้วยังทำงาน
+
+---
+
+## 5. ค่าใน `.env.prod` สำหรับ LIVE
+
+```dotenv
+EXECUTION_MODE=BINANCE_LIVE
+# ต้องใส่เอง เพราะค่า default ใน compose คือ testnet
+BINANCE_BASE_URL=https://api.binance.com
+BINANCE_API_KEY=<live key>
+BINANCE_API_SECRET=<live secret>
+BINANCE_LIVE_ARMED=true
+EXCHANGE_BASELINE_BTC=0
+SPOT_ORDER_TYPE=LIMIT_IOC
+MAX_SLIPPAGE_BPS=35
+# ⏳ pending reviews#51: ยังไม่มีในโค้ด ใส่ไปก็ไม่มีผล
+# LIVE_MAX_ORDER_NOTIONAL_USD=
+```
+
+- **`BINANCE_BASE_URL`:** compose ตั้งค่า default เป็น `https://testnet.binance.vision`
+  - ถ้าไม่ใส่ `https://api.binance.com` เอง แอปจะปฏิเสธทุกคำสั่ง (โหมด LIVE ยอมเฉพาะโฮสต์ `api*.binance.com`)
+  - กรณีนี้แอปปลอดภัย แต่บอทใช้งานไม่ได้
+- **`BINANCE_LIVE_ARMED`:** ถ้าไม่ใช่ `true` แอปจะปฏิเสธทุกคำสั่ง signed รวมถึงการอ่านยอดและ reconcile
+- **`EXCHANGE_BASELINE_BTC`** = จำนวน BTC ในบัญชีที่**ไม่ใช่**ของไม้บอท
+  - sub-account ที่เริ่มด้วย 0 BTC → ใส่ `0`
+  - ถ้ามี BTC ค้างอยู่ก่อน ให้ใส่จำนวนนั้นพอดี
+- ตั้งสิทธิ์ไฟล์ให้ถูก: `chmod 600 .env.prod`
+
+---
+
+## 6. ลำดับการ arm (ทำทีละขั้น ห้ามข้าม)
+
+**ก่อนเริ่ม:**
+- ไม่อยู่ในช่วง ±10 นาทีรอบแท่ง 4 ชม. ปิด (เวลาไทย 03/07/11/15/19/23:00)
+- เจ้าของว่างดูระบบได้อย่างน้อย 24 ชม. หลัง arm
+
+1. **ฝั่ง testnet ต้องว่าง:** ไม่มีไม้ `OPEN`/`CLOSING` และไม่มีออเดอร์ `PENDING`/`UNKNOWN`
+   - ใช้ SQL ใน `DEPLOY-VPS-TH.md` ข้อ 7.1
+   - ถ้ามีไม้ TURTLE เปิดอยู่ ให้รอจนปิดตามกฎ
+   - ถ้ามีไม้จาก venue อื่นค้าง บอทจะล็อกตัวเองตอนบูตในโหมดใหม่
+2. **หยุดการเข้าไม้ใหม่:** กด **🛑 Emergency Kill Switch** แบบ**ไม่ flatten** (หรือ `/kill` ใน LINE)
+   - บอทจะถูกปิดและ Circuit Breaker ล็อก
+   - ไม่มีไม้ จึงไม่มีอะไรถูกขาย
+3. **Backup:** `./scripts/backup-db.sh` ต้องจบด้วย exit 0
+4. **ตรวจ key** ด้วยสคริปต์ในข้อ 3 ต้องได้ `PASS` และตรวจนาฬิกาตามข้อ 4
+5. **เก็บค่า testnet ไว้ใช้ถอยกลับ:** `cp .env.prod .env.prod.testnet && chmod 600 .env.prod.testnet` แล้วแก้ `.env.prod` ตามข้อ 5
+6. **เริ่มใหม่ด้วยค่า LIVE:**
+   ```bash
+   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d btc-terminal
+   ```
+7. **ตรวจหลังบูต** (อ่านอย่างเดียว)
+   ```bash
+   KEY=$(grep '^BTC_API_KEY=' .env.prod | cut -d= -f2-)
+   H=http://<tailscale-ip>:3006/api
+   curl -s -H "X-API-Key: $KEY" $H/trading/execution/status       # mode=BINANCE_LIVE, baseUrl=https://api.binance.com, configured=true, liveArmed=true
+   curl -s -H "X-API-Key: $KEY" $H/trading/execution/balance      # ต้องตรงกับยอดใน Binance UI
+   curl -s -H "X-API-Key: $KEY" $H/trading/execution/open-orders  # ต้องว่าง
+   curl -s -X POST -H "X-API-Key: $KEY" $H/trading/execution/reconcile   # ต้องผ่าน
+   ```
+   - ข้อนี้ยืนยันว่าแอปเรียก Binance ได้จริงจาก IP ที่ whitelist และนาฬิกาตรง
+   - ต้องไม่มี LINE แจ้งเตือนเรื่อง cross-venue
+8. **ตั้งยอดพอร์ตบอทให้ตรงกับ USDT จริง** ตามขั้นตอนของ reviews#53 (⏳ pending)
+   - จดยอด USDT เริ่มต้น, ยอดพอร์ตบอทในแอป และอัตรา FX
+9. **เปิดบอท:**
+   ```bash
+   curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+     -d '{"enableBot":true}' $H/trading/execution/reset-circuit-breaker
+   ```
+   - ถ้ามีไม้ `CLOSING` หรือไม้จาก venue อื่น ระบบจะไม่ยอมปลดล็อก
+10. **บันทึก**ลง `FORWARD_TEST.md` §12
+    - วันเวลาที่ arm
+    - image SHA
+    - ยอดเริ่มต้น
+    - ผลตรวจ key
+    - ผู้ตัดสินใจ
+
+หลัง arm ถ้าตลาดยังเป็นขาลง (D1 BEAR) **บอทจะไม่เข้าไม้เลย** เป็นเรื่องปกติ
+
+---
+
+## 7. สิ่งที่ต้องเช็ก
+
+**วันแรกหลัง arm** และทุกวันหลังจากนั้น
+- `/api/health` เป็น `ok`
+- reconcile ผ่านทุกรอบ
+- open orders บน Binance UI ตรงกับในแอป
+- ไม่มี Circuit Breaker
+- สรุปรายวันทาง LINE มาตามปกติ
+
+**เมื่อไม้ LIVE ไม้แรกเกิด** (อาจเป็นหลายสัปดาห์หลัง arm) ภายใน 10 นาทีต้องเห็น
+1. ใน Binance UI: คำสั่ง BUY fill แล้ว และมีคำสั่ง **STOP_LOSS_LIMIT** ฝั่งขายค้างอยู่ โดย stop price ตรงกับ SL ในแอป
+2. ในตาราง `exchange_orders`
+   - `ENTRY_BUY` เป็น `FILLED`
+   - `commission` มากกว่า 0 และมี `commission_asset` (บน testnet ค่านี้เป็น 0 เสมอ ไม้แรกบน LIVE จึงเป็นครั้งแรกที่เส้นทางค่าธรรมเนียมทำงานจริง)
+   - `INITIAL_SL` เป็น `NEW`
+3. ขนาดไม้: ความเสี่ยงของไม้ (initial risk) ≈ 1% ของพอร์ตบอท
+4. reconcile ผ่าน
+5. เทียบกับ twin: แท่งสัญญาณเดียวกัน และ SL เริ่มต้นเดียวกัน (`FORWARD_TEST.md` §6a)
+
+**ทุกครั้งที่แท่ง 4 ชม. ปิดระหว่างถือไม้**
+- SL ใหม่ (`TRAILING_SL`) ถูกวางบน Binance และตัวเก่าถูกยกเลิก
+- ต้องไม่มี SL ซ้อนกันสองตัว และต้องไม่มีช่วงที่ไม่มี SL
+
+**เมื่อปิดไม้**
+- บันทึกราคาออกและค่าธรรมเนียมแล้ว
+- สมุดบัญชีรวมเป็น 0
+- reconcile ผ่าน
+- บันทึก drift ของ R เทียบกับ twin (`FORWARD_TEST.md` §6b)
+
+---
+
+## 8. หยุดฉุกเฉิน / ถอยกลับ (เรียงจากเบาไปหนัก)
+
+| ระดับ | ทำอะไร | ผล |
+| :--- | :--- | :--- |
+| 1. หยุดเข้าไม้ใหม่ | Kill Switch **ไม่ flatten** (ปุ่ม 🛑, `/kill` ใน LINE, หรือ `POST /api/trading/execution/kill-switch` ด้วย `{"reason":"...","flatten":false}`) | ปิดบอท + ล็อก CB + ยกเลิกเฉพาะคำสั่งเข้าไม้ **SL บน Binance ยังอยู่** (ข้อความยืนยันบนหน้าเว็บยังเขียนไม่ตรงกับพฤติกรรมนี้ กำลังแก้ reviews#55) |
+| 2. ปิดไม้ทั้งหมด | Kill Switch **flatten** (`/kill flatten` หรือ `"flatten":true`) | ปิดทีละไม้ แล้วดูผลรายไม้ (`CLOSED` / `SL_RESTORED` / `FAILED`) ถ้ามี `FAILED` ให้จัดการใน Binance UI ด้วยมือ แล้ว reconcile |
+| 3. Disarm | ตั้ง `BINANCE_LIVE_ARMED=false` แล้ว `up -d btc-terminal` | แอปปฏิเสธทุกคำสั่ง signed จึงดูแล SL และ reconcile ไม่ได้ แต่ SL ที่วางบน Binance แล้วยังทำงาน **ทำหลังระดับ 1 หรือ 2 เท่านั้น** |
+| 4. สงสัยว่า key หรือ VPS ถูกเจาะ | ลบ API key ใน Binance ทันที → `docker compose ... stop btc-terminal` → หมุน secret ทุกตัวใน `.env.prod` | คำสั่งที่ค้างบน Binance**ยังอยู่**หลังลบ key [R] ต้องตรวจและจัดการเองใน Binance UI หลังจัดการมือ ยอดในแอปจะไม่ตรงกับ Binance ต้อง audit กับ reviewer ก่อน arm ใหม่ |
+
+**ถอยกลับไป testnet**
+- ทำได้เมื่อไม่มีไม้ LIVE `OPEN`/`CLOSING` แล้วเท่านั้น
+- ขั้นตอน: `cp .env.prod.testnet .env.prod` → `up -d btc-terminal` → reconcile
+- ลบไฟล์ `.env.prod.testnet` เมื่อไม่ใช้แล้ว เพราะมี secret
+
+**ทุกครั้งที่ใช้ระดับ 2 ขึ้นไป** ให้บันทึกเหตุการณ์ลง `FORWARD_TEST.md` §12 และเปิด issue ใน review tracker
+
+---
+*ตรวจกับโค้ด commit `c01bb44` (2026-12-14) ได้แก่ การล็อกโฮสต์ LIVE, `BINANCE_LIVE_ARMED`, cross-venue lock และพฤติกรรม Kill Switch ตาม `src/trading/execution.adapter.ts` และ `src/trading/trading.service.ts`*

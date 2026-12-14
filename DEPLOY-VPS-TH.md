@@ -1,134 +1,345 @@
 # คู่มือเอาบอท BTC ขึ้น Server (VPS) รัน 24/7 แบบละเอียดทีละขั้น
 
-คู่มือนี้ออกแบบสำหรับคนไม่เคยทำ DevOps — ก๊อปวางตามทีละขั้น (ใช้เวลาประมาณ **10–15 นาที**) จบแล้วคุณ **ปิดคอมที่บ้านได้เลย** บอทจะรันให้ 24 ชม. พร้อมแจ้งเตือนเข้า LINE และมีหน้าเว็บ **Portainer** ให้คลิกสั่ง Restart/ดู Log ได้โดยไม่ต้องเข้าจอดำอีก!
+คู่มือนี้ตรงกับ `docker-compose.prod.yml` ใน repo ซึ่งมี 5 service
+
+| service | หน้าที่ |
+| :--- | :--- |
+| `postgres` | ฐานข้อมูล |
+| `redis` | lock/cache |
+| `db-init` | รัน migration ครั้งเดียวแล้วจบ |
+| `btc-terminal` | ตัวบอท + หน้าเว็บ |
+| `line-bot` | แจ้งเตือน LINE |
+
+- หน้าเว็บเข้าได้ผ่าน **Tailscale** เท่านั้น
+- LINE webhook ออกอินเทอร์เน็ตผ่าน **Tailscale Funnel**
+- ไม่มี cloudflared และไม่มี Portainer
+
+image ทุกตัวดึงสำเร็จรูปจาก GHCR ตาม tag ที่ pin ไว้ใน `.env.prod` เครื่อง VPS ไม่ได้ build โค้ดเอง
+
+> **เรื่องเงิน:** ค่า VPS ~160–200 บาท/เดือน **สูงกว่า**กำไรที่คาดหวังของบอทที่ทุนปัจจุบัน (~฿10–40/เดือน ดู README หัวข้อ *What to Expect*) VPS นี้ใช้ร่วมกับ line-bot ด้วย ให้มองเป็นค่าเรียน ไม่ใช่การลงทุน
 
 ---
 
-## ขั้นที่ 0: เตรียม 3 อย่างก่อนเริ่ม
-1. **อัปโหลดโค้ด `btc-quant-terminal` ขึ้น GitHub** ของคุณ (ตั้งเป็น Repo ใหม่ชื่อ `btc-quant-terminal`)
-   - *เช็กด้วยว่า* `line-webhook-bot-go` บน GitHub ตั้งเป็น Public (หรือถ้าเป็น Private ให้ `git clone` ลง VPS แยกอีกโฟลเดอร์)
-2. **สมัคร Tailscale ฟรี** ที่ https://tailscale.com (ล็อกอินด้วย Google/GitHub แล้วโหลดแอป **Tailscale** ติดมือถือ + PC ไว้เลย)
-3. **เช่า VPS (งบ ~160–200 บาท/เดือน)**
-   - แนะนำ **Hetzner** (แผน **CX22 · 4 GB RAM · ~€4/เดือน**) หรือ **DigitalOcean / Vultr** (แผน **2 GB RAM · Ubuntu 24.04 LTS · โซน Singapore**)
-   - ตอนสร้างเครื่อง เลือกระบบปฏิบัติการเป็น **Ubuntu 24.04 LTS** และตั้งรหัสผ่าน root (หรือ SSH Key)
+## ขั้นที่ 0: เตรียมก่อนเริ่ม
+1. **บัญชี Tailscale** (ฟรี) ที่ https://tailscale.com ลงแอป Tailscale ไว้ในมือถือและ PC
+2. **SSH key บน PC** ถ้ายังไม่มี ให้เปิด PowerShell แล้วรัน `ssh-keygen -t ed25519` (ตั้ง passphrase ด้วย)
+3. **เช่า VPS** Ubuntu 24.04 LTS RAM 2–4 GB (เช่น Hetzner CX22 หรือ DigitalOcean/Vultr โซน Singapore)
+   - ตอนสร้างเครื่องให้ใส่ **SSH public key** (`~/.ssh/id_ed25519.pub`) **ไม่ใช้รหัสผ่าน root**
+   - จดวิธีเข้า console ฉุกเฉินของผู้ให้บริการไว้ด้วย เผื่อล็อกตัวเองออกจาก SSH
 
 ---
 
-## ขั้นที่ 1: เข้าเครื่อง VPS แล้วลง Docker + Tailscale (ทำครั้งเดียว)
+## ขั้นที่ 1: เข้าเครื่องครั้งแรก + ปิดช่องโหว่พื้นฐาน (ทำครั้งเดียว)
 
-เปิด PowerShell บน PC แล้วพิมพ์เชื่อมเข้า VPS (เปลี่ยน `x.x.x.x` เป็น IP ของ VPS ที่เช่ามา):
 ```powershell
-ssh root@x.x.x.x
+ssh root@<public-ip>
 ```
 
-พอเข้าจอดำของ VPS ได้แล้ว ก๊อปวางทีละชุดนี้:
+**1.1 สร้าง user ปกติที่ใช้ sudo ได้ และคัดลอก SSH key ไปให้**
 ```bash
-# 1. ลง Docker
+adduser bot                      # ตั้งรหัสผ่าน (ใช้ตอน sudo)
+usermod -aG sudo bot
+install -d -m 700 -o bot -g bot /home/bot/.ssh
+install -m 600 -o bot -g bot /root/.ssh/authorized_keys /home/bot/.ssh/authorized_keys
+```
+
+**1.2 ทดสอบก่อนปิด root:** เปิด PowerShell **หน้าต่างใหม่** แล้วรัน `ssh bot@<public-ip>` ต้องเข้าได้และ `sudo -v` ได้ **ถ้าไม่ได้ อย่าทำขั้น 1.3**
+
+**1.3 ปิดการล็อกอินด้วยรหัสผ่าน และห้าม root ล็อกอิน**
+```bash
+sudo tee /etc/ssh/sshd_config.d/00-hardening.conf >/dev/null <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+EOF
+sudo sshd -t && sudo systemctl restart ssh
+sudo sshd -T | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) '
+```
+ต้องได้ `no` ทั้งสามบรรทัด
+
+ไฟล์ชื่อขึ้นต้น `00-` เพราะ sshd ใช้ค่าที่อ่านเจอก่อน ไฟล์นี้จึงชนะไฟล์ที่ cloud-init สร้างไว้
+
+**1.4 อัปเดตความปลอดภัยอัตโนมัติ**
+```bash
+sudo apt update && sudo apt -y upgrade
+sudo apt install -y unattended-upgrades
+sudo dpkg-reconfigure -plow unattended-upgrades
+```
+ถ้ามีอัปเดต kernel ต้อง reboot เอง ให้เลือกเวลาที่ไม่ตรงกับแท่ง 4 ชม. ปิด (ดูขั้นที่ 7)
+
+**1.5 ลง Docker + Tailscale**
+```bash
 curl -fsSL https://get.docker.com | sh
-
-# 2. ลง Tailscale (VPN ส่วนตัวฟรี)
+sudo usermod -aG docker bot      # ออกแล้วเข้า SSH ใหม่ให้มีผล (กลุ่ม docker มีสิทธิ์เท่า root)
 curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up
-```
-> มันจะขึ้นลิงก์ `https://login.tailscale.com/...` → ก๊อปลิงก์ไปเปิดในเบราว์เซอร์เพื่อกดยืนยัน จากนั้นรันคำสั่งนี้เพื่อดู **IP ส่วนตัว (`100.x.y.z`)** แล้วจดเก็บไว้:
-```bash
-tailscale ip -4
+sudo tailscale up                # เปิดลิงก์ที่ขึ้นมาเพื่อยืนยัน
+tailscale ip -4                  # จด IP 100.x.y.z ไว้
 ```
 
-*(ถ้าเช่าเครื่อง RAM 1 GB ให้เพิ่ม Swap 2 GB กันแรมเต็มตอน build ด้วยคำสั่งนี้; ถ้า RAM 2–4 GB ข้ามได้)*:
+**1.6 Firewall (ufw)**
 ```bash
-fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-echo '/swapfile none swap sw 0 0' >> /etc/fstab
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH           # ต้องมีก่อน enable ไม่งั้นจะโดนล็อกออก
+sudo ufw allow in on tailscale0
+sudo ufw enable
+sudo ufw status verbose
 ```
+
+พอ `ssh bot@100.x.y.z` ผ่าน Tailscale ใช้ได้แน่นอนแล้ว จะปิด SSH ฝั่ง public ก็ได้ด้วย `sudo ufw delete allow OpenSSH` ถ้ายังเปิด SSH ฝั่ง public ไว้ แนะนำลง `fail2ban`
+
+> **สำคัญ [R]:** พอร์ตที่ Docker publish **ไม่ผ่าน ufw** compose นี้ปลอดภัยเพราะผูกพอร์ตไว้กับ IP ส่วนตัว
+> - หน้าเว็บผูกกับ `DASHBOARD_BIND` (IP Tailscale)
+> - line-bot ผูกกับ `127.0.0.1`
+>
+> **ห้ามแก้ให้เป็น `0.0.0.0`**
+
+**1.7 นาฬิกาเครื่องต้องตรง** (Binance ปฏิเสธคำสั่งที่ timestamp เพี้ยน)
+```bash
+timedatectl                      # ต้องเห็น "System clock synchronized: yes" และ "NTP service: active"
+sudo timedatectl set-ntp true    # ถ้ายังไม่ active
+```
+เทียบกับเวลาของ Binance (endpoint สาธารณะ ไม่ต้องใช้ key)
+```bash
+python3 - <<'EOF'
+import json, time, urllib.request
+t0 = time.time()
+srv = json.load(urllib.request.urlopen("https://api.binance.com/api/v3/time", timeout=10))["serverTime"]
+t1 = time.time()
+print(f"local - binance = {(t0 + t1) / 2 * 1000 - srv:+.0f} ms (round trip {(t1 - t0) * 1000:.0f} ms)")
+EOF
+```
+ควรต่างกันไม่เกิน ±500 ms ตอนนี้แอปยังไม่ตรวจค่านี้เอง (reviews#51)
+
+> **ไม่ใช้ Portainer หรือเครื่องมือหน้าเว็บอื่นที่เปิดดู env ของ container ได้** env มี secret (Binance key, LINE token) ให้ดู log / restart ผ่าน SSH ตามคำสั่งในคู่มือนี้
 
 ---
 
-## ขั้นที่ 2: ดึงโค้ดบอทลง VPS และใส่รหัสลับ `.env.prod`
+## ขั้นที่ 2: ดึงโค้ดลง VPS และตั้งค่า `.env.prod`
 
 ```bash
+cd ~
 git clone https://github.com/jirasinn/btc-quant-terminal.git
 cd btc-quant-terminal
 cp .env.prod.example .env.prod
+chmod 600 .env.prod
 ```
 
-สร้างรหัสสุ่ม 3 ชุดเก็บไว้ก่อน (รันแล้วก๊อปข้อความที่ได้ออกมา):
+สร้างรหัสสุ่ม 3 ชุด
 ```bash
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
 echo "BTC_API_KEY=$(openssl rand -hex 32)"
 echo "NOTIFY_API_KEY=$(openssl rand -hex 32)"
 ```
 
-เปิดแก้ไขไฟล์ `.env.prod`:
-```bash
-nano .env.prod
-```
-เติมค่าให้ครบทั้ง 4 หมวด:
-- `POSTGRES_PASSWORD` → รหัสสุ่มชุดที่ 1
-- `DASHBOARD_BIND` → IP Tailscale (`100.x.y.z`)
-- `CORS_ORIGIN` → `http://localhost:3006,http://127.0.0.1:3006,http://100.x.y.z:3006` *(เปลี่ยน `100.x.y.z` ให้ตรงกัน!)*
-- `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_DEFAULT_USER_ID` → ค่าเดิมจาก LINE Developers
-- `BTC_API_KEY`, `NOTIFY_API_KEY` → รหัสสุ่มชุดที่ 2 และ 3 *(จด `BTC_API_KEY` เก็บไว้ใส่ตอนเปิดเว็บครั้งแรก!)*
+แก้ไฟล์ด้วย `nano .env.prod` ให้ครบทุกหมวดตาม `.env.prod.example`
 
-กด **`Ctrl + O`** → **`Enter`** เพื่อบันทึก แล้วกด **`Ctrl + X`** เพื่อออก
+| หมวด | ตัวแปร | ใส่อะไร |
+| :--- | :--- | :--- |
+| ฐานข้อมูล | `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_PASSWORD` | user/db ใช้ค่าเดิมได้ รหัสใช้ชุดที่ 1 |
+| Tailscale | `DASHBOARD_BIND`, `CORS_ORIGIN` | IP `100.x.y.z` และ `http://localhost:3006,http://127.0.0.1:3006,http://100.x.y.z:3006` |
+| LINE | `LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`, `LINE_DEFAULT_USER_ID` | จาก LINE Developers |
+| รหัสภายใน | `BTC_API_KEY`, `NOTIFY_API_KEY` | ชุดที่ 2 และ 3 (จด `BTC_API_KEY` ไว้ใช้ตอนเปิดเว็บ) |
+| Binance OMS | `EXECUTION_MODE`, `BINANCE_BASE_URL`, `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `BINANCE_LIVE_ARMED`, `SPOT_ORDER_TYPE`, `MAX_SLIPPAGE_BPS`, `EXCHANGE_BASELINE_BTC` | ตอนนี้ใช้ `EXECUTION_MODE=BINANCE_TESTNET` กับ `BINANCE_BASE_URL=https://testnet.binance.vision` คู่กับ key จาก testnet.binance.vision และ `BINANCE_LIVE_ARMED=false` **ห้ามใช้ key ตลาดจริงในโหมดนี้** การขึ้น LIVE ดู [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) |
+| Image tag | `BTC_IMAGE_TAG`, `LINE_BOT_IMAGE_TAG` | `sha-<commit SHA เต็ม 40 ตัว>` ของ build ที่ CI ผ่าน **ห้ามใช้ `latest`** (compose จะไม่ยอมรันถ้าไม่ได้ใส่) |
+
+กด `Ctrl+O` → `Enter` เพื่อบันทึก แล้วกด `Ctrl+X` เพื่อออก
 
 ---
 
-## ขั้นที่ 3: สั่งเปิดระบบทั้ง 6 ตัวในคำสั่งเดียว!
+## ขั้นที่ 3: เปิดระบบ
 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+docker compose -f docker-compose.prod.yml --env-file .env.prod ps -a
 ```
-*(image มาจาก GHCR ตาม `BTC_IMAGE_TAG` / `LINE_BOT_IMAGE_TAG` ใน `.env.prod` ไม่ได้ build บนเครื่อง)*
-รอประมาณ 2–3 นาที (ครั้งแรกมันจะสร้างตัวบอท NestJS + Go Bot + ฐานข้อมูล + Cloudflare + Portainer ให้ครบอัตโนมัติ)
+ที่ถูกต้องคือ
+- `postgres`, `redis`, `btc-terminal` ขึ้น `healthy`
+- `line-bot` ขึ้น `Up`
+- `db-init` ขึ้น `Exited (0)` (ทำ migration เสร็จแล้วจบ เป็นเรื่องปกติ)
 
-เช็กว่าทุกตัวเขียว (`healthy` / `Up`):
+ถ้าตัวไหนไม่ขึ้น ดู log
 ```bash
-docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail 100 btc-terminal
 ```
 
 ---
 
-## ขั้นที่ 4: เชื่อม LINE 2-Way (ฟรี ไม่ต้องซื้อโดเมน)
+## ขั้นที่ 4: เชื่อม LINE webhook ผ่าน Tailscale Funnel
 
-ดึงลิงก์ HTTPS ฟรีจาก Cloudflare:
+line-bot รับ webhook ที่ `127.0.0.1:8080` เปิดออกอินเทอร์เน็ตแบบ HTTPS ด้วย Funnel
 ```bash
-docker compose -f docker-compose.prod.yml logs cloudflared | grep trycloudflare.com
+sudo tailscale funnel --bg 8080
+tailscale funnel status          # จะเห็น https://<ชื่อเครื่อง>.<tailnet>.ts.net
 ```
-จะได้ลิงก์ประมาณ `https://xxxx-xxxx.trycloudflare.com`
-1. เข้าเว็บ **LINE Developers Console → Messaging API → Webhook settings**
-2. ใส่ **Webhook URL:** `https://xxxx-xxxx.trycloudflare.com/webhook`
-3. กด **Verify** (ต้องขึ้น `Success`) และเปิด **Use webhook = ON**
+ถ้าขึ้นว่ายังไม่เปิด Funnel ให้ทำตามลิงก์ที่ขึ้นมาเพื่อเปิดสิทธิ์ใน admin console ของ Tailscale [R]
 
-> **ทิปให้ลิงก์ถาวรไม่เปลี่ยนตอนรีเครื่อง (ฟรี 100%):** สมัคร Cloudflare ฟรี → สร้าง Zero Trust Tunnel → ก๊อป Token มาเปลี่ยนบรรทัด `command` ของ `cloudflared` ใน `docker-compose.prod.yml` เป็น `["tunnel", "--no-autoupdate", "run", "--token", "<TOKEN>"]`
+1. LINE Developers Console → Messaging API → Webhook settings
+2. Webhook URL: `https://<ชื่อเครื่อง>.<tailnet>.ts.net/webhook`
+3. กด **Verify** ต้องขึ้น Success แล้วเปิด **Use webhook = ON**
 
----
-
-## ขั้นที่ 5: เปิดใช้งานจากมือถือและ PC ได้เลย!
-
-เปิดแอป **Tailscale** บนมือถือหรือ PC ของคุณให้เชื่อมต่อก่อน แล้วเข้า 2 เว็บนี้ได้เลย:
-1. **หน้าเว็บบอท BTC:** `http://<tailscale-ip>:3006`
-   - ครั้งแรกมันจะเด้งถาม `API Key` → วางค่า `BTC_API_KEY` ที่จดไว้ (จำไว้ในเบราว์เซอร์ครั้งเดียว)
-   - กดเข้าแท็บ **`4. กระเป๋า & LINE`** → กด **`📩 ทดสอบส่งการ์ดเข้า LINE`**
-2. **หน้าเว็บคุม Server (Portainer):** `http://<tailscale-ip>:9000`
-   - ตั้งรหัส Admin ครั้งแรก → จากนั้นคุณกดดูไฟเขียว/แดง, ดู Log, กด Restart บอททุกตัวได้จากหน้าเว็บนี้เลย **ไม่ต้องเปิดจอดำอีกแล้ว!**
+URL ของ Funnel ผูกกับชื่อเครื่อง จึงไม่เปลี่ยนเมื่อรีบูต
 
 ---
 
-## วิธีอัปเดตโค้ดในอนาคต (เมื่อเราปรับสูตรใหม่)
-`docker-compose.prod.yml` ดึง image สำเร็จรูปจาก GHCR ตาม `BTC_IMAGE_TAG` / `LINE_BOT_IMAGE_TAG` ใน `.env.prod` (ไม่ได้ build จากโค้ดบนเครื่อง) ดังนั้น **`git pull` + `--build` อย่างเดียวจะไม่เปลี่ยนโค้ดที่รันอยู่** ต้องเปลี่ยน tag ด้วย:
+## ขั้นที่ 5: เปิดใช้งานจากมือถือ / PC
 
-1. รอ CI บน `main` ผ่าน (job `Build & Push GHCR Images` ต้อง success) แล้วจด commit SHA เต็ม 40 ตัว
-2. เข้า SSH แล้วรัน (แทน `<SHA>` ด้วย SHA เต็ม):
+1. เปิดแอป Tailscale ให้เชื่อมต่อก่อน
+2. เข้า `http://<tailscale-ip>:3006` ครั้งแรกจะถาม API Key ให้ใส่ `BTC_API_KEY`
+   - ใช้เฉพาะเครื่องและเบราว์เซอร์ส่วนตัว เพราะเบราว์เซอร์จะจำ key ไว้
+3. หน้า **ตั้งค่า** → กด **ทดสอบส่งการ์ดเข้า LINE**
+4. ตรวจโหมดที่การ์ด "เชื่อมต่อกระดานจริง / Binance Testnet" ต้องเป็น `BINANCE_TESTNET`
+
+---
+
+## ขั้นที่ 6: Backup ฐานข้อมูล + ซ้อมกู้
+
+**ข้อมูลหายได้จริง** Docker volume (`btc_pgdata_prod`) อยู่รอดตอน `up -d`, สร้าง container ใหม่ หรือรีบูต แต่**ไม่รอด**ในกรณีเหล่านี้
+- ดิสก์หรือ VPS เสีย
+- ผู้ให้บริการลบเครื่อง
+- มีคนรัน `docker compose down -v` หรือ `docker volume rm`
+- migration พัง
+
+ประวัติไม้ สมุดบัญชี และ exchange orders คือหลักฐานของ forward test ที่ต้องเก็บหลายปี ถ้าหายต้องเริ่มนับใหม่ และในโหมด LIVE บอทจะไม่รู้จักออเดอร์บน Binance ของตัวเอง
+
+**ห้ามใช้ `docker compose down -v` เด็ดขาด** (`-v` = ลบ volume ข้อมูลทิ้ง)
+
+**6.1 Backup ด้วยสคริปต์** (รันจากโฟลเดอร์ repo)
 ```bash
-cd ~/btc-quant-terminal && git pull
-grep IMAGE_TAG .env.prod   # จดค่าเดิมไว้ ใช้ rollback
+cd ~/btc-quant-terminal
+./scripts/backup-db.sh
+ls -lh ~/backups
+```
+สคริปต์ทำ `pg_dump` แล้วเก็บไว้ที่ `~/backups/btc-YYYYmmddTHHMMSSZ.dump`
+
+- ตรวจไฟล์ด้วย `pg_restore --list` ทุกครั้ง
+- เก็บย้อนหลัง 14 วัน
+- ถ้าพลาดจะจบด้วย exit code ไม่เป็น 0
+
+**ไฟล์ dump มี secret อยู่ข้างใน** (เช่น LINE token ที่เก็บในตาราง account) สคริปต์จึงตั้งสิทธิ์ไฟล์เป็น 600 ถ้าส่งออกนอกเครื่อง ต้องส่งไปที่ส่วนตัวหรือเข้ารหัสเท่านั้น
+
+**6.2 ตั้งให้รันทุกคืน** (VPS ใช้เวลา UTC ตรวจด้วย `timedatectl`)
+
+```bash
+crontab -e
+```
+เพิ่มบรรทัดนี้ (02:17 UTC = 09:17 เวลาไทย อยู่ห่างจากแท่ง 4 ชม. ปิด)
+```cron
+17 2 * * * cd $HOME/btc-quant-terminal && ./scripts/backup-db.sh >> $HOME/backups/backup.log 2>&1
+```
+
+**6.3 ส่งสำเนาออกนอกเครื่อง** (backup ที่อยู่บน VPS เครื่องเดียวกันไม่ช่วยตอน VPS หาย) ตั้ง `OFFSITE_CMD` ไว้หน้าคำสั่งใน crontab สคริปต์จะส่ง path ของไฟล์ให้ในชื่อ `$1` เช่น
+
+```cron
+17 2 * * * cd $HOME/btc-quant-terminal && OFFSITE_CMD='scp -q "$1" me@100.a.b.c:btc-backups/' ./scripts/backup-db.sh >> $HOME/backups/backup.log 2>&1
+```
+
+- ตัวอย่างนี้ส่งไป PC ที่บ้านผ่าน Tailscale
+- หรือใช้ `rclone copy "$1" <remote-ที่เข้ารหัส>:btc-backups/`
+- ถ้าส่งออกไม่สำเร็จ สคริปต์จะจบด้วย exit code 4 แต่ไฟล์ในเครื่องยังอยู่
+
+**6.4 ซ้อมกู้เดือนละครั้ง**
+```bash
+./scripts/restore-db-drill.sh                  # ใช้ไฟล์ล่าสุดใน ~/backups
+./scripts/restore-db-drill.sh ~/backups/btc-20261214T021700Z.dump
+```
+
+ขั้นตอนของสคริปต์
+1. กู้ dump ลง **container postgres ชั่วคราวแยกต่างหาก** ที่ไม่มี network (ไม่แตะฐานข้อมูลจริง)
+2. นับแถว `positions`, `ledger_entries`, `exchange_orders` แล้วเทียบกับฐานจริง (แบบอ่านอย่างเดียว)
+3. ตรวจว่าสมุดบัญชีรวมเป็น `0` ทุก journal
+4. ลบ container ชั่วคราวทิ้ง
+
+ผ่านคือได้ `DRILL PASS`
+
+---
+
+## ขั้นที่ 7: อัปเดตเวอร์ชัน (deploy แบบ pin tag)
+
+`git pull` อย่างเดียว**ไม่เปลี่ยน**โค้ดที่รันอยู่ ต้องเปลี่ยน `BTC_IMAGE_TAG` ทุกครั้ง
+
+### 7.1 เช็กลิสต์ก่อน deploy (ต้องผ่านทุกข้อ)
+
+1. **CI ผ่าน:** job `Build & Push GHCR Images` บน `main` ต้อง success จด commit SHA เต็ม 40 ตัว
+2. **เวลา:** ห้าม deploy ในช่วง **±10 นาที** รอบแท่ง 4 ชม. ปิด เพราะบอทส่งคำสั่งทันทีหลังแท่งปิด และตอนนี้แอปยังไม่รองานที่ค้างให้เสร็จก่อนปิดตัว (reviews#80)
+
+   | แท่ง 4 ชม. ปิด | เวลา |
+   | :--- | :--- |
+   | UTC | 00, 04, 08, 12, 16, 20 |
+   | เวลาไทย | 07, 11, 15, 19, 23, 03 |
+
+3. **ไม่มีไม้ค้าง `CLOSING` และไม่มีออเดอร์ค้าง `PENDING`/`UNKNOWN`** (คำสั่งนี้อ่านอย่างเดียว)
+   ```bash
+   docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
+     sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
+   SELECT 'position', status, venue, count(*) FROM positions
+    WHERE status IN ('OPEN','CLOSING') AND is_simulated = false GROUP BY 2, 3;
+   SELECT 'order', role, status, count(*) FROM exchange_orders
+    WHERE status IN ('PENDING','UNKNOWN','PARTIALLY_FILLED') GROUP BY 2, 3;
+   SQL
+   ```
+   - ต้อง**ไม่มี**แถว `CLOSING` และไม่มีแถว `order`
+   - ไม้ `OPEN` deploy ได้ (เคยทดสอบ restart ขณะมีไม้เปิดใน E6) แต่ถ้าเลือกได้ ให้ deploy ตอนไม่มีไม้
+4. **Reconcile ผ่าน:** หน้าเว็บกด **🔄 เช็กยอด & Reconcile** หรือ
+   ```bash
+   KEY=$(grep '^BTC_API_KEY=' .env.prod | cut -d= -f2-)
+   curl -s -X POST -H "X-API-Key: $KEY" http://<tailscale-ip>:3006/api/trading/execution/reconcile
+   ```
+5. **Backup ก่อนทุกครั้ง:** `./scripts/backup-db.sh` ต้องจบด้วย exit 0 แล้วจดชื่อไฟล์ไว้ เพราะ `db-init` จะรัน migration ของเวอร์ชันใหม่
+6. **จด tag เดิม:** `grep IMAGE_TAG .env.prod`
+7. **เวอร์ชันใหม่มี migration ไหม:** ถ้ามี การ rollback อาจต้องกู้จาก dump ข้อ 5
+   ```bash
+   git fetch -q && git diff --stat <SHA-เดิม> <SHA-ใหม่> -- prisma/migrations
+   ```
+
+### 7.2 Deploy
+```bash
+cd ~/btc-quant-terminal && git pull --ff-only
 sed -i 's/^BTC_IMAGE_TAG=.*/BTC_IMAGE_TAG=sha-<SHA>/' .env.prod
 docker compose -f docker-compose.prod.yml --env-file .env.prod pull
 docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
-docker inspect --format '{{.Config.Image}}' btc-quant-terminal-btc-terminal-1   # ต้องเป็น sha ใหม่
-curl -s http://<tailscale-ip>:3006/api/health   # uptimeSec ต้องเริ่มนับใหม่ (ค่าน้อย)
 ```
-ถ้าแก้ `line-webhook-bot-go` ให้เปลี่ยน `LINE_BOT_IMAGE_TAG` แบบเดียวกัน (SHA จาก repo นั้น)
+ถ้าแก้ `line-webhook-bot-go` ให้เปลี่ยน `LINE_BOT_IMAGE_TAG` แบบเดียวกัน (ใช้ SHA ของ repo นั้น)
 
-**Rollback:** ใส่ tag เดิมที่จดไว้กลับใน `.env.prod` แล้ว `up -d` อีกรอบ
-*(ข้อมูลพอร์ตและสมุดบัญชีใน PostgreSQL ไม่หายเพราะเก็บไว้ใน Docker Volume แยกต่างหาก)*
+### 7.3 ยืนยันว่าตัวที่รันเปลี่ยนจริง (deploy จะนับว่าเสร็จเมื่อผ่านข้อนี้เท่านั้น)
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod ps -a
+docker inspect --format '{{.Config.Image}}' \
+  "$(docker compose -f docker-compose.prod.yml --env-file .env.prod ps -q btc-terminal)"
+curl -s http://<tailscale-ip>:3006/api/health
+```
+- `db-init` ต้องเป็น `Exited (0)` (migration ผ่าน)
+- image ต้องเป็น `...:sha-<SHA ใหม่>`
+- health ต้อง `"status":"ok"` และ `uptimeSec` ต้อง**เริ่มนับใหม่** (ค่าน้อย)
+- กด Reconcile อีกรอบ ต้องผ่าน
+- โหมดในการ์ด execution ต้องเป็นโหมดเดิม (`BINANCE_TESTNET`)
+
+### 7.4 Rollback
+- **เวอร์ชันใหม่ไม่มี migration:** ใส่ tag เดิมกลับใน `.env.prod` แล้ว `pull` + `up -d` แล้วตรวจแบบข้อ 7.3
+- **เวอร์ชันใหม่มี migration:** การถอย image **ไม่ได้ถอย** schema ของฐานข้อมูล
+  - ถ้าตัวเก่ารันไม่ได้ หรือ `db-init` ของตัวเก่า fail [I] ต้องกู้ dump ก่อน deploy
+  - **ข้อมูลที่เกิดหลังเวลา dump จะหาย** ทำเมื่อไม่มีไม้หรือออเดอร์ใหม่เกิดหลัง deploy เท่านั้น
+  - ถ้าเป็นโหมด LIVE ให้ปรึกษา reviewer ก่อน
+  ```bash
+  ./scripts/backup-db.sh                                          # เก็บสภาพปัจจุบันไว้ตรวจภายหลัง
+  docker compose -f docker-compose.prod.yml --env-file .env.prod stop btc-terminal line-bot
+  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
+    sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
+    sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error' < ~/backups/<dump-ก่อน-deploy>.dump
+  # ใส่ tag เดิมใน .env.prod แล้ว
+  docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+  ```
+  ขั้นตอนนี้ยังไม่เคยซ้อมบน VPS จริง ให้ซ้อมด้วย `restore-db-drill.sh` ให้คล่องก่อน
+
+---
+
+## กฎที่ต้องจำ
+- **ห้ามสลับ `EXECUTION_MODE` ขณะมีไม้ `OPEN` หรือ `CLOSING`** บอทจะล็อกตัวเองถ้าเจอไม้จาก venue อื่น
+- การขึ้นเงินจริงทำตาม [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) เท่านั้น
+- ห้าม deploy ช่วง clean window ของ soak เว้นแต่ตั้งใจเริ่มนับใหม่
+- ห้ามใช้ image tag `latest` สำหรับระบบที่ส่งคำสั่งซื้อขาย
+- ห้าม commit `.env.prod` หรือไฟล์ dump ขึ้น Git
+
+---
+*คู่มือนี้ตรวจกับ `docker-compose.prod.yml` @ `c01bb44` (2026-12-14) · `reviews#N` = เลข issue ใน review tracker ส่วนตัวของโปรเจกต์ · [R] = อ้างเอกสารภายนอก ควรตรวจกับเอกสารฉบับปัจจุบัน · [I] = อนุมาน ยังไม่ได้ทดสอบ*

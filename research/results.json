@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T07:39:12.775Z",
+  "generatedAt": "2026-12-14T08:02:16.809Z",
   "reproduceCommand": "node research/oos-validate.mjs",
   "frozenRule": "H4 Donchian(20/10) + D1 EMA(50) Macro + 2.0*ATR(14) SL (ZERO tuning)",
   "windows": {
@@ -79,6 +79,35 @@
       "2026": 13.01
     }
   },
+  "inSample_BTC_SpotLongOnly_020pct_stopSlip": {
+    "barsEvaluated": 6512,
+    "trades": 73,
+    "wins": 24,
+    "winRatePct": 32.9,
+    "totalR": 21.46,
+    "totalRWithoutTop5": -17.22,
+    "expectancyR": 0.294,
+    "profitFactor": 1.57,
+    "maxDdClosedR": 9.37,
+    "maxDdMtmR": 15.54,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -15.3,
+      67.08
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.069,
+      "medianR": 3.33,
+      "p95R": 23.35
+    },
+    "byYearR": {
+      "2023": 0.14,
+      "2024": 15.58,
+      "2025": 2.21,
+      "2026": 3.53
+    }
+  },
   "inSample_BTC_Perp_RealFunding": {
     "barsEvaluated": 6516,
     "trades": 130,
@@ -136,6 +165,36 @@
       "2021": 6.31,
       "2022": -3.06,
       "2023": 25.97
+    }
+  },
+  "oos_BTC_2019_2023_SpotLongOnly_020pct_stopSlip": {
+    "barsEvaluated": 10765,
+    "trades": 123,
+    "wins": 45,
+    "winRatePct": 36.6,
+    "totalR": 82.75,
+    "totalRWithoutTop5": 11.4,
+    "expectancyR": 0.673,
+    "profitFactor": 2.3,
+    "maxDdClosedR": 6.74,
+    "maxDdMtmR": 13.28,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      15.12,
+      164.64
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.0235,
+      "medianR": 46.03,
+      "p95R": 77.06
+    },
+    "byYearR": {
+      "2019": 36.01,
+      "2020": 19.52,
+      "2021": 7.54,
+      "2022": -5.33,
+      "2023": 25.02
     }
   },
   "oos_ETH_3Y": {
