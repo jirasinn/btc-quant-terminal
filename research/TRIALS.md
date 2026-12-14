@@ -30,20 +30,23 @@ These runs measured the already-frozen rule. They did not choose between rules, 
 | Date | Run | Purpose |
 | :--- | :--- | :--- |
 | 2026-12-14 | Replay engine (`runBtcHistoricalReplay`), 2,000 days, three configs: Spot LONG-only + macro (deployed), PERP both sides + macro, Spot LONG-only without macro | Correct the trade frequency and the README headline to the deployed config (reviews#39, #49) |
-| 2026-12-14 | iid bootstrap of the deployed config's in-sample R list (2020-02 → 2026-12, 173 trades), `research/forward-test-band.ts` | Forward-test control band and power table (`FORWARD_TEST.md` §2, §7) |
+| 2026-12-14 | iid bootstrap of the deployed config's historical-replay R list (2020-02 → 2026-12, 173 trades; overlaps the selection and 2019–2023 held-out windows), `research/forward-test-band.ts` | Forward-test control band and power table (`FORWARD_TEST.md` §2, §7) |
 | 2026-12-14 | `node research/oos-validate.mjs` with two added Spot LONG-only runs | Report the deployed config in `results.json` (reviews#49) |
+| 2026-12-14 | oos-validate datasets pinned (full-row SHA-256, exact windows) | The earlier `results.json` had been computed from caches written by another script with a narrower window. So the legacy two-sided in-sample regime-null p values and the 2026 benchmark changed (0.1029→0.1354, 0.1384→0.1909, −39.7%→−48.09%, −42.6%→−50.59%). No trade, R or drawdown value changed |
 
 ### Replay-engine results of the 2026-12-14 runs (not README numbers)
 
 App engine `runBtcHistoricalReplay` (`src/trading/replay.util.ts` @ `c01bb44`), Binance public BTCUSDT 4h/1d klines fetched 2026-12-14, 2,000 days ending 2026-12-14, `0.20%` round trip, **no stop slippage**. The data window is not checksum-pinned and the engine will change with reviews#65/#76, so these values are a log entry, not a reproducible claim.
 
-| Config | Trades | Trades/month | Win rate | Expectancy | PF | Total R | Without top-5 | MTM DD |
+| Config | Trades | Trades/month | Win rate | Expectancy | PF | Total R | Without top-5 | MTM DD (replay `mtmMaxDrawdownR`, intrabar) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Spot LONG-only + D1 EMA50 (deployed) | 127 | 1.93 | 32% | +0.41R | 1.78 | +52.5R | −4.8R | 15.2R |
 | PERP both sides + D1 EMA50 (not deployed) | — | 3.70 | — | +0.30R | 1.59 | — | +12.7R | — |
 | Spot LONG-only without macro (not deployed) | — | 3.14 | — | +0.24R | 1.46 | — | −11.1R | — |
 
-Deployed config per year: 2021 (from Jun) +3.4R · 2022 −5.1R · 2023 +31.8R · 2024 +16.2R · 2025 +3.0R · 2026 +4.1R (the yearly figures sum to +53.4R vs the window total +52.5R; not reconciled). Longest gap without entry: 128 days (from 2022-03-24); longest D1 bear run: 111 days.
+Deployed config per year: 2021 (from Jun) +3.4R · 2022 −5.1R · 2023 +31.8R · 2024 +16.2R · 2025 +3.0R · 2026 +4.1R (the yearly figures sum to +53.4R vs the window total +52.5R; not reconciled). Longest gap without entry: 128 days (from 2022-03-24); longest D1 bear run: 111 days. Trailing 365 days to 2026-12-14, same engine and config: 18 trades (1.5/month); this is the source of that figure in `FORWARD_TEST.md` §4.
+
+The window overlaps both the selection window (2023-12 → 2026-12) and the 2019–2023 held-out window, so these are historical-replay values, not out-of-sample ones. In this engine `mtmMaxDrawdownR` includes intrabar adverse moves of open positions (`replay.util.ts` @ `c01bb44`). The journal statistics use the same field name for closed-trade drawdown (reviews#48).
 
 ---
 *`reviews#N` refers to the project's private review tracker.*

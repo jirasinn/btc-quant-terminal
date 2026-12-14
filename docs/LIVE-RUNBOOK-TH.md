@@ -142,6 +142,8 @@ Binance ปฏิเสธคำสั่งที่ timestamp ล้ำหน�
 
 ## 5. ค่าใน `.env.prod` สำหรับ LIVE
 
+> **หัวข้อนี้ใช้อ่านเตรียมไว้เท่านั้น ห้ามแก้ `.env.prod` จนกว่าจะถึงหัวข้อ 6 ขั้นที่ 5** เพราะบอทที่รันอยู่จะอ่านค่าใหม่ทันทีที่ restart ด้วยเหตุผลใดก็ตาม
+
 ```dotenv
 EXECUTION_MODE=BINANCE_LIVE
 # ต้องใส่เอง เพราะค่า default ใน compose คือ testnet
@@ -179,6 +181,7 @@ MAX_SLIPPAGE_BPS=35
    - ถ้ามีไม้จาก venue อื่นค้าง บอทจะล็อกตัวเองตอนบูตในโหมดใหม่
 2. **หยุดการเข้าไม้ใหม่:** กด **🛑 Emergency Kill Switch** แบบ**ไม่ flatten** (หรือ `/kill` ใน LINE)
    - บอทจะถูกปิดและ Circuit Breaker ล็อก
+   - กันได้เฉพาะการเข้าไม้ของบอทเอง คำสั่ง `MANUAL` ไม่ถูกกัน **ห้ามส่งคำสั่ง MANUAL ระหว่างที่หยุดอยู่**
    - ไม่มีไม้ จึงไม่มีอะไรถูกขาย
 3. **Backup:** `./scripts/backup-db.sh` ต้องจบด้วย exit 0
 4. **ตรวจ key** ด้วยสคริปต์ในข้อ 3 ต้องได้ `PASS` และตรวจนาฬิกาตามข้อ 4
@@ -191,21 +194,29 @@ MAX_SLIPPAGE_BPS=35
    ```bash
    KEY=$(grep '^BTC_API_KEY=' .env.prod | cut -d= -f2-)
    H=http://<tailscale-ip>:3006/api
-   curl -s -H "X-API-Key: $KEY" $H/trading/execution/status       # mode=BINANCE_LIVE, baseUrl=https://api.binance.com, configured=true, liveArmed=true
-   curl -s -H "X-API-Key: $KEY" $H/trading/execution/balance      # ต้องตรงกับยอดใน Binance UI
-   curl -s -H "X-API-Key: $KEY" $H/trading/execution/open-orders  # ต้องว่าง
-   curl -s -X POST -H "X-API-Key: $KEY" $H/trading/execution/reconcile   # ต้องผ่าน
+   # ส่ง header ผ่าน file descriptor เพื่อไม่ให้ key ไปโผล่ใน argv (ps / /proc)
+   api() { curl -s -H @<(printf 'X-API-Key: %s\n' "$KEY") "$@"; }
+   # ต้องได้ mode=BINANCE_LIVE, baseUrl=https://api.binance.com, configured=true, liveArmed=true
+   api $H/trading/execution/status
+   # ต้องตรงกับยอดใน Binance UI
+   api $H/trading/execution/balance
+   # ต้องว่าง
+   api $H/trading/execution/open-orders
+   # ต้องผ่าน
+   api -X POST $H/trading/execution/reconcile
    ```
    - ข้อนี้ยืนยันว่าแอปเรียก Binance ได้จริงจาก IP ที่ whitelist และนาฬิกาตรง
    - ต้องไม่มี LINE แจ้งเตือนเรื่อง cross-venue
 8. **ตั้งยอดพอร์ตบอทให้ตรงกับ USDT จริง** ตามขั้นตอนของ reviews#53 (⏳ pending)
    - จดยอด USDT เริ่มต้น, ยอดพอร์ตบอทในแอป และอัตรา FX
+   - 🛑 **STOP: ถ้ายังไม่มีขั้นตอนของ reviews#53 ให้หยุดที่นี่ ห้ามทำขั้นที่ 9** แล้วถอยกลับไป testnet ตามหัวข้อ 8 (บอทยังปิดอยู่จากขั้นที่ 2 จึงไม่มีการเข้าไม้)
 9. **เปิดบอท:**
    ```bash
-   curl -s -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+   # ใช้ api() กับ $H จากขั้นที่ 7 (shell เดียวกัน)
+   api -X POST -H "Content-Type: application/json" \
      -d '{"enableBot":true}' $H/trading/execution/reset-circuit-breaker
    ```
-   - ถ้ามีไม้ `CLOSING` หรือไม้จาก venue อื่น ระบบจะไม่ยอมปลดล็อก
+   - ถ้ามีไม้ `CLOSING` หรือไม้จาก venue อื่น หรือ reconcile ไม่ผ่าน ระบบจะไม่ยอมปลดล็อก
 10. **บันทึก**ลง `FORWARD_TEST.md` §12
     - วันเวลาที่ arm
     - image SHA
@@ -238,7 +249,8 @@ MAX_SLIPPAGE_BPS=35
 
 **ทุกครั้งที่แท่ง 4 ชม. ปิดระหว่างถือไม้**
 - SL ใหม่ (`TRAILING_SL`) ถูกวางบน Binance และตัวเก่าถูกยกเลิก
-- ต้องไม่มี SL ซ้อนกันสองตัว และต้องไม่มีช่วงที่ไม่มี SL
+- หลังแท่งปิดแต่ละแท่ง ต้องมี SL บน Binance **ตัวเดียวพอดี** (ไม่ซ้อนกันสองตัว)
+- ช่วงที่ไม่มี SL ไม่กี่วินาทีตอนเลื่อน SL เป็นเรื่องปกติ เพราะแอปยกเลิกตัวเก่าก่อนแล้วจึงวางตัวใหม่ แต่ถ้าหลังแท่งปิดแล้วยังไม่มี SL เลย ให้ถือเป็นเหตุผิดปกติ
 
 **เมื่อปิดไม้**
 - บันทึกราคาออกและค่าธรรมเนียมแล้ว
@@ -252,7 +264,7 @@ MAX_SLIPPAGE_BPS=35
 
 | ระดับ | ทำอะไร | ผล |
 | :--- | :--- | :--- |
-| 1. หยุดเข้าไม้ใหม่ | Kill Switch **ไม่ flatten** (ปุ่ม 🛑, `/kill` ใน LINE, หรือ `POST /api/trading/execution/kill-switch` ด้วย `{"reason":"...","flatten":false}`) | ปิดบอท + ล็อก CB + ยกเลิกเฉพาะคำสั่งเข้าไม้ **SL บน Binance ยังอยู่** (ข้อความยืนยันบนหน้าเว็บยังเขียนไม่ตรงกับพฤติกรรมนี้ กำลังแก้ reviews#55) |
+| 1. หยุดเข้าไม้ใหม่ | Kill Switch **ไม่ flatten** (ปุ่ม 🛑, `/kill` ใน LINE, หรือ `POST /api/trading/execution/kill-switch` ด้วย `{"reason":"...","flatten":false}`) | ปิดบอท + ล็อก CB + ยกเลิกเฉพาะคำสั่งเข้าไม้ **SL บน Binance ยังอยู่** กันได้เฉพาะการเข้าไม้ของบอทเอง **ห้ามส่งคำสั่ง MANUAL ระหว่างที่หยุดอยู่** (ข้อความยืนยันบนหน้าเว็บยังเขียนไม่ตรงกับพฤติกรรมนี้ กำลังแก้ reviews#55) |
 | 2. ปิดไม้ทั้งหมด | Kill Switch **flatten** (`/kill flatten` หรือ `"flatten":true`) | ปิดทีละไม้ แล้วดูผลรายไม้ (`CLOSED` / `SL_RESTORED` / `FAILED`) ถ้ามี `FAILED` ให้จัดการใน Binance UI ด้วยมือ แล้ว reconcile |
 | 3. Disarm | ตั้ง `BINANCE_LIVE_ARMED=false` แล้ว `up -d btc-terminal` | แอปปฏิเสธทุกคำสั่ง signed จึงดูแล SL และ reconcile ไม่ได้ แต่ SL ที่วางบน Binance แล้วยังทำงาน **ทำหลังระดับ 1 หรือ 2 เท่านั้น** |
 | 4. สงสัยว่า key หรือ VPS ถูกเจาะ | ลบ API key ใน Binance ทันที → `docker compose ... stop btc-terminal` → หมุน secret ทุกตัวใน `.env.prod` | คำสั่งที่ค้างบน Binance**ยังอยู่**หลังลบ key [R] ต้องตรวจและจัดการเองใน Binance UI หลังจัดการมือ ยอดในแอปจะไม่ตรงกับ Binance ต้อง audit กับ reviewer ก่อน arm ใหม่ |

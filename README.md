@@ -23,7 +23,7 @@ A deterministic Bitcoin trend-following bot and forward-test engine for Binance 
 - **Initial risk:** stop-loss at `2.0 × Wilder ATR(14)`, sized to risk 1% of bot equity.
   - Quantities are floored to the Binance step: `0.00001 BTC` on Spot, `0.001 BTC` on Perp.
   - Orders below the minimum notional (`$5` Spot / `$50` Perp) are skipped.
-- **Exit (`H4 Donchian 10` trailing):** the stop ratchets on each closed 4H bar. Stops missed during downtime are reconciled on boot or reconnect from 1m klines.
+- **Exit (`H4 Donchian 10` trailing):** the stop ratchets on each closed 4H bar. Stops missed during downtime are settled on boot or reconnect: in `PAPER` from 1m klines, and in the exchange modes from the exchange's own stop-order fills (the app never replays klines or sends a SELL for this).
 
 ## Backtest Metrics — Reproducible (`research/results.json`)
 
@@ -33,7 +33,7 @@ Every number in this section comes from [`research/results.json`](./research/res
 node research/oos-validate.mjs
 ```
 
-The script pins its datasets with SHA-256 checksums (stored in `results.json`) and uses a fixed random seed, so a rerun reproduces these values exactly. Costs: `0.20%` round trip plus `0.05%` stop slippage. They describe the past, not what to expect live.
+The datasets are trimmed to fixed windows and checked against pinned full-row SHA-256 values; the script refuses to run on any mismatch. It uses a fixed random seed, so a rerun on the pinned data reproduces these values exactly. Costs: `0.20%` round trip plus `0.05%` stop slippage. They describe the past, not what to expect live.
 
 ### Deployed config: Spot LONG-only + D1 EMA50
 
@@ -55,7 +55,7 @@ The script pins its datasets with SHA-256 checksums (stored in `results.json`) a
 **How to read this:**
 - The in-sample window is where the rule was chosen, and even there the bootstrap interval of total R includes 0.
 - The 2019–2023 window was held out when the rule was frozen, but at least 17 variants were tried overall ([`research/TRIALS.md`](./research/TRIALS.md)), so treat its single-test `p` as optimistic.
-- The two most recent years (2025, 2026) are the weakest.
+- The two most recent years (2025, 2026) are weaker than 2023–2024. 2022 is the only losing year.
 - The regime-timing null compares against random entries taken inside the same D1 regime; it is not calibrated (reviews#48), so it is information, not proof.
 - A start-date sensitivity check is still pending (reviews#49).
 
@@ -67,14 +67,14 @@ Same script and file. These rows trade **both sides** (LONG and SHORT). The depl
 
 | Dataset / Cost Assumption (**both sides**) | Trades | WR | Total R | Excl. Top-5 | PF | Closed DD | MTM DD | Regime-Timing Null `p` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BTC 3Y in-sample, spot price feed (`0.10% RT, 0 slip`) (`2023-12` → `2026-12`) | 131 | 31.3% | +40.07R | -6.83R | 1.64 | 7.78R | 12.83R | `0.1029` (median +21.61R) |
-| BTC 3Y in-sample (`0.20% RT + 0.05% stop slip`) | 131 | 31.3% | +32.01R | -14.47R | 1.47 | 8.96R | 14.51R | `0.1384` (median +16.44R) |
+| BTC 3Y in-sample, spot price feed (`0.10% RT, 0 slip`) (`2023-12` → `2026-12`) | 131 | 31.3% | +40.07R | -6.83R | 1.64 | 7.78R | 12.83R | `0.1354` (median +23.57R) |
+| BTC 3Y in-sample (`0.20% RT + 0.05% stop slip`) | 131 | 31.3% | +32.01R | -14.47R | 1.47 | 8.96R | 14.51R | `0.1909` (median +18.51R) |
 | BTC 3Y Futures Perp (`fapi` + real 8h funding, `1,120` intervals, `-1.53R`) | 130 | 30.0% | +30.94R | -11.50R | 1.48 | 8.13R | 14.75R | `0.2974` (median +23.52R) |
 | BTC 5Y out-of-sample (`2019-01` → `2023-11`, `0.10% RT + 0.05% slip`) | 220 | 34.1% | +89.88R | +14.52R | 1.79 | 10.36R | 14.33R | `0.0250` (median +47.22R) |
 | ETH 3Y cross-asset (`2023-12` → `2026-12`, `0.10% RT + 0.05% slip`) | 144 | 27.8% | +17.64R | -23.94R | 1.23 | 13.63R | 17.33R | `0.6862` (median +25.16R) |
 | SOL 3Y cross-asset (`2023-12` → `2026-12`, `0.10% RT + 0.05% slip`) | 152 | 30.3% | +19.71R | -17.98R | 1.27 | 8.67R | 12.34R | `0.2589` (median +10.83R) |
 
-*Reference benchmark over the in-sample window: calendar 2026 BTC `-39.7%` · trailing 365d BTC `-42.6%`. Year-by-year breakdowns and SHA-256 dataset checksums are in [`research/results.json`](./research/results.json).*
+*Reference benchmark over the in-sample window: calendar 2026 BTC `-48.09%` · trailing 365d BTC `-50.59%`. Year-by-year breakdowns and SHA-256 dataset checksums are in [`research/results.json`](./research/results.json).*
 
 ## What to Expect (deployed config)
 

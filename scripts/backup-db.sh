@@ -19,12 +19,15 @@
 #   OFFSITE_CMD      e.g. 'scp -q "$1" me@100.a.b.c:btc-backups/'
 #                    or   'rclone copy "$1" encrypted-remote:btc-backups/'
 #
-# Exit codes: 0 ok · 1 usage/config · 2 dump failed · 3 verification failed · 4 off-box copy failed
+# Exit codes: 0 ok · 1 usage/config · 2 docker/postgres not available, or dump failed
+#             · 3 verification failed · 4 off-box copy failed (local dump kept)
+# Nothing alerts on a failure yet: check backup.log (see DEPLOY-VPS-TH.md step 6).
 #
 # The dump contains secrets (e.g. notification tokens stored in the account
 # table). Keep it private; copy it off-box only to a private or encrypted target.
 #
 # Suggested crontab (VPS clock in UTC; 02:17 UTC is away from the 4H bar closes):
+#   (create the log directory first: mkdir -p ~/backups && chmod 700 ~/backups)
 #   17 2 * * * cd $HOME/btc-quant-terminal && ./scripts/backup-db.sh >> $HOME/backups/backup.log 2>&1
 # Also run it by hand before every deploy (db-init applies migrations).
 #
@@ -75,9 +78,12 @@ if command -v flock >/dev/null 2>&1; then
   flock -n 9 || die 1 "another backup is running"
 fi
 
-if running="$(dc ps --status running --services 2>/dev/null)"; then
-  grep -qx postgres <<<"$running" || die 2 "postgres service is not running"
+command -v docker >/dev/null 2>&1 || die 2 "docker is not installed or not on PATH"
+if ! running="$(dc ps --status running --services 2>/dev/null)"; then
+  die 2 "cannot reach docker (is the daemon running, and may this user run docker?)"
 fi
+grep -qx postgres <<<"$running" \
+  || die 2 "the postgres container is not running (start it: docker compose -f $COMPOSE_FILE --env-file $ENV_FILE up -d postgres)"
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="$BACKUP_DIR/btc-$TS.dump"
@@ -89,7 +95,7 @@ trap cleanup EXIT
 log "dumping database '$PG_DB' as '$PG_USER' -> $OUT"
 # -T: no TTY, so the binary stream is not altered. No pipe: the exit code is pg_dump's.
 if ! dc exec -T postgres pg_dump -U "$PG_USER" -d "$PG_DB" -Fc > "$TMP"; then
-  die 2 "pg_dump failed"
+  die 2 "pg_dump failed inside the running postgres container (see the error above: database, role or disk)"
 fi
 [ -s "$TMP" ] || die 2 "dump file is empty"
 

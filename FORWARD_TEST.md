@@ -26,7 +26,7 @@ This document pre-registers how the frozen strategy is measured in the forward t
 
 ## 2. What This Forward Test Can and Cannot Answer
 
-**It cannot prove an edge at any horizon this project will reach.** Per-trade R is extremely dispersed: sd ≈ 2.7R, win rate ≈ 32%, and the profit comes from a few large trades. To check this, take a bootstrap of the frozen rule's in-sample trades (§7). It asks how often a system with a real **+0.15R** edge ends above the 95th percentile of a **zero-edge** system after N trades:
+**It cannot prove an edge at any horizon this project will reach.** Per-trade R is extremely dispersed: sd ≈ 2.7R, win rate ≈ 32%, and the profit comes from a few large trades. To check this, take a bootstrap of the frozen rule's trades in a historical replay (§7). That replay overlaps both the selection window and the 2019–2023 held-out window. It asks how often a system with a real **+0.15R** edge ends above the 95th percentile of a **zero-edge** system after N trades:
 
 | N trades | 50 | 100 | 150 | 200 | 300 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -70,13 +70,13 @@ Two series are kept. They are never pooled.
 
 ## 4. Frequency and Horizon (deployed config: SPOT LONG-only + D1 EMA50)
 
-In-sample replay, 2021-06 → 2026-12-14 (127 trades): **~1.93 trades/month**. The trailing 365 days had 18 trades (1.5/month). (Replay-engine run logged in `research/TRIALS.md`; the pinned `research/results.json` rows give ~2.0–2.1/month on their windows.)
+Historical replay, 2021-06 → 2026-12-14 (127 trades): **~1.93 trades/month**. It overlaps both the selection window and the 2019–2023 held-out window. The trailing 365 days had 18 trades (1.5/month). Both figures come from replay-engine runs logged in `research/TRIALS.md`. The pinned `research/results.json` rows give ~2.0–2.1/month on their own windows.
 
 | N (closed trades in S) | 20 | 30 | 50 | 100 |
 | :--- | :---: | :---: | :---: | :---: |
 | Expected calendar time at 1.93/month | ~10 months | ~16 months | ~26 months | ~4.3 years |
 
-- **Idle periods are expected, not a fault.** In a D1 bear regime the spot rule takes no trades. In-sample, the longest gap without an entry was 128 days (from 2022-03-24) and the longest D1 bear run was 111 days. A silent bot in a bear regime is not a disqualification; a silent bot in a **bull** regime with breakouts is a parity question (§6).
+- **Idle periods are expected, not a fault.** In a D1 bear regime the spot rule takes no trades. In the same replay, the longest gap without an entry was 128 days (from 2022-03-24) and the longest D1 bear run was 111 days. A silent bot in a bear regime is not a disqualification; a silent bot in a **bull** regime with breakouts is a parity question (§6).
 - The PERP two-sided figure v1 used (~3.6 trades/month) does not apply to the deployed system.
 - 14-day or 30-day snapshots check **operations only** (feed health, stop placement, reconcile, ledger balance, alerts). They never judge the strategy.
 
@@ -135,7 +135,9 @@ The parity report is computed by the evaluator (⏳ pending, reviews#48). **Inte
 ## 7. Secondary Criterion — Control Band (gross departure from the backtest)
 
 **Reference distribution (frozen with this document):**
-- iid bootstrap of the frozen rule's in-sample R list (deployed config).
+- iid bootstrap of the frozen rule's R list from a historical replay (deployed config).
+  - The window overlaps both the selection window and the 2019–2023 held-out window, so this is not an out-of-sample distribution.
+  - The replay engine has **no stop slippage**: a stop fills at the stop price, or at the bar open on a gap (reviews#65). The band is therefore somewhat optimistic compared with live stop fills.
 - Window 2020-02-08 → 2026-12-13: 173 trades, mean +0.42R, sd 2.73R, WR 32.4%.
 - 20,000 resampled paths, seed 20261214. The power table in §2 used 8,000 paths per arm from the same script.
 - Drawdown = closed-trade peak-to-trough in R since the start of S. A "loss" in the streak count is any trade with R ≤ 0.
@@ -160,7 +162,11 @@ The parity report is computed by the evaluator (⏳ pending, reviews#48). **Inte
 - Note that the N = 100 floor is **positive** (+0.8R). After 100 trades, the backtest's own distribution is rarely below that.
 - A long losing streak alone is not a trigger. Streaks of 11–14 non-winning trades are inside the backtest's own 95% range.
 - Even if the backtest is exactly right, a breach still happens about 5% of the time at any single checkpoint, and more often across all checkpoints. That is why a breach triggers an audit, not an automatic kill.
-- **Drawdown metric:** the band uses closed-trade drawdown in R. The API field `mtmMaxDrawdownR` is currently closed-trade drawdown despite its name (reviews#48). The in-sample mark-to-market drawdown (15.2R) is not comparable with this band.
+- **Drawdown metric:** the band uses closed-trade drawdown in R. Two fields called `mtmMaxDrawdownR` mean different things (reviews#48):
+  - in the journal statistics (`computeQuantStats`, `quant.util.ts`) it is closed-trade drawdown despite its name
+  - in the replay result (`botQuant`, `replay.util.ts` @ `c01bb44`) it is overwritten with an intrabar mark-to-market value
+
+  Neither MTM figure is comparable with this band. That covers the replay-engine run (15.2R, 2021-06 → 2026-12) and the `results.json` in-sample row (15.54R).
 
 ## 8. Decision Rules and How They Combine
 
@@ -197,12 +203,14 @@ Expect the 95% interval of mean R to still include 0 at these N, even if the edg
 - *Profit factor gate:* at N = 50 it is noise, and it is redundant with expectancy.
 - *Regime-timing null `p > 0.15` → KILL:* "cannot reject the null yet" is not "no edge". The sampler is also not calibrated (reviews#48). p is kept as information only.
 - *Expectancy ≥ +0.12R / ≤ 0 gates:* at N = 50 the standard error of mean R is ≈ 0.4R, several times wider than the gate spacing.
-- *MTM drawdown ≤ 14R / > 18R:* the frozen system's own in-sample MTM drawdown (15.2R) already exceeds the GO ceiling, and the live journal cannot compute MTM drawdown.
+- *MTM drawdown ≤ 14R / > 18R:* the frozen system's own historical MTM drawdown already exceeds the GO ceiling (15.54R on the `results.json` in-sample row; 15.2R in the 2021-06 → 2026-12 replay-engine run), and the live journal cannot compute MTM drawdown.
 - *Slip in % of price:* replaced by drift in R (§6b).
 
 ## 9. When the Circuit Breaker Trips
 
-The circuit breaker stops new entries when bot equity falls 15% from its peak, or on operational faults (reconcile mismatch, orphan fill, unprotected position, cross-venue position, kill switch). At 1% risk per trade, a 15% drawdown is roughly **16R of closed losses**. That is about the backtest's own p95–p99 drawdown at N = 30–50. With a +0.15R edge, the median closed drawdown at N = 50 is already 13.4R. **A drawdown trip is an expected event over this horizon, not evidence that the strategy failed.**
+The circuit breaker stops the **bot's own** new entries when bot equity falls 15% from its peak, or on operational faults (reconcile mismatch, orphan fill, unprotected position, cross-venue position, kill switch). At 1% risk per trade, a 15% drawdown is roughly **16R of closed losses**. That is about the backtest's own p95–p99 drawdown at N = 30–50. With a +0.15R edge, the median closed drawdown at N = 50 is already 13.4R. **A drawdown trip is an expected event over this horizon, not evidence that the strategy failed.**
+
+Neither the circuit breaker nor the kill switch blocks `MANUAL` orders. **Do not place MANUAL orders while the bot is stopped.**
 
 1. **Do not reset immediately.** Do not change parameters, risk % or the drawdown threshold.
 2. **Read the reason:** the LINE alert, the dashboard banner, or `GET /api/trading/account` → `circuitBreakerReason`.
@@ -210,7 +218,7 @@ The circuit breaker stops new entries when bot equity falls 15% from its peak, o
 4. **Classify the trip:**
    - **Operational** reason → follow `DEPLOY-VPS-TH.md` / `docs/LIVE-RUNBOOK-TH.md` and fix the cause through an issue.
    - **Drawdown** reason → record N(S), cumulative R(S) and drawdown(S) against the band (§7), and run the parity audit (§6) on every trade in the drawdown.
-5. **Owner decision, recorded in §12** (date, reason, N, cumulative R, drawdown, decision). Then reset: `POST /api/trading/execution/reset-circuit-breaker`. It refuses while any `CLOSING` or cross-venue position exists.
+5. **Owner decision, recorded in §12** (date, reason, N, cumulative R, drawdown, decision). Then reset: `POST /api/trading/execution/reset-circuit-breaker`. It refuses while any `CLOSING` or cross-venue position exists. In the exchange modes it also refuses when the reconcile it runs first fails.
 6. While the breaker is locked, S keeps recording. The bot's missed entries are *explained misses* in E.
 7. A reset is not tuning and does not reset the clock. Changing the drawdown threshold is a risk-policy change: it is logged in §12 and does not create a new strategy version.
 
@@ -271,4 +279,4 @@ The circuit breaker stops new entries when bot equity falls 15% from its peak, o
 > - Unintentional parameter tuning during the test window (resets the forward-test clock to trade #0 under a new version tag).
 
 ---
-*Numbers in this document are in-sample (the rule was selected on overlapping data). They come from the repo's replay engine on Binance public BTCUSDT klines, run on 2026-12-14. Docs checked against commit `c01bb44`.*
+*Numbers in this document come from historical replays with the repo's replay engine on Binance public BTCUSDT klines, run on 2026-12-14. Their windows overlap both the selection window and the 2019–2023 held-out window, so they are not out-of-sample. The replay engine has no stop slippage. Docs checked against commit `c01bb44`.*

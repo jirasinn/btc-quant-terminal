@@ -14,9 +14,9 @@
 - LINE webhook ออกอินเทอร์เน็ตผ่าน **Tailscale Funnel**
 - ไม่มี cloudflared และไม่มี Portainer
 
-image ทุกตัวดึงสำเร็จรูปจาก GHCR ตาม tag ที่ pin ไว้ใน `.env.prod` เครื่อง VPS ไม่ได้ build โค้ดเอง
+image ของแอป (`btc-terminal`, `db-init`, `line-bot`) ดึงสำเร็จรูปจาก GHCR ตาม tag ที่ pin ไว้ใน `.env.prod` ส่วน `postgres:16-alpine` และ `redis:7-alpine` ดึงจาก Docker Hub เครื่อง VPS ไม่ได้ build โค้ดเอง
 
-> **เรื่องเงิน:** ค่า VPS ~160–200 บาท/เดือน **สูงกว่า**กำไรที่คาดหวังของบอทที่ทุนปัจจุบัน (~฿10–40/เดือน ดู README หัวข้อ *What to Expect*) VPS นี้ใช้ร่วมกับ line-bot ด้วย ให้มองเป็นค่าเรียน ไม่ใช่การลงทุน
+> **เรื่องเงิน:** ค่า VPS ~160–200 บาท/เดือน **สูงกว่า**กำไรที่คาดหวังของบอทที่ทุนปัจจุบัน (วางแผนไว้ ~฿10–20/เดือน และ ~฿29–69/เดือนถ้าได้ตามค่าเฉลี่ยของ backtest ดู README หัวข้อ *What to Expect*) VPS นี้ใช้ร่วมกับ line-bot ด้วย ให้มองเป็นค่าเรียน ไม่ใช่การลงทุน
 
 ---
 
@@ -223,9 +223,35 @@ ls -lh ~/backups
 ```bash
 crontab -e
 ```
+สร้างโฟลเดอร์ก่อน เพราะ cron เขียน log ลง `~/backups` ก่อนสคริปต์จะได้สร้างโฟลเดอร์
+```bash
+mkdir -p ~/backups && chmod 700 ~/backups
+```
+
 เพิ่มบรรทัดนี้ (02:17 UTC = 09:17 เวลาไทย อยู่ห่างจากแท่ง 4 ชม. ปิด)
 ```cron
 17 2 * * * cd $HOME/btc-quant-terminal && ./scripts/backup-db.sh >> $HOME/backups/backup.log 2>&1
+```
+
+จำกัดขนาด `backup.log` ด้วย logrotate (ทำครั้งเดียว ถ้าใช้ user อื่นที่ไม่ใช่ `bot` ให้แก้ path และชื่อ user)
+```bash
+sudo tee /etc/logrotate.d/btc-backup >/dev/null <<'EOF2'
+/home/bot/backups/backup.log {
+  su bot bot
+  monthly
+  rotate 6
+  compress
+  missingok
+  notifempty
+}
+EOF2
+sudo logrotate -d /etc/logrotate.d/btc-backup   # dry run ต้องไม่มี error
+```
+
+**ตอนนี้ยังไม่มีอะไรแจ้งเตือนเมื่อ backup พัง** (ไม่มี LINE ไม่มีอีเมล) ต้องเปิดดูเองอย่างน้อยสัปดาห์ละครั้ง
+```bash
+tail -n 5 ~/backups/backup.log     # บรรทัดล่าสุดต้องเป็น ok หรือ off-box copy ok
+ls -lt ~/backups | head -n 5       # ต้องมีไฟล์ของเมื่อคืน
 ```
 
 **6.3 ส่งสำเนาออกนอกเครื่อง** (backup ที่อยู่บน VPS เครื่องเดียวกันไม่ช่วยตอน VPS หาย) ตั้ง `OFFSITE_CMD` ไว้หน้าคำสั่งใน crontab สคริปต์จะส่ง path ของไฟล์ให้ในชื่อ `$1` เช่น
@@ -250,7 +276,15 @@ crontab -e
 3. ตรวจว่าสมุดบัญชีรวมเป็น `0` ทุก journal
 4. ลบ container ชั่วคราวทิ้ง
 
-ผ่านคือได้ `DRILL PASS`
+ผ่านคือได้ `DRILL PASS` ถ้าพลาดทางไหนก็ตามจะได้ `DRILL FAIL` และ exit code ไม่เป็น 0
+
+หลังซ้อมเสร็จ ให้ตรวจว่าไม่มี volume ค้าง (สำเนาฐานข้อมูลชั่วคราวมี token อยู่ข้างใน)
+```bash
+docker volume ls -f dangling=true
+```
+- ต้องไม่มี volume ใหม่ที่เกิดตอนซ้อม
+- ถ้ามี ให้ตรวจว่าเป็นของ drill จริง ก่อนลบด้วย `docker volume rm <ชื่อ>`
+- **ห้ามใช้ `docker volume prune`** เพราะอาจลบ volume อื่นที่ไม่ได้ผูกกับ container อยู่ตอนนั้น
 
 ---
 
@@ -283,7 +317,8 @@ crontab -e
 4. **Reconcile ผ่าน:** หน้าเว็บกด **🔄 เช็กยอด & Reconcile** หรือ
    ```bash
    KEY=$(grep '^BTC_API_KEY=' .env.prod | cut -d= -f2-)
-   curl -s -X POST -H "X-API-Key: $KEY" http://<tailscale-ip>:3006/api/trading/execution/reconcile
+   # ส่ง header ผ่าน file descriptor เพื่อไม่ให้ key ไปโผล่ใน argv (ps / /proc)
+   curl -s -X POST -H @<(printf 'X-API-Key: %s\n' "$KEY") http://<tailscale-ip>:3006/api/trading/execution/reconcile
    ```
 5. **Backup ก่อนทุกครั้ง:** `./scripts/backup-db.sh` ต้องจบด้วย exit 0 แล้วจดชื่อไฟล์ไว้ เพราะ `db-init` จะรัน migration ของเวอร์ชันใหม่
 6. **จด tag เดิม:** `grep IMAGE_TAG .env.prod`
@@ -320,17 +355,33 @@ curl -s http://<tailscale-ip>:3006/api/health
   - ถ้าตัวเก่ารันไม่ได้ หรือ `db-init` ของตัวเก่า fail [I] ต้องกู้ dump ก่อน deploy
   - **ข้อมูลที่เกิดหลังเวลา dump จะหาย** ทำเมื่อไม่มีไม้หรือออเดอร์ใหม่เกิดหลัง deploy เท่านั้น
   - ถ้าเป็นโหมด LIVE ให้ปรึกษา reviewer ก่อน
+  ทั้งหมดรันเป็น**ก้อนเดียวที่หยุดทันทีเมื่อขั้นไหนพลาด** (`set -euo pipefail` ใน subshell) แก้ 2 ค่าบนสุดก่อนรัน
   ```bash
-  ./scripts/backup-db.sh                                          # เก็บสภาพปัจจุบันไว้ตรวจภายหลัง
-  docker compose -f docker-compose.prod.yml --env-file .env.prod stop btc-terminal line-bot
-  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
-    sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
-  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
-    sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error' < ~/backups/<dump-ก่อน-deploy>.dump
-  # ใส่ tag เดิมใน .env.prod แล้ว
-  docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+  cd ~/btc-quant-terminal
+  (
+    set -euo pipefail
+    PRE="$HOME/backups/<dump-ก่อน-deploy>.dump"     # ไฟล์จากเช็กลิสต์ 7.1 ข้อ 5
+    OLD_TAG='sha-<SHA-เดิม>'                         # จากเช็กลิสต์ 7.1 ข้อ 6
+    dc() { docker compose -f docker-compose.prod.yml --env-file .env.prod "$@"; }
+
+    # 1) ซ้อมกู้ไฟล์นี้ก่อน ต้อง DRILL PASS ไม่ผ่าน = หยุด ฐานจริงยังไม่ถูกแตะ
+    ./scripts/restore-db-drill.sh "$PRE"
+    # 2) เก็บสภาพปัจจุบันไว้ตรวจภายหลัง ต้อง exit 0 (อย่าตั้ง OFFSITE_CMD ตอนนี้)
+    ./scripts/backup-db.sh
+    # 3) หยุดแอป แล้วล้างฐานและกู้จาก dump ก่อน deploy
+    dc stop btc-terminal line-bot
+    dc exec -T postgres sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+    dc exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --exit-on-error' < "$PRE"
+    # 4) ถึงตรงนี้ได้แปลว่ากู้ผ่าน จึงใส่ tag เดิมแล้วเปิดแอป
+    sed -i "s/^BTC_IMAGE_TAG=.*/BTC_IMAGE_TAG=$OLD_TAG/" .env.prod
+    dc up -d
+  )
+  rc=$?; if [ "$rc" -eq 0 ]; then echo 'ROLLBACK OK: ตรวจต่อด้วยข้อ 7.3'; else echo "ROLLBACK STOPPED (exit $rc): อ่าน error ด้านบน"; fi
   ```
-  ขั้นตอนนี้ยังไม่เคยซ้อมบน VPS จริง ให้ซ้อมด้วย `restore-db-drill.sh` ให้คล่องก่อน
+  - ต้องปิด subshell `( ... )` เป็นบรรทัดเดี่ยวแบบนี้ **ห้ามต่อท้ายด้วย `&&` หรือ `||`** เพราะ bash จะไม่สนใจ `set -e` ข้างใน แล้วรันต่อแม้ขั้นก่อนหน้าพลาด
+  - ถ้าหยุดที่ขั้น 1 หรือ 2: ฐานจริงยังไม่ถูกแตะ แอปยังรันตามเดิม
+  - ถ้าหยุดที่ขั้น 3 (เช่น `pg_restore` พัง): **แอปถูกหยุดไว้และห้าม `up -d`** เพราะฐานอาจว่างหรือกู้ไม่ครบ ให้กู้ใหม่จาก dump ของขั้น 2 (สภาพก่อน rollback) หรือปรึกษา reviewer
+  - ขั้นตอนนี้ยังไม่เคยซ้อมบน VPS จริง ให้ซ้อมด้วย `restore-db-drill.sh` ให้คล่องก่อน
 
 ---
 

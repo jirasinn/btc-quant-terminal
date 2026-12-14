@@ -16,14 +16,20 @@
 #      - prints row counts of positions / ledger_entries / exchange_orders (and others)
 #        next to the live database's counts. The live counts come from a read-only
 #        transaction.
-#   4. Removes the throwaway container (also on error or Ctrl-C).
+#   4. Removes the throwaway container AND its anonymous data volume (docker rm -f -v),
+#      also on error or Ctrl-C. The restored copy contains secrets, so nothing may be left.
 #
 # Environment (all optional):
 #   BACKUP_DIR     default: $HOME/backups
 #   DRILL_IMAGE    default: postgres:16-alpine   (keep in step with docker-compose.prod.yml)
 #   COMPARE_LIVE   default: 1  (set 0 to skip the read-only comparison with production)
 #
-# Exit codes: 0 DRILL PASS · 1 DRILL FAIL or setup error
+# Exit codes (every non-zero exit prints "DRILL FAIL"):
+#   0    DRILL PASS
+#   1    DRILL FAIL: a check failed, or a setup step failed (no dump, checksum mismatch,
+#        postgres not ready, pg_restore failed, missing compose/env file)
+#   130  interrupted (Ctrl-C / SIGTERM)
+#   other: an unexpected command failed under `set -e` (e.g. 125 when `docker run` fails)
 # Requires: docker with the compose plugin, and permission to run docker. Installs nothing.
 
 set -euo pipefail
@@ -42,6 +48,21 @@ DRILL_DB="restore_drill"
 
 log() { printf '%s restore-drill: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
+
+# One EXIT trap for every path: remove the throwaway container and its volume, and make
+# sure any non-zero exit ends with a DRILL FAIL line.
+NAME=""
+RESULT_PRINTED=0
+on_exit() {
+  local rc=$?
+  if [ -n "$NAME" ]; then docker rm -f -v "$NAME" >/dev/null 2>&1 || true; fi
+  if [ "$rc" -ne 0 ] && [ "$RESULT_PRINTED" -eq 0 ]; then
+    log "DRILL FAIL (exit $rc)"
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
 
 [ -f "$COMPOSE_FILE" ] || die "$COMPOSE_FILE not found in $REPO_DIR"
 [ -f "$ENV_FILE" ] || die "$ENV_FILE not found in $REPO_DIR"
@@ -83,10 +104,6 @@ fi
 # ---- throwaway container -------------------------------------------------------
 NAME="btc-restore-drill-$(date -u +%Y%m%dT%H%M%SZ)"
 PW="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
-
 log "starting throwaway container $NAME ($DRILL_IMAGE, no network)"
 docker run -d --name "$NAME" --network none --label btc.restore-drill=1 \
   -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB="$DRILL_DB" \
@@ -173,8 +190,10 @@ if [ "$live_ok" -eq 1 ]; then
 fi
 
 if [ "$FAILS" -eq 0 ]; then
-  log "DRILL PASS ($WARNINGS warning(s)); throwaway container removed on exit"
+  RESULT_PRINTED=1
+  log "DRILL PASS ($WARNINGS warning(s)); throwaway container and volume removed on exit"
   exit 0
 fi
+RESULT_PRINTED=1
 log "DRILL FAIL ($FAILS failure(s), $WARNINGS warning(s))"
 exit 1
