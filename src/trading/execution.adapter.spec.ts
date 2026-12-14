@@ -3236,8 +3236,43 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
     trading.onModuleDestroy();
   });
 
-  it('reviews#60: exchange-mode entry sizes ENTRY_BUY at exactly riskPerTradePct of bot equity / slDistance (no explicitRiskThb)', async () => {
-    const prisma = makeBatch2Prisma();
+  it.each([
+    // equity = ฿10,000 free + ฿2,000 open margin = ฿12,000 (initial/peak/HWM deliberately different)
+    // 1%: ฿120 -> $3.529412 / $1,900 = 0.00185758 -> floor 0.00185 (nearest 0.00186; free-only 0.00154)
+    ['1', 1900, 0.00185],
+    // 2%: ฿240 -> $7.058824 / $2,850 = 0.00247678 -> floor 0.00247 (nearest 0.00248); notional ~฿7,978 < 1x cap
+    ['2', 2850, 0.00247],
+  ])('reviews#60: exchange-mode ENTRY_BUY = %s%% of equity (free + open margin) / stop distance, floored', async (riskPct, slDist, expectedQty) => {
+    const prisma = makeBatch2Prisma({
+      positions: [
+        {
+          id: 'pos-open-other',
+          accountId: 'personal',
+          symbol: 'BTCUSDT',
+          rule: 'MANUAL',
+          isSimulated: false,
+          side: 'LONG',
+          status: 'OPEN',
+          venue: 'BINANCE_TESTNET',
+          entryPrice: new Decimal('95000'),
+          quantity: new Decimal('0.0006'),
+          marginUsedThb: new Decimal('2000'),
+          initialRiskUsd: new Decimal('1'),
+          initialRiskThb: new Decimal('34'),
+          stopLoss: new Decimal('93000'),
+          trailLocked: false,
+        },
+      ],
+    });
+    await (prisma as any).paperAccount.update({
+      where: { id: 'personal' },
+      data: {
+        riskPerTradePct: new Decimal(riskPct),
+        initialBotThb: new Decimal('7000'),
+        botPeakEquityThb: new Decimal('15000'),
+        botHighWaterMarkThb: new Decimal('13000'),
+      },
+    });
     const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
     const sentQty: string[] = [];
     const execution = {
@@ -3253,7 +3288,7 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
           executedQtyBtc: req.quantityBtc,
           netReceivedQtyBtc: req.quantityBtc,
           avgFillPriceUsd: '95001.00',
-          cumQuoteUsd: '139.65',
+          cumQuoteUsd: '176.00',
           commissionUsd: '0',
           commission: '0',
           commissionAsset: 'USDT',
@@ -3277,14 +3312,13 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
       rule: 'TURTLE_H4',
       side: 'LONG',
       entryPrice: '95001.00',
-      slDistanceUsd: 2000,
+      slDistanceUsd: slDist as number,
       setupTag: 'Sizing Test',
       entryNote: 'exchange-mode sizing regression',
     });
     expect(pos).not.toBeNull();
-    // 1% of ฿10,000 = ฿100 -> $2.941176 / $2,000 = 0.00147059 BTC -> floored to 0.00147 (1x cap not engaged: ~฿4,748)
     expect(sentQty).toHaveLength(1);
-    expect(Number(sentQty[0])).toBe(0.00147);
+    expect(Number(sentQty[0])).toBe(expectedQty);
     trading.onModuleDestroy();
   });
 

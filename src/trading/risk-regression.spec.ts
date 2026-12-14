@@ -5,13 +5,14 @@ import { TradingService } from './trading.service';
 
 /**
  * Regression guards for the money formulas that size and stop every trade.
- * Numbers mirror the production account (BINANCE_SPOT, 1% risk, ~฿4,912 bot equity,
+ * Numbers mirror the production account (BINANCE_SPOT, 1% risk, ~฿4,912 free bot balance,
  * ATR ~$889 so the 2xATR stop is ~$1,778, USD/THB 34) so a silent formula change turns CI red.
  */
 
 const dec = (v: string) => ({ toString: () => v });
 
-function makeOpenHarness(accountOverrides: Record<string, unknown> = {}) {
+function makeOpenHarness(accountOverrides: Record<string, unknown> = {}, openMarginThb?: string) {
+  const openRows = openMarginThb ? [{ marginUsedThb: dec(openMarginThb) }] : [];
   const account = {
     id: 'personal',
     vaultBalanceThb: dec('21.39'),
@@ -42,7 +43,7 @@ function makeOpenHarness(accountOverrides: Record<string, unknown> = {}) {
       update: jest.fn(async () => account),
     },
     position: {
-      findMany: jest.fn(async () => []),
+      findMany: jest.fn(async () => openRows),
       create: jest.fn(async (args: any) => {
         const row = { id: `pos-${created.length + 1}`, ...args.data };
         created.push(row);
@@ -96,8 +97,8 @@ describe('Risk regression guards: position sizing (reviews#60)', () => {
     // Realised risk after flooring = 0.00081 * 1777.78 * 34 = ฿48.96 (never above the 1% budget)
     expect(Number(p.initialRiskThb.toString())).toBeCloseTo(48.96, 1);
     expect(Number(p.initialRiskThb.toString())).toBeLessThanOrEqual(49.12);
-    // Notional ~฿1,311 is far below bot equity, so the 1x Spot cap must not be what sized this trade
-    expect(Number(p.marginUsedThb.toString())).toBeLessThan(4912 * 0.5);
+    // Notional = 0.00081 * 47,600 * 34 = ฿1,310.90 (1x Spot cap of ฿4,912 not engaged)
+    expect(Number(p.marginUsedThb.toString())).toBeCloseTo(1310.9, 0);
   });
 
   it('scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)', async () => {
@@ -107,7 +108,7 @@ describe('Risk regression guards: position sizing (reviews#60)', () => {
     await open(two.svc);
     // 2% of ฿4,912 = ฿98.24 -> 0.001625 BTC -> 0.00162
     expect(two.created[0].quantity.toString()).toBe('0.00162');
-    expect(Number(two.created[0].quantity.toString()) / Number(one.created[0].quantity.toString())).toBeCloseTo(2, 1);
+    expect(one.created[0].quantity.toString()).toBe('0.00081');
   });
 
   it('halves quantity when the stop distance doubles (risk stays constant in THB)', async () => {
@@ -115,19 +116,36 @@ describe('Risk regression guards: position sizing (reviews#60)', () => {
     const far = makeOpenHarness();
     await open(near.svc, 1777.78);
     await open(far.svc, 3555.56);
+    expect(near.created[0].quantity.toString()).toBe('0.00081');
     // $1.444706 / $3,555.56 = 0.000406 -> floored to 0.00040
     expect(Number(far.created[0].quantity.toString())).toBe(0.0004);
     expect(Number(far.created[0].initialRiskThb.toString())).toBeLessThanOrEqual(49.12);
   });
+
+  it('sizes from bot EQUITY = free + open margin, not free balance alone', async () => {
+    const { svc, created } = makeOpenHarness({}, '1000');
+    await open(svc);
+    // equity ฿5,912 -> 1% = ฿59.12 -> $1.738824 / $1,777.78 = 0.00097809 -> 0.00097 (free-only would give 0.00081)
+    expect(created[0].quantity.toString()).toBe('0.00097');
+  });
+
+  it('floors (never rounds to nearest) when the sixth decimal is >= 5', async () => {
+    const { svc, created } = makeOpenHarness();
+    await open(svc, 1478);
+    // $1.444706 / $1,478 = 0.00097747 -> floor 0.00097 (nearest would be 0.00098)
+    expect(created[0].quantity.toString()).toBe('0.00097');
+  });
 });
 
-function makeCloseHarness(peakThb: string, maxDdPct = '15') {
+function makeCloseHarness(peakThb: string, maxDdPct = '15', remainingMarginThb?: string) {
+  const remRows = remainingMarginThb ? [{ marginUsedThb: dec(remainingMarginThb) }] : [];
   const account = {
     id: 'personal',
     vaultBalanceThb: dec('0'),
     botBalanceThb: dec('700'),
     botPeakEquityThb: dec(peakThb),
-    botHighWaterMarkThb: dec(peakThb),
+    // HWM deliberately differs from the drawdown peak so a wrong peak source is detectable
+    botHighWaterMarkThb: dec('900'),
     skimTriggerPct: dec('5'),
     skimMode: 'HYBRID_50_50',
     maxDrawdownPct: dec(maxDdPct),
@@ -163,7 +181,7 @@ function makeCloseHarness(peakThb: string, maxDdPct = '15') {
       position: {
         findUnique: jest.fn(async () => pos),
         update: jest.fn(async ({ data }: any) => ({ ...pos, ...data })),
-        findMany: jest.fn(async () => []),
+        findMany: jest.fn(async () => remRows),
       },
       paperAccount: {
         findUniqueOrThrow: jest.fn(async () => account),
@@ -200,5 +218,23 @@ describe('Risk regression guards: drawdown circuit breaker (reviews#61)', () => 
     const { svc, updates } = makeCloseHarness('1000', '20');
     await svc.closePosition('pos-dd', 'STOP_LOSS', '89600');
     expect(updates[updates.length - 1].circuitBreakerTripped).toBeUndefined();
+  });
+  it('trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%', async () => {
+    const at = makeCloseHarness('1000', '16.6532');
+    await at.svc.closePosition('pos-dd', 'STOP_LOSS', '89600');
+    expect(at.updates[at.updates.length - 1].circuitBreakerTripped).toBe(true);
+    const above = makeCloseHarness('1000', '16.6533');
+    await above.svc.closePosition('pos-dd', 'STOP_LOSS', '89600');
+    expect(above.updates[above.updates.length - 1].circuitBreakerTripped).toBeUndefined();
+  });
+
+  it('measures drawdown on equity incl. remaining open margin (peak ฿1,200, ฿200 still open)', async () => {
+    // equity = 833.468 + 200 = 1,033.468 -> DD = 13.88% -> below 15% (free-only basis would be 30.5% and trip)
+    const below = makeCloseHarness('1200', '15', '200');
+    await below.svc.closePosition('pos-dd', 'STOP_LOSS', '89600');
+    expect(below.updates[below.updates.length - 1].circuitBreakerTripped).toBeUndefined();
+    const above = makeCloseHarness('1200', '13.8', '200');
+    await above.svc.closePosition('pos-dd', 'STOP_LOSS', '89600');
+    expect(above.updates[above.updates.length - 1].circuitBreakerTripped).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { CandleBar, computeWilderATR } from '../market/indicators';
+import { CandleBar } from '../market/indicators';
 import { BtcTick, MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
@@ -181,17 +181,40 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     expect(call.isSimulated).toBe(false);
     expect(call.side).toBe('LONG');
     expect(call.entryPrice).toBe('91100.50');
-    // reviews#60: the initial stop must be exactly 2.0 x Wilder ATR(14) of the closed 4H bars (literal 2, not the constant)
-    const closedBars = tfBars.filter((b) => b.time + 4 * 3600 <= Math.floor(Date.now() / 1000));
-    const atrSeries = computeWilderATR(closedBars, 14);
-    const atr14 = Number(atrSeries[atrSeries.length - 1].value.toFixed(2));
-    expect(call.slDistanceUsd).toBeCloseTo(Number((2 * atr14).toFixed(2)), 1);
+    // reviews#60: 2.0 x Wilder ATR(14), hand-computed (no production helper in the oracle):
+    // 28 flat bars TR=200, breakout bar TR=1300 -> ATR=(200*13+1300)/14=278.5714 -> 278.57 -> SL 557.14
+    expect(call.slDistanceUsd).toBe(557.14);
     expect(call.slDistanceUsd).toBeGreaterThan(0);
     expect(call.liveGuards).toEqual({ maxOpenSameRule: 1, forbidOppositeBotSide: true });
     expect(h.trading.ratchetTrailingStops).toHaveBeenCalledTimes(1);
 
     await h.bot.tryExecuteTurtleEntry('4h', tfBars[tfBars.length - 1].time);
     expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+  });
+
+  it('reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const endSec = nowSec - 120;
+    const step = 4 * 3600;
+    const { d1Bars } = freshBreakoutBars(nowSec);
+    const closed = makeClosedBars(30, endSec, step, (i) => 90_000 + (i % 4) * 40).map((b, i) => ({
+      ...b,
+      high: b.close + 60 + (i % 5) * 30,
+      low: b.close - 50 - (i % 3) * 25,
+    }));
+    closed[29] = { ...closed[29], open: 90_100, high: 91_400, low: 90_050, close: 91_250 };
+    // still-forming bar with a huge range: closes 4h from now, must not enter the ATR
+    const forming: CandleBar = { time: endSec, open: 91_250, high: 99_000, low: 80_000, close: 95_000, volume: 1 };
+    const h = createHarness({ h4Bars: [...closed, forming], d1Bars });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    const call = (h.trading.openBotPosition as jest.Mock).mock.calls[0][0];
+    // Independent oracle (Python, hand-checked): TRs of the 29 closed-to-closed pairs =
+    // 165,220,200,255,160,140,195,250,230,135,190,170,225,280 | 110,195,220,200,255,220,140,195,250,230,135,190,170,225,1400
+    // seed = mean(first 14) ; then atr = (atr*13 + tr)/14 -> 283.8194 -> 283.82 -> SL 567.64
+    // mutants: forming bar included -> 3241.38 ; period 20 -> 516.12 ; SMA(last 14) -> 575.00 ; mult 2.5 -> 709.55
+    expect(call.slDistanceUsd).toBe(567.64);
   });
 
   it('blocks live entry when order book (hasBook) is missing', async () => {
