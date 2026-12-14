@@ -125,6 +125,7 @@ function createHarness(
     ratchetTrailingStops: jest.fn(async () => 0),
     reconcileMissedStops: jest.fn(async () => 0),
     reconcileExchangeState: jest.fn(async () => ({ ok: true })),
+    evaluateMarkToMarketDrawdown: jest.fn(async () => ({ checked: true, tripped: false })),
     markGapPending: jest.fn(),
     runRecoveryCycle: jest.fn(async () => {
       await trading.reconcileMissedStops();
@@ -166,6 +167,27 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     const d1Bars = makeClosedBars(65, endSec, 86_400, (i) => 70_000 + i * 350);
     return { tfBars, d1Bars };
   }
+
+  it('runs the mark-to-market drawdown check on every loop, before the entry decision, and survives its failure (#63)', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { tfBars, d1Bars } = freshBreakoutBars(nowSec);
+    const h = createHarness({ h4Bars: tfBars, d1Bars });
+    const order: string[] = [];
+    h.trading.evaluateMarkToMarketDrawdown = jest.fn(async () => {
+      order.push('mtm');
+      throw new Error('db down');
+    });
+    const origOpen = h.trading.openBotPosition;
+    h.trading.openBotPosition = jest.fn(async (p: any) => {
+      order.push('open');
+      return origOpen(p);
+    });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.evaluateMarkToMarketDrawdown).toHaveBeenCalledTimes(1);
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['mtm', 'open']);
+  });
 
   it('opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key', async () => {
     const nowSec = Math.floor(Date.now() / 1000);

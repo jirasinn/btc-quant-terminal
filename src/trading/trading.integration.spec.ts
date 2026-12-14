@@ -137,6 +137,19 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
     ).rejects.toThrow(/append-only/);
   });
 
+  it('rejects DELETE / TRUNCATE on ledger_entries except inside resetAccount (#71)', async () => {
+    const existing = await prisma.ledgerEntry.findFirstOrThrow();
+    await expect(prisma.$executeRaw`DELETE FROM ledger_entries WHERE id = ${existing.id}`).rejects.toThrow(/append-only/);
+    await expect(prisma.$executeRaw`TRUNCATE ledger_entries`).rejects.toThrow(/append-only/);
+    await expect(prisma.ledgerEntry.deleteMany({})).rejects.toThrow(/append-only/);
+
+    // resetAccount opts in for its own transaction only; the setting does not leak afterwards.
+    await trading.resetAccount({ vaultThb: '1000', botThb: '10000', skimMode: 'HYBRID_50_50' });
+    expect(await prisma.ledgerEntry.count()).toBeGreaterThan(0);
+    const after = await prisma.ledgerEntry.findFirstOrThrow();
+    await expect(prisma.$executeRaw`DELETE FROM ledger_entries WHERE id = ${after.id}`).rejects.toThrow(/append-only/);
+  });
+
   it('writes position_stop_events atomically on open & ratchet, and keeps runtime_state watermark monotonic', async () => {
     await prisma.runtimeState.deleteMany();
 

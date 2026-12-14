@@ -52,6 +52,8 @@ export interface SpotOrderExecutionResult {
   commissionUsd: string;
   commission?: string;
   commissionAsset?: string | null;
+  /** BTC deducted as commission across all fills (BUY side). */
+  commissionBtc?: string;
   requestedLimitPriceUsd?: string | null;
   signalPriceUsd: string;
   slippageBps: string;
@@ -138,6 +140,98 @@ export interface ReconciliationReport {
   exchangeFreeUsdt?: string;
   missingStopOrder: boolean;
   reasonTh?: string;
+  /** USDT cash check (reviews#53). Informational + alert only; never part of `ok` (see evaluateUsdtCashDrift). */
+  usdt?: UsdtCashDrift;
+}
+
+export interface BinanceMyTradeRaw {
+  id?: number | string;
+  orderId?: number | string;
+  price: string;
+  qty: string;
+  quoteQty?: string;
+  commission: string;
+  commissionAsset: string;
+  isBuyer?: boolean;
+}
+
+export interface UsdtCashDrift {
+  checked: boolean;
+  exchangeTotalUsdt: string;
+  ledgerBotFreeUsdt: string;
+  driftUsdt: string;
+  toleranceUsdt: string;
+  deficit: boolean;
+  reasonTh?: string;
+}
+
+/** Binance Spot BTCUSDT LOT_SIZE stepSize. */
+export const SPOT_BTC_STEP = '0.00001';
+/** Spot taker commission used ONLY when the real commission of a BUY cannot be fetched. */
+export const SPOT_TAKER_FEE_RATE = '0.001';
+
+/**
+ * Net BTC to book for a BUY whose real commission is unknown (GET /api/v3/order has no fills
+ * and GET /api/v3/myTrades failed). Assumes the taker fee was charged in BTC and floors to the
+ * step, so the stop and the exit never try to sell more than the account holds.
+ */
+export function conservativeNetBuyQty(executedQtyBtc: Decimal | string): string {
+  const exec = new Decimal(executedQtyBtc);
+  if (exec.lte(0)) return '0.00000';
+  return exec
+    .mul(new Decimal(1).minus(SPOT_TAKER_FEE_RATE))
+    .div(SPOT_BTC_STEP)
+    .toDecimalPlaces(0, Decimal.ROUND_DOWN)
+    .mul(SPOT_BTC_STEP)
+    .toFixed(5);
+}
+
+/** Maps GET /api/v3/myTrades rows of one order to the `fills[]` shape of a FULL order response. */
+export function fillsFromMyTrades(trades: BinanceMyTradeRaw[]): BinanceSpotFillRaw[] {
+  return trades.map((t) => ({
+    price: t.price,
+    qty: t.qty,
+    commission: t.commission,
+    commissionAsset: t.commissionAsset,
+  }));
+}
+
+/**
+ * Compares the bot's free cash in the ledger (THB converted at the current FX) with the USDT
+ * held on the exchange. Only a DEFICIT is a finding: a surplus is expected (testnet faucet,
+ * owner funds, vault money that was never withdrawn). The ledger is THB at historical FX
+ * (reviews#70), so an FX move alone can open a gap; the tolerance absorbs `fxBandPct` of the
+ * ledger amount for that reason and the result is alert-only.
+ */
+export function evaluateUsdtCashDrift(params: {
+  exchangeFreeUsdt: Decimal;
+  exchangeLockedUsdt: Decimal;
+  ledgerBotFreeThb: Decimal;
+  usdThb: Decimal;
+  minToleranceUsdt?: Decimal;
+  fxBandPct?: Decimal;
+}): UsdtCashDrift {
+  const exchangeTotal = params.exchangeFreeUsdt.plus(params.exchangeLockedUsdt);
+  const ledgerUsdt = params.usdThb.gt(0) ? params.ledgerBotFreeThb.div(params.usdThb) : new Decimal(0);
+  const drift = exchangeTotal.minus(ledgerUsdt);
+  const tol = Decimal.max(
+    params.minToleranceUsdt ?? new Decimal(1),
+    Decimal.max(0, ledgerUsdt).mul(params.fxBandPct ?? new Decimal(3)).div(100),
+  );
+  const deficit = drift.lt(tol.neg());
+  return {
+    checked: true,
+    exchangeTotalUsdt: exchangeTotal.toFixed(2),
+    ledgerBotFreeUsdt: ledgerUsdt.toFixed(2),
+    driftUsdt: drift.toFixed(2),
+    toleranceUsdt: tol.toFixed(2),
+    deficit,
+    ...(deficit
+      ? {
+          reasonTh: `USDT บน Binance ($${exchangeTotal.toFixed(2)}) น้อยกว่าเงินว่างของบอทในสมุดบัญชี ($${ledgerUsdt.toFixed(2)} ที่ FX ${params.usdThb.toFixed(2)}) อยู่ $${drift.abs().toFixed(2)}`,
+        }
+      : {}),
+  };
 }
 
 export interface ExecutionAdapterStatus {
@@ -480,6 +574,7 @@ export function parseBinanceSpotOrderResponse(
     commissionUsd: commissionUsd.toFixed(6),
     commission: rawCommission.toFixed(8),
     commissionAsset,
+    commissionBtc: btcFeeQty.toFixed(8),
     signalPriceUsd: sig.toFixed(2),
     slippageBps: adverseSlippage.toFixed(2),
     latencyMs,
@@ -756,6 +851,38 @@ export class ExecutionAdapterService {
     throw new BadRequestException(
       `Failed to query order ${clientOrderId} (${res.status} / code=${json?.code ?? 'non-json'}): ${json?.msg ?? (rawText.slice(0, 100) || 'Failed')}`,
     );
+  }
+
+  /**
+   * GET /api/v3/myTrades?symbol=&orderId= (signed, weight 5 with orderId). Returns the trades of
+   * one order with their real commission and commission asset. Used for BUYs learned via
+   * GET /api/v3/order, whose response carries no fills[].
+   * Docs: https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints
+   */
+  async getMyTrades(symbol: string, orderId: string | number): Promise<BinanceMyTradeRaw[]> {
+    if (!this.isExchangeMode()) return [];
+    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+    const params = new URLSearchParams({
+      symbol: symbol.toUpperCase(),
+      orderId: String(orderId),
+      recvWindow: '5000',
+      timestamp: String(Date.now()),
+    });
+    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
+
+    const res = await fetch(`${baseUrl}/api/v3/myTrades?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { json, rawText } = await this.safeReadJson<unknown>(res);
+    if (!res.ok || !Array.isArray(json)) {
+      const errJson = json as { code?: number; msg?: string } | null;
+      throw new BadRequestException(
+        `Failed to fetch myTrades for order ${orderId} (${res.status} / code=${errJson?.code ?? 'non-json'}): ${errJson?.msg ?? (rawText.slice(0, 100) || 'Failed')}`,
+      );
+    }
+    return json as BinanceMyTradeRaw[];
   }
 
   async getExchangeBalances(): Promise<{ mode: ExecutionMode; balances: ExchangeBalanceEntry[] }> {

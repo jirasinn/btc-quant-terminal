@@ -523,6 +523,7 @@ describe('ExecutionAdapter & WS Kline Close', () => {
         botEnabled: false,
         circuitBreakerTripped: true,
         circuitBreakerReason: 'Test kill switch',
+        circuitBreakerKind: 'USER_KILL',
       },
     });
   });
@@ -3179,11 +3180,12 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
 
   it('P0-3 (1): writes PENDING exchange_orders intent BEFORE executeSpotOrder is invoked', async () => {
     const prisma = makeBatch2Prisma();
-    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00'), isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()) } as unknown as MarketService;
     let intentsAtPostTime = 0;
     const execution = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      getExchangeBalances: jest.fn(async () => ({ mode: 'BINANCE_TESTNET', balances: [{ asset: 'USDT', free: '1000', locked: '0' }] })),
       executeSpotOrder: jest.fn(async (req: any) => {
         intentsAtPostTime = prisma.__getState().exchangeOrders.filter(
           (o: any) => o.clientOrderId === req.clientOrderId && o.status === 'PENDING' && o.role === 'ENTRY_BUY',
@@ -3240,10 +3242,11 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
     jest.useFakeTimers();
     try {
       const prisma = makeBatch2Prisma();
-      const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+      const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00'), isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()) } as unknown as MarketService;
       const execution = {
         isExchangeMode: jest.fn().mockReturnValue(true),
         getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        getExchangeBalances: jest.fn(async () => ({ mode: 'BINANCE_TESTNET', balances: [{ asset: 'USDT', free: '1000', locked: '0' }] })),
         executeSpotOrder: jest.fn().mockRejectedValue(new Error('POST timeout')),
         queryOrderByClientId: jest.fn(async (_s: string, cid: string) => ({
           kind: 'found',
@@ -3289,6 +3292,7 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
       const execCtrl = {
         isExchangeMode: jest.fn().mockReturnValue(true),
         getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        getExchangeBalances: jest.fn(async () => ({ mode: 'BINANCE_TESTNET', balances: [{ asset: 'USDT', free: '1000', locked: '0' }] })),
         executeSpotOrder: jest.fn().mockRejectedValue(new Error('POST timeout')),
         queryOrderByClientId: jest.fn().mockRejectedValue(new Error('GET timeout')),
       } as unknown as ExecutionAdapterService;
@@ -4377,7 +4381,7 @@ describe('Round #24 fixes (#25-#29)', () => {
         await createGate;
       },
     });
-    const market = { getLatest: jest.fn(() => makeTick('95000.00', '95001.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const market = { getLatest: jest.fn(() => makeTick('95000.00', '95001.00')), getUsdThb: jest.fn().mockReturnValue('34.00'), isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()) } as unknown as MarketService;
     const execution = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
@@ -4408,7 +4412,10 @@ describe('Round #24 fixes (#25-#29)', () => {
         const slCount = (execution.placeSpotStopLossOrder as jest.Mock).mock.calls.length;
         return {
           mode: 'BINANCE_TESTNET',
-          balances: [{ asset: 'BTC', free: slCount > 0 ? '0.00000' : '0.00147', locked: slCount > 0 ? '0.00147' : '0.00000' }],
+          balances: [
+            { asset: 'BTC', free: slCount > 0 ? '0.00000' : '0.00147', locked: slCount > 0 ? '0.00147' : '0.00000' },
+            { asset: 'USDT', free: '1000', locked: '0' },
+          ],
         };
       }),
       getOpenOrders: jest.fn(async () => {
@@ -4433,7 +4440,8 @@ describe('Round #24 fixes (#25-#29)', () => {
     await insideCreatePromise;
     const reconcilePromise = trading.reconcileExchangeState();
     await new Promise((r) => setTimeout(r, 20));
-    expect(execution.getExchangeBalances).not.toHaveBeenCalled();
+    // Only the pre-BUY USDT check (reviews#53) has read balances; the reconcile is still waiting on the lock.
+    expect(execution.getExchangeBalances).toHaveBeenCalledTimes(1);
 
     releaseCreate();
     const [pos, report] = await Promise.all([openPromise, reconcilePromise]);
@@ -4928,7 +4936,7 @@ describe('Batch 3 (P0-4 #32, P0-7, #34)', () => {
 
   it('P0-7: botEnabled=true refuses when CB tripped; resetCircuitBreaker requires reconcile ok and resets botPeakEquityThb', async () => {
     const prisma = makeB3Prisma({
-      acc: { circuitBreakerTripped: true, circuitBreakerReason: 'Test CB', botEnabled: false, botBalanceThb: new Decimal('1800'), botPeakEquityThb: new Decimal('3000') },
+      acc: { circuitBreakerTripped: true, circuitBreakerReason: 'Test CB', circuitBreakerKind: 'DRAWDOWN', botEnabled: false, botBalanceThb: new Decimal('1800'), botPeakEquityThb: new Decimal('3000') },
       positions: [makeLivePos('pos-p07')],
     });
     const market = { getLatest: jest.fn(() => makeTickB3()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;

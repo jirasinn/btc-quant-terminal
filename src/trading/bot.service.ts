@@ -268,6 +268,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
       await this.maybeSendDailySummary();
 
+      // reviews#63: mark-to-market drawdown check every loop, before any entry decision of this tick.
+      try {
+        await this.trading.evaluateMarkToMarketDrawdown();
+      } catch (err) {
+        this.logger.warn(`Mark-to-market drawdown check failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
       this.reconcileTickCounter += 1;
       if (this.reconcileTickCounter >= 5) {
         this.reconcileTickCounter = 0;
