@@ -470,7 +470,10 @@
 
     $('botMasterSwitch').checked = a.botEnabled && !a.circuitBreakerTripped;
     $('cbBanner').hidden = !a.circuitBreakerTripped;
-    if (a.circuitBreakerReason) $('cbReason').textContent = a.circuitBreakerReason;
+    // CB has many triggers (drawdown, Kill Switch, reconcile drift, orphan fill, SL failure): show only the stored cause.
+    $('cbReason').textContent = a.circuitBreakerReason
+      ? `สาเหตุ: ${a.circuitBreakerReason}`
+      : 'ไม่ได้บันทึกสาเหตุ — ตรวจพอร์ตและ Binance ก่อนปลดล็อก';
 
     if ($('heroTfBadge')) {
       $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. (Experimental)' : '🛡️ 4 ชม.';
@@ -490,6 +493,7 @@
 
   function emptyPositionsText() {
     const st = lastBotStatus?.turtle?.state;
+    if (st === 'WAITING_D1_DATA') return 'ยังไม่มีไม้ — รอข้อมูลกราฟรายวันให้ครบก่อน (ระหว่างนี้ไม่เข้าไม้)';
     if (st === 'IDLE_SPOT_BEAR') return 'ยังไม่มีไม้ — บอทพักรอขาขึ้นตามแผน (Spot ซื้อได้อย่างเดียว ตลาดใหญ่ยังขาลง)';
     if (st === 'PAUSED') return 'ยังไม่มีไม้ — บอทพักอยู่ จะไม่เปิดไม้ใหม่';
     if (st === 'CIRCUIT_BREAKER') return 'ยังไม่มีไม้ — บอทหยุดฉุกเฉินอยู่';
@@ -501,6 +505,9 @@
     CONFIRMED: ['✅ มีคำสั่งบน Binance (ตามบันทึกล่าสุด)', 'pos'],
     MISSING: ['⚠️ ไม่พบคำสั่ง SL ในบันทึก — เปิด Binance ตรวจ', 'neg'],
     UNKNOWN: ['⚠️ ตรวจสถานะไม่ได้ตอนนี้', 'neg'],
+    NOT_APPLICABLE: ['ระบบจำลองเฝ้า SL ให้ (Paper)', ''],
+    // Paper position while connected to Binance: the tick loop skips other-venue positions.
+    UNWATCHED: ['⚠️ ไม่มีระบบเฝ้า SL (ไม้ Paper แต่ตอนนี้เชื่อม Binance) — สลับกลับโหมด Paper เพื่อดูแลไม้นี้', 'neg'],
   };
 
   function renderOpenPositions(list) {
@@ -536,8 +543,10 @@
       const pctOfBot = !p.isSimulated && botEquity > 0 && Number.isFinite(notionalThb)
         ? ` (${((notionalThb / botEquity) * 100).toFixed(0)}% ของพอร์ตบอท)`
         : '';
-      const [slText, slCls] = SL_STATUS_TEXT[p.slOnExchange]
-        || [p.isSimulated ? 'ไม้ฝึก (ไม่มีคำสั่งจริง)' : 'ระบบจำลองเฝ้า SL ให้ (Paper)', ''];
+      // Missing status (older API) is "unknown", never "Paper is watching it".
+      const [slText, slCls] = p.isSimulated
+        ? ['ไม้ฝึก (ไม่มีคำสั่งจริง)', '']
+        : SL_STATUS_TEXT[p.slOnExchange] || ['ไม่ทราบ', 'neg'];
 
       return `<div class="pos-item">
         <div class="pos-top">
@@ -618,7 +627,7 @@
     const banner = $('statusBanner');
     banner.className = 'card hero-card ' + (
       s.turtle.state === 'CIRCUIT_BREAKER' ? 'danger'
-        : s.turtle.state === 'PAUSED' || idle ? 'paused'
+        : s.turtle.state === 'PAUSED' || s.turtle.state === 'WAITING_D1_DATA' || idle ? 'paused'
         : s.turtle.state === 'IN_POSITION' ? 'inpos'
         : 'watching'
     );
@@ -633,6 +642,7 @@
 
     const stMap = {
       WATCHING: ['กำลังเฝ้าตลาด', 'pill-good'],
+      WAITING_D1_DATA: ['รอข้อมูลรายวัน', 'pill-amber'],
       IDLE_SPOT_BEAR: ['พักรอขาขึ้น', 'pill-amber'],
       IN_POSITION: ['กำลังถือไม้', 'pill-blue'],
       PAUSED: ['พักชั่วคราว', 'pill-amber'],
@@ -657,7 +667,10 @@
     $('hi20').textContent = s.turtle.donchianHigh20 ? `$${fmtNum(s.turtle.donchianHigh20)}` : '—';
     $('lo20').textContent = s.turtle.donchianLow20 ? `$${fmtNum(s.turtle.donchianLow20)}` : '—';
 
-    if ($('distLongPill') && idle) {
+    if ($('distLongPill') && s.turtle.state === 'WAITING_D1_DATA') {
+      $('distLongPill').textContent = 'รอข้อมูล D1';
+      $('distLongPill').className = 'pill pill-amber mono';
+    } else if ($('distLongPill') && idle) {
       // A break above High 20 is still blocked while D1 is BEAR: show what actually unlocks entries.
       const dE = Number(s.turtle.distToEma50Pct);
       $('distLongPill').textContent = Number.isFinite(dE) && dE > 0
@@ -728,11 +741,13 @@
     currentJournalMode = mode;
     const j = await api(`/api/trading/journal?mode=${mode}`);
     const fp = j.forwardTestProgress;
-    if (mode !== 'sim') lastLiveClosedTrades = fp.liveClosedTrades;
+    lastLiveClosedTrades = fp.liveClosedTrades;
     $('navTradeCount').textContent = String(fp.liveClosedTrades);
     const fwdDaysText = `${fp.daysRunning} วัน (${fp.liveClosedTrades} / 50 ไม้เป้าหมาย)`;
     $('demoProgressText').textContent =
-      `เริ่ม ${fmtTime(fp.startedAt)} · เดินระบบแล้ว ${fp.daysRunning} วัน · ปิดไม้บอทแล้ว ${fp.liveClosedTrades} ไม้`;
+      `เริ่ม ${fmtTime(fp.startedAt)} · เดินระบบแล้ว ${fp.daysRunning} วัน · ปิดไม้บอทในโหมดนี้แล้ว ${fp.liveClosedTrades} ไม้`;
+    // The N / 50 counter is per active venue (server-side count), so label it with the server's venue.
+    if (fp.venueLabelTh) $('journalVenueLabel').textContent = fp.venueLabelTh;
     $('demoDaysLabel').textContent = fwdDaysText;
     $('demoBar').style.width = `${Math.min(100, (fp.liveClosedTrades / 50) * 100)}%`;
 
@@ -1074,7 +1089,8 @@
         } catch { /* count stays unknown; the warning still shows */ }
       }
       const soFar = lastLiveClosedTrades === null ? 'ทั้งหมด' : `${lastLiveClosedTrades} ไม้`;
-      warns.push(`⚠️ การเปลี่ยนค่า 🔒 = เปลี่ยนสูตร ผลที่สะสมมา ${soFar} จะใช้เทียบไม่ได้ (FORWARD_TEST.md ข้อ 4) ตามแผนต้องเริ่มนับใหม่ที่ไม้ #0`);
+      // updateBotConfig resets nothing (config versioning is reviews#47): do not promise an automatic reset.
+      warns.push(`⚠️ การเปลี่ยนค่า 🔒 = เปลี่ยนสูตร ผล forward test ที่สะสมมา ${soFar} จะใช้เทียบไม่ได้ (FORWARD_TEST.md ข้อ 4) · ระบบไม่รีเซ็ตตัวนับให้ ต้องเริ่มนับใหม่เอง`);
     }
     if (is1h) warns.push('⚠️ โหมด 1 ชม. เคยขาดทุนสะสมหนักในผลทดสอบย้อนหลัง ไม่แนะนำสำหรับเงินจริง');
 
@@ -1085,7 +1101,7 @@
         : 'ไม่มีค่าที่เปลี่ยน',
       warn: warns.join('\n'),
       tone: frozenChanged || is1h ? 'danger' : 'info',
-      confirmText: frozenChanged ? 'เข้าใจและเริ่มนับใหม่' : 'บันทึกการตั้งค่า',
+      confirmText: frozenChanged ? 'เข้าใจแล้ว บันทึก' : 'บันทึกการตั้งค่า',
       countdownSec: frozenChanged ? 3 : is1h ? 2 : 0,
     });
     if (!ok) return;
@@ -1250,10 +1266,10 @@
 
   if ($('omsKillBtn')) {
     $('omsKillBtn').addEventListener('click', async () => {
-      // Matches the server: protective SL orders are skipped, nothing is sold (reviews#55).
+      // Matches the server: every open BTCUSDT order except SLs is cancelled, nothing is sold (reviews#55).
       const ok = await confirmAction({
         title: 'หยุดบอทฉุกเฉิน (Kill Switch)?',
-        desc: '• หยุดบอททันที ไม่เปิดไม้ใหม่ (ล็อก Circuit Breaker)\n• ยกเลิกเฉพาะคำสั่งซื้อที่ค้างบน Binance\n• คำสั่ง Stop-Loss ของไม้ที่ถืออยู่ยังอยู่บน Binance',
+        desc: '• หยุดบอททันที ไม่เปิดไม้ใหม่ (ล็อก Circuit Breaker)\n• ยกเลิกคำสั่งค้างบน Binance ทั้งหมด ยกเว้น Stop-Loss\n• คำสั่ง Stop-Loss ของไม้ที่ถืออยู่ยังอยู่บน Binance',
         warn: 'ไม่ได้ขาย BTC ทิ้ง ถ้าต้องการขายให้กด "ปิดไม้ด้วยมือ" ที่การ์ดไม้',
         tone: 'danger',
         confirmText: 'ยืนยัน Kill Switch',
@@ -1267,8 +1283,10 @@
             body: JSON.stringify({ reason: 'Emergency Kill Switch จากหน้า Dashboard', flatten: false }),
           });
           showToast(r.ok
-            ? `🛑 หยุดบอทแล้ว · ยกเลิกคำสั่งซื้อ ${r.canceledOrders} รายการ · SL ยังอยู่`
-            : `⚠️ Kill Switch ทำงานไม่ครบ (ยกเลิกไม่สำเร็จ ${r.cancelErrorCount ?? '?'} รายการ) — เปิด Binance ตรวจคำสั่งค้างทันที`);
+            ? `🛑 หยุดบอทแล้ว · ยกเลิกคำสั่งค้าง ${r.canceledOrders} รายการ (ยกเว้น Stop-Loss) · SL ยังอยู่`
+            : r.openOrdersError
+              ? '⚠️ หยุดบอทแล้ว แต่ดึงรายการคำสั่งค้างจาก Binance ไม่ได้ — ไม่รู้ว่ายกเลิกครบไหม เปิด Binance ตรวจทันที'
+              : `⚠️ Kill Switch ทำงานไม่ครบ (ยกเลิกไม่สำเร็จ ${r.cancelErrorCount ?? '?'} รายการ) — เปิด Binance ตรวจคำสั่งค้างทันที`);
           await refreshAll();
         } catch (e) { showToast(e.message); }
       });

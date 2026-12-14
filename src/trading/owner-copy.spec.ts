@@ -9,7 +9,10 @@ import {
   closeReasonTh,
   computeExpectancyCi,
   getVenueLabel,
+  getVenueLabelFor,
+  openCardTitleTh,
   stampVenueTitle,
+  t95,
   TRAIL_LOCKED_DESCRIPTION_TH,
 } from './owner-copy.util';
 import { TradingService } from './trading.service';
@@ -73,6 +76,31 @@ function makeExec(mode: 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE', extra: Rec
     getStatus: jest.fn(() => ({ mode, lastReconciliation: null })),
     ...extra,
   } as unknown as ExecutionAdapterService;
+}
+
+/**
+ * Minimal Prisma `where` matcher for the filters TradingService relies on here (equality, `in`, `not`),
+ * so a dropped filter (venue / isSimulated / role / status) changes the result instead of passing silently.
+ */
+function matchWhere(row: Record<string, unknown>, where: Record<string, unknown> = {}): boolean {
+  return Object.entries(where).every(([key, cond]) => {
+    const v = row[key];
+    if (cond !== null && typeof cond === 'object' && !(cond instanceof Date)) {
+      const c = cond as { in?: unknown[]; not?: unknown };
+      if (c.in) return c.in.includes(v);
+      if ('not' in c) return v !== c.not;
+      throw new Error(`matchWhere: unsupported filter on ${key}`);
+    }
+    return v === cond;
+  });
+}
+
+function fakeTable<T extends Record<string, unknown>>(rows: T[]) {
+  const pick = (args?: { where?: Record<string, unknown> }) => rows.filter((r) => matchWhere(r, args?.where));
+  return {
+    findMany: jest.fn(async (args?: { where?: Record<string, unknown> }) => pick(args)),
+    count: jest.fn(async (args?: { where?: Record<string, unknown> }) => pick(args).length),
+  };
 }
 
 function makeLivePos(id: string, overrides: Record<string, unknown> = {}) {
@@ -183,6 +211,48 @@ describe('owner-copy.util: bot status copy (#38)', () => {
     expect(buildBotStatusCopy({ ...base, botEnabled: false }).state).toBe('PAUSED');
     expect(buildBotStatusCopy({ ...base, circuitBreakerTripped: true }).state).toBe('CIRCUIT_BREAKER');
   });
+
+  it('CB copy is neutral and takes the cause only from circuitBreakerReason (Kill Switch is not "losses")', () => {
+    const kill = buildBotStatusCopy({
+      ...base,
+      circuitBreakerTripped: true,
+      circuitBreakerReason: 'Emergency Kill Switch จากหน้า Dashboard',
+    });
+    expect(kill.plainStatusTh).toContain('บอทหยุด (Circuit Breaker)');
+    expect(kill.plainStatusTh).toContain('สาเหตุ: Emergency Kill Switch จากหน้า Dashboard');
+    expect(kill.plainStatusTh).not.toMatch(/ขาดทุน/);
+    const noReason = buildBotStatusCopy({ ...base, circuitBreakerTripped: true, circuitBreakerReason: null });
+    expect(noReason.plainStatusTh).not.toMatch(/ขาดทุน|สาเหตุ/);
+  });
+
+  it('macro guard on + no D1 data is WAITING_D1_DATA (entries are blocked), on Spot and Futures alike', () => {
+    const noD1 = { ...base, regime: 'INSUFFICIENT_DATA' as const, ema50: null };
+    const spot = buildBotStatusCopy(noD1);
+    expect(spot.state).toBe('WAITING_D1_DATA');
+    expect(spot.plainStatusTh).toContain('รอข้อมูลกราฟรายวัน');
+    expect(spot.idleNoteTh).toContain('ไม่เข้าไม้');
+    expect(buildBotStatusCopy({ ...noD1, costModel: 'BINANCE_PERP' }).state).toBe('WAITING_D1_DATA');
+    // Macro guard off: the D1 regime is not used, so the bot really is watching.
+    expect(buildBotStatusCopy({ ...noD1, macroGuardEnabled: false }).state).toBe('WATCHING');
+    // An open position still wins (it is managed regardless of D1 data).
+    expect(buildBotStatusCopy({ ...noD1, openLiveCount: 1 }).state).toBe('IN_POSITION');
+  });
+});
+
+describe('owner-copy.util: alert titles and multi-venue labels', () => {
+  it('open card title keeps who opened it (MANUAL vs bot)', () => {
+    expect(openCardTitleTh('LONG', 'TURTLE_H4')).toBe('เปิดไม้ซื้อ BTC · บอท Turtle');
+    expect(openCardTitleTh('LONG', 'MANUAL', '[SIM ฝึกซ้อม] ')).toBe('[SIM ฝึกซ้อม] เปิดไม้ซื้อ BTC · เปิดเอง (MANUAL)');
+  });
+
+  it('a cross-venue alert names every venue it is about; a single venue keeps its own label', () => {
+    expect(getVenueLabelFor('BINANCE_TESTNET')).toBe(getVenueLabel('BINANCE_TESTNET'));
+    expect(getVenueLabelFor(['PAPER', 'PAPER'])).toBe(getVenueLabel('PAPER'));
+    const multi = getVenueLabelFor(['PAPER', 'BINANCE_LIVE']);
+    expect(multi.tag).toBe('[PAPER + 💰 เงินจริง]');
+    expect(multi.labelTh).toBe('Paper (จำลอง) + 💰 เงินจริง (LIVE)');
+    expect(multi.isRealMoney).toBe(true);
+  });
 });
 
 describe('owner-copy.util: expectancy confidence interval (#56)', () => {
@@ -192,10 +262,40 @@ describe('owner-copy.util: expectancy confidence interval (#56)', () => {
     expect(ci).toMatchObject({ n: 5, meanR: 0.8, medianR: 1, ci95LowR: -1.421, ci95HighR: 3.021, includesZero: true });
   });
 
-  it('uses z=1.96 above 30 degrees of freedom', () => {
+  it('uses a t quantile above 30 degrees of freedom, not z = 1.96', () => {
     const rs = Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? 2 : 0));
-    // mean 1, sd sqrt(40/39), se 0.160128 -> 1 ± 0.31385
-    expect(computeExpectancyCi(rs)).toMatchObject({ n: 40, meanR: 1, ci95LowR: 0.686, ci95HighR: 1.314, includesZero: false });
+    // mean 1, sd sqrt(40/39), se 0.160128, t(39) = 2.0227 -> 1 ± 0.32389 (z would give 0.686 / 1.314)
+    expect(computeExpectancyCi(rs)).toMatchObject({ n: 40, meanR: 1, ci95LowR: 0.676, ci95HighR: 1.324, includesZero: false });
+  });
+
+  it('t95 uses the table up to df = 30 and the expansion above (df 30 / 31 / 40 / 60 / 120)', () => {
+    expect(t95(1)).toBe(12.706);
+    expect(t95(30)).toBe(2.042);
+    expect(t95(31)).toBeCloseTo(2.0395, 3);
+    expect(t95(40)).toBeCloseTo(2.0211, 3);
+    expect(t95(60)).toBeCloseTo(2.0003, 3);
+    expect(t95(120)).toBeCloseTo(1.9799, 3);
+  });
+
+  it('df = 30 boundary: n = 31 uses the table value 2.042', () => {
+    const rs = Array.from({ length: 31 }, (_, i) => (i < 16 ? 1 : -1));
+    const mean = (16 - 15) / 31;
+    const sd = Math.sqrt(rs.reduce((a, r) => a + (r - mean) ** 2, 0) / 30);
+    const half = 2.042 * (sd / Math.sqrt(31));
+    const ci = computeExpectancyCi(rs);
+    expect(ci.ci95LowR).toBeCloseTo(mean - half, 3);
+    expect(ci.ci95HighR).toBeCloseTo(mean + half, 3);
+  });
+
+  it('even-N median is the mean of the two middle values', () => {
+    expect(computeExpectancyCi([4, -1, 2, 1]).medianR).toBe(1.5);
+    expect(computeExpectancyCi([3, -1]).medianR).toBe(1);
+  });
+
+  it('includesZero is inclusive at the boundary and false when the whole interval is on one side', () => {
+    expect(computeExpectancyCi([0, 0, 0])).toMatchObject({ ci95LowR: 0, ci95HighR: 0, includesZero: true });
+    expect(computeExpectancyCi([1, 1, 1]).includesZero).toBe(false);
+    expect(computeExpectancyCi([-1, -1, -1]).includesZero).toBe(false);
   });
 
   it('returns nulls when there is not enough data', () => {
@@ -213,11 +313,11 @@ describe('webhook.util builders carry the venue label (#54/#78)', () => {
     venueLabelTh: 'Testnet (เงินทดสอบ)',
   };
 
-  it('LINE flex header shows the venue instead of the raw event enum', () => {
+  it('LINE flex header shows the event name and the venue', () => {
     const body = buildLineFlexPushBody('U1', alert) as any;
-    const header = body.messages[0].contents.body.contents[0].text;
-    expect(header).toBe('BTC QUANT · Testnet (เงินทดสอบ)');
-    expect(header).not.toContain('POSITION_OPENED');
+    expect(body.messages[0].contents.body.contents[0].text).toBe('BTC QUANT · POSITION_OPENED · Testnet (เงินทดสอบ)');
+    const noVenue = buildLineFlexPushBody('U1', { ...alert, venueLabelTh: undefined }) as any;
+    expect(noVenue.messages[0].contents.body.contents[0].text).toBe('BTC QUANT · POSITION_OPENED');
   });
 
   it('Discord footer shows the venue, not "Paper Forward-Test"', () => {
@@ -266,44 +366,98 @@ describe('TradingService owner-facing copy', () => {
     svc.onModuleDestroy();
   });
 
-  it('daily summary carries bot state, D1 regime, venue-ready title and comma money (#78)', async () => {
+  /** Closed rows across venues + one SIM: only the 3 TESTNET non-SIM rows count toward the N / 50 test. */
+  const closedRows = () => [
+    makeLivePos('t-1', { status: 'CLOSED' }),
+    makeLivePos('t-2', { status: 'CLOSED' }),
+    makeLivePos('t-3', { status: 'CLOSED' }),
+    makeLivePos('p-1', { status: 'CLOSED', venue: 'PAPER' }),
+    makeLivePos('s-1', { status: 'CLOSED', isSimulated: true }),
+  ];
+
+  async function runDailySummary(opts: {
+    account?: Record<string, unknown>;
+    exec?: ExecutionAdapterService;
+    botCtx?: Parameters<TradingService['sendDailySummary']>[1];
+  }) {
+    const positions = fakeTable(closedRows());
     const prisma = {
-      paperAccount: { findUnique: jest.fn(async () => makeAccount({ circuitBreakerTripped: true, circuitBreakerReason: 'Drawdown 15%' })) },
-      position: { findMany: jest.fn(async () => []), count: jest.fn(async () => 3) },
+      paperAccount: { findUnique: jest.fn(async () => makeAccount(opts.account)) },
+      position: positions,
     } as unknown as PrismaService;
-    const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), makeExec('BINANCE_TESTNET'));
+    const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), opts.exec ?? makeExec('BINANCE_TESTNET'));
     const spy = jest.spyOn(svc, 'dispatchAlert').mockResolvedValue({ ok: true });
-
-    await svc.sendDailySummary(true, {
-      state: 'CIRCUIT_BREAKER',
-      plainStatusTh: 'หยุดทำงานอัตโนมัติ',
-      d1RegimeLineTh: 'ขาลง (ปิดรายวัน $47,601 ต่ำกว่า EMA50 $61,338)',
-    });
-
+    await svc.sendDailySummary(true, opts.botCtx);
+    svc.onModuleDestroy();
     const alert = spy.mock.calls[0][1];
-    expect(alert.description).toContain('🚨 บอทหยุด');
-    expect(alert.description).toContain('Drawdown 15%');
-    const byName = Object.fromEntries((alert.fields ?? []).map((f) => [f.name, f.value]));
+    return { alert, byName: Object.fromEntries((alert.fields ?? []).map((f) => [f.name, f.value])) };
+  }
+
+  it('daily summary carries bot state, D1 regime, venue-ready title and comma money (#78)', async () => {
+    const { alert, byName } = await runDailySummary({
+      account: { circuitBreakerTripped: true, circuitBreakerReason: 'Drawdown 15%' },
+      botCtx: {
+        state: 'CIRCUIT_BREAKER',
+        plainStatusTh: 'บอทหยุด (Circuit Breaker) — สาเหตุ: Drawdown 15%',
+        d1RegimeLineTh: 'ขาลง (ปิดรายวัน $47,601 ต่ำกว่า EMA50 $61,338)',
+      },
+    });
+    expect(alert.description.split('\n')[0]).toBe('🚨 บอทหยุด (Circuit Breaker)');
+    expect(alert.description.match(/Drawdown 15%/g)).toHaveLength(1);
+    expect(alert.color).toBe('bad');
     expect(byName['เทรนด์ใหญ่ (D1)']).toContain('ขาลง');
     expect(byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟ ฿1,000 · บอท ฿3,912)');
     expect(byName['Drawdown']).toContain('เพดาน 15.0%');
     expect(byName['ตรวจยอด Binance']).toContain('ยังไม่ได้ตรวจ');
-    expect(byName['ไม้ปิดสะสม']).toBe('3 / 50 ไม้');
-    svc.onModuleDestroy();
+  });
+
+  it('forward-test count is closed, non-SIM trades of the ACTIVE venue only', async () => {
+    expect((await runDailySummary({})).byName['ไม้ปิดสะสม (โหมดนี้)']).toBe('3 / 50 ไม้');
+    expect((await runDailySummary({ exec: makeExec('PAPER') })).byName['ไม้ปิดสะสม (โหมดนี้)']).toBe('1 / 50 ไม้');
+  });
+
+  it('daily summary without botCtx falls back to the account flags (CB reason in the headline, no D1 line)', async () => {
+    const cb = await runDailySummary({
+      account: { circuitBreakerTripped: true, circuitBreakerReason: 'Emergency Kill Switch จากหน้า Dashboard' },
+    });
+    expect(cb.alert.description).toBe('🚨 บอทหยุด (Circuit Breaker): Emergency Kill Switch จากหน้า Dashboard');
+    expect(cb.alert.color).toBe('bad');
+    expect(cb.byName['เทรนด์ใหญ่ (D1)']).toBeUndefined();
+    expect((await runDailySummary({ account: { botEnabled: false } })).alert.description).toBe('⏸ บอทพักอยู่ (ไม่เปิดไม้ใหม่)');
+    expect((await runDailySummary({ account: { turtleEnabled: false } })).alert.description).toBe('⏸ บอทพักอยู่ (ไม่เปิดไม้ใหม่)');
+    const ok = await runDailySummary({});
+    expect(ok.alert.description).toBe('▶️ เปิดทำงาน · เฝ้าตลาด');
+    expect(ok.alert.color).toBe('blue');
+  });
+
+  it('daily summary shows the last reconcile result: ok, mismatch with reason, mismatch with drift only, Paper', async () => {
+    const withRec = (rec: Record<string, unknown>) =>
+      makeExec('BINANCE_TESTNET', { getStatus: jest.fn(() => ({ mode: 'BINANCE_TESTNET', lastReconciliation: rec })) });
+    const ok = await runDailySummary({ exec: withRec({ ok: true, checkedAt: '2026-12-04T07:05:00Z', driftBtc: '0' }) });
+    expect(ok.byName['ตรวจยอด Binance']).toBe('✅ BTC ตรงกัน (14:05 น.)');
+    const bad = await runDailySummary({ exec: withRec({ ok: false, reasonTh: 'BTC บน Binance น้อยกว่าบัญชี', driftBtc: '-0.001' }) });
+    expect(bad.byName['ตรวจยอด Binance']).toBe('⚠️ ไม่ตรง: BTC บน Binance น้อยกว่าบัญชี');
+    const drift = await runDailySummary({ exec: withRec({ ok: false, driftBtc: '-0.001' }) });
+    expect(drift.byName['ตรวจยอด Binance']).toBe('⚠️ ไม่ตรง: ต่าง -0.001 BTC');
+    const paper = await runDailySummary({ exec: makeExec('PAPER') });
+    expect(paper.byName['ตรวจยอด Binance']).toBe('ไม่ต้องตรวจ (โหมด Paper)');
   });
 
   it('kill switch reports cancel failures (ok=false + count) and its LINE card is Thai and says SL is kept (#55)', async () => {
     const prisma = {
       paperAccount: { update: jest.fn(async () => makeAccount({ circuitBreakerTripped: true })) },
     } as unknown as PrismaService;
+    const cancel = jest.fn(async (_symbol: string, cid: string) => {
+      if (cid === 'eb_entry_B') throw new Error('HTTP 503');
+      return { canceled: true };
+    });
     const exec = makeExec('BINANCE_TESTNET', {
       getOpenOrders: jest.fn(async () => [
         { clientOrderId: 'sl_pos_S', symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_LOSS_LIMIT' },
         { clientOrderId: 'eb_entry_B', symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT' },
+        { clientOrderId: 'web_sell_X', symbol: 'BTCUSDT', side: 'SELL', type: 'LIMIT' },
       ]),
-      cancelOrderByClientId: jest.fn(async () => {
-        throw new Error('HTTP 503');
-      }),
+      cancelOrderByClientId: cancel,
     });
     const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), exec);
     const spy = jest.spyOn(svc, 'dispatchAlert').mockResolvedValue({ ok: true });
@@ -311,49 +465,120 @@ describe('TradingService owner-facing copy', () => {
     const res = await svc.emergencyKillSwitch({ reason: 'test', flatten: false });
     expect(res.ok).toBe(false);
     expect(res.cancelErrorCount).toBe(1);
+    expect(res.openOrdersError).toBeNull();
+    // Every non-SL order is cancelled, including a plain SELL: the copy must not say "buy orders only".
+    expect(cancel.mock.calls.map((c) => c[1])).toEqual(['eb_entry_B', 'web_sell_X']);
+    expect(res.canceledOrders).toBe(1);
 
     const alert = spy.mock.calls[0][1];
     expect(alert.title).toContain('ไม่ครบ');
-    const names = (alert.fields ?? []).map((f) => f.name);
-    expect(names).not.toEqual(expect.arrayContaining(['Cancel Entry Orders', 'Flattened Positions']));
-    const slField = (alert.fields ?? []).find((f) => f.name === 'Stop-Loss ของไม้ที่ถือ');
-    expect(slField?.value).toContain('ไม่ถูกยกเลิก');
+    const byName = Object.fromEntries((alert.fields ?? []).map((f) => [f.name, f.value]));
+    expect(byName['ยกเลิกคำสั่งค้าง (ยกเว้น Stop-Loss)']).toBe('1 รายการ');
+    expect(byName['Stop-Loss ของไม้ที่ถือ']).toContain('ไม่ถูกยกเลิก');
+    expect(byName['ยกเลิกไม่สำเร็จ']).toContain('eb_entry_B');
     svc.onModuleDestroy();
   });
 
-  it('account state exposes the venue label and per-position SL status from exchange_orders (#54/#78)', async () => {
-    const posOk = makeLivePos('pos-ok');
-    const posMissing = makeLivePos('pos-miss', { status: 'CLOSING' });
-    const sim = makeLivePos('pos-sim', { venue: 'PAPER', isSimulated: true });
+  it('kill switch: a failed open-orders fetch is its own error, not "1 cancel failure"', async () => {
     const prisma = {
-      paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
-      position: { findMany: jest.fn(async () => [posOk, posMissing, sim]) },
-      exchangeOrder: {
-        findMany: jest.fn(async (args: any) => {
-          expect(args.where.positionId.in).toEqual(['pos-ok', 'pos-miss']);
-          return [{ positionId: 'pos-ok' }];
-        }),
+      paperAccount: { update: jest.fn(async () => makeAccount({ circuitBreakerTripped: true })) },
+    } as unknown as PrismaService;
+    const exec = makeExec('BINANCE_TESTNET', {
+      getOpenOrders: jest.fn(async () => {
+        throw new Error('HTTP 503');
+      }),
+      cancelOrderByClientId: jest.fn(),
+    });
+    const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), exec);
+    const spy = jest.spyOn(svc, 'dispatchAlert').mockResolvedValue({ ok: true });
+
+    const res = await svc.emergencyKillSwitch({ reason: 'test', flatten: false });
+    expect(res).toMatchObject({ ok: false, cancelErrorCount: 0, openOrdersError: 'HTTP 503', canceledOrders: 0 });
+    const alert = spy.mock.calls[0][1];
+    expect(alert.title).toContain('ไม่ครบ');
+    const byName = Object.fromEntries((alert.fields ?? []).map((f) => [f.name, f.value]));
+    expect(byName['ดึงรายการคำสั่งค้างไม่ได้']).toContain('HTTP 503');
+    expect(byName['ยกเลิกไม่สำเร็จ']).toBeUndefined();
+    svc.onModuleDestroy();
+  });
+
+  it('a cross-venue boot lock tags its alert with the venues of the locked positions, not the active mode', async () => {
+    const positions = fakeTable([
+      makeLivePos('pp-1', { venue: 'PAPER' }),
+      makeLivePos('lv-1', { venue: 'BINANCE_LIVE', status: 'CLOSING' }),
+      makeLivePos('tn-1', { venue: 'BINANCE_TESTNET' }),
+    ]);
+    const prisma = {
+      paperAccount: {
+        findUnique: jest.fn(async () => makeAccount()),
+        update: jest.fn(async () => makeAccount({ circuitBreakerTripped: true })),
       },
+      position: positions,
     } as unknown as PrismaService;
     const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), makeExec('BINANCE_TESTNET'));
+    const spy = jest.spyOn(svc, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await svc.onModuleInit();
+    await new Promise((r) => setImmediate(r));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][1].venue).toEqual(['PAPER', 'BINANCE_LIVE']);
+    svc.onModuleDestroy();
+  });
 
+  /** exchange_orders rows: only a NEW / PARTIALLY_FILLED SL-role row counts as "SL on Binance". */
+  const orderRows = () => [
+    { positionId: 'pos-ok', role: 'TRAILING_SL', status: 'NEW' },
+    { positionId: 'pos-part', role: 'RESTORE_SL', status: 'PARTIALLY_FILLED' },
+    { positionId: 'pos-miss', role: 'INITIAL_SL', status: 'FILLED' },
+    { positionId: 'pos-miss', role: 'INITIAL_SL', status: 'CANCELED' },
+    { positionId: 'pos-miss', role: 'ENTRY_BUY', status: 'NEW' },
+  ];
+
+  async function accountStateIn(mode: 'PAPER' | 'BINANCE_TESTNET', positions: Record<string, unknown>[]) {
+    const orders = fakeTable(orderRows());
+    const prisma = {
+      paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
+      position: fakeTable(positions),
+      exchangeOrder: orders,
+    } as unknown as PrismaService;
+    const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), makeExec(mode));
     const state = await svc.getAccountState();
+    svc.onModuleDestroy();
+    return { state, orders, byId: Object.fromEntries(state.openPositions.map((p) => [p.id, p])) };
+  }
+
+  it('account state exposes the venue label and per-position SL status from exchange_orders (#54/#78)', async () => {
+    const { state, orders, byId } = await accountStateIn('BINANCE_TESTNET', [
+      makeLivePos('pos-ok'),
+      makeLivePos('pos-part'),
+      makeLivePos('pos-miss', { status: 'CLOSING' }),
+      makeLivePos('pos-sim', { venue: 'PAPER', isSimulated: true }),
+    ]);
     expect(state.account.venueMode).toBe('BINANCE_TESTNET');
     expect(state.account.venueLabelTh).toBe('Testnet (เงินทดสอบ)');
-    const byId = Object.fromEntries(state.openPositions.map((p) => [p.id, p]));
+    const orderWhere = orders.findMany.mock.calls[0][0]?.where as { positionId: { in: string[] } };
+    expect(orderWhere.positionId.in).toEqual(['pos-ok', 'pos-part', 'pos-miss']);
     expect(byId['pos-ok'].slOnExchange).toBe('CONFIRMED');
+    expect(byId['pos-part'].slOnExchange).toBe('CONFIRMED');
+    // Only FILLED / CANCELED SL rows and an open ENTRY_BUY: no live stop.
     expect(byId['pos-miss'].slOnExchange).toBe('MISSING');
     expect(byId['pos-sim'].slOnExchange).toBe('NOT_APPLICABLE');
     expect(byId['pos-sim'].venueLabelTh).toContain('SIM');
     // 0.0007 BTC x bid 89,999 x 34 THB
     expect(byId['pos-ok'].notionalThb).toBe('2141.98');
-    svc.onModuleDestroy();
+  });
+
+  it('a Paper position is watched only in Paper mode; while connected to Binance nothing watches it (UNWATCHED)', async () => {
+    const paperPos = () => [makeLivePos('pos-paper', { venue: 'PAPER' })];
+    expect((await accountStateIn('PAPER', paperPos())).byId['pos-paper'].slOnExchange).toBe('NOT_APPLICABLE');
+    const testnet = await accountStateIn('BINANCE_TESTNET', paperPos());
+    expect(testnet.byId['pos-paper'].slOnExchange).toBe('UNWATCHED');
+    expect(testnet.orders.findMany).not.toHaveBeenCalled();
   });
 
   it('a failing SL lookup marks positions UNKNOWN and never fails the account endpoint', async () => {
     const prisma = {
       paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
-      position: { findMany: jest.fn(async () => [makeLivePos('pos-x')]) },
+      position: fakeTable([makeLivePos('pos-x')]),
       exchangeOrder: { findMany: jest.fn(async () => Promise.reject(new Error('db down'))) },
     } as unknown as PrismaService;
     const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), makeExec('BINANCE_TESTNET'));
@@ -369,7 +594,7 @@ describe('TradingService owner-facing copy', () => {
     ];
     const prisma = {
       paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
-      position: { findMany: jest.fn(async () => closed) },
+      position: { findMany: jest.fn(async () => closed), count: fakeTable([...closed, ...closedRows()]).count },
       shadowTrade: { findMany: jest.fn(async () => []) },
       ledgerEntry: {
         findMany: jest.fn(async () => []),
@@ -381,6 +606,8 @@ describe('TradingService owner-facing copy', () => {
     expect(j.closedPositions.map((p) => p.closeReasonTh)).toEqual(['ออกตามจุดเลื่อนกำไร', 'ชนจุดตัดขาดทุน']);
     expect(j.closedPositions[0].venueLabelTh).toBe('Testnet (เงินทดสอบ)');
     expect(j.botExpectancyCi).toMatchObject({ n: 2, meanR: 0.5 });
+    // N / 50 counter: TESTNET non-SIM closed trades only (2 here + 3 from closedRows), not the PAPER / SIM rows.
+    expect(j.forwardTestProgress).toMatchObject({ liveClosedTrades: 5, venue: 'BINANCE_TESTNET', venueLabelTh: 'Testnet (เงินทดสอบ)' });
     svc.onModuleDestroy();
   });
 });

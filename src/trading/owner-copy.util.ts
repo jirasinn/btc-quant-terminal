@@ -1,4 +1,4 @@
-import { CloseReason, CostModel, Side } from '@prisma/client';
+import { CloseReason, CostModel, Side, StrategyRule } from '@prisma/client';
 
 /**
  * Owner-facing words are derived state: every label below has exactly one source here,
@@ -36,6 +36,23 @@ export function getVenueLabel(mode: string | null | undefined): VenueLabel {
   return key in VENUE_LABELS ? VENUE_LABELS[key as VenueMode] : UNKNOWN_VENUE;
 }
 
+/**
+ * One label for an alert about positions in one or more venues (e.g. the cross-venue boot lock):
+ * a single venue maps to its own label, several venues are joined so no venue is hidden.
+ */
+export function getVenueLabelFor(modes: string | readonly string[] | null | undefined): VenueLabel {
+  if (modes == null || typeof modes === 'string') return getVenueLabel(modes);
+  const labels = [...new Set(modes.map((m) => getVenueLabel(m)))];
+  if (labels.length === 0) return UNKNOWN_VENUE;
+  if (labels.length === 1) return labels[0];
+  return {
+    mode: 'UNKNOWN',
+    labelTh: labels.map((l) => l.labelTh).join(' + '),
+    tag: `[${labels.map((l) => l.tag.slice(1, -1)).join(' + ')}]`,
+    isRealMoney: labels.some((l) => l.isRealMoney),
+  };
+}
+
 /** Prefixes a LINE/webhook title with the venue tag exactly once. */
 export function stampVenueTitle(title: string, venue: VenueLabel): string {
   const clean = title.trim();
@@ -60,6 +77,15 @@ export function sideTh(side: Side | string): string {
   return side === 'LONG' ? 'ซื้อ' : side === 'SHORT' ? 'ขาย (SHORT)' : String(side);
 }
 
+/** Who opened the position: MANUAL and bot entries must stay distinguishable on LINE. */
+export function ruleTh(rule: StrategyRule | string): string {
+  return rule === 'TURTLE_H4' ? 'บอท Turtle' : rule === 'MANUAL' ? 'เปิดเอง (MANUAL)' : String(rule);
+}
+
+export function openCardTitleTh(side: Side | string, rule: StrategyRule | string, simPrefix = ''): string {
+  return `${simPrefix}เปิดไม้${sideTh(side)} BTC · ${ruleTh(rule)}`;
+}
+
 /** Formats money for owner copy with thousands separators, e.g. 4912.34 -> "4,912". */
 export function fmtMoney(value: string | number | null | undefined, decimals = 0): string {
   const n = Number(value);
@@ -76,7 +102,13 @@ export const TRAIL_LOCKED_DESCRIPTION_TH =
 // Bot state (reviews#38): what the bot WILL do, not what the formula computes.
 // ---------------------------------------------------------------------------
 
-export type BotUiState = 'CIRCUIT_BREAKER' | 'PAUSED' | 'IN_POSITION' | 'IDLE_SPOT_BEAR' | 'WATCHING';
+export type BotUiState =
+  | 'CIRCUIT_BREAKER'
+  | 'PAUSED'
+  | 'IN_POSITION'
+  | 'WAITING_D1_DATA'
+  | 'IDLE_SPOT_BEAR'
+  | 'WATCHING';
 
 export interface BotStatusCopyInput {
   circuitBreakerTripped: boolean;
@@ -129,6 +161,8 @@ export function resolveBotUiState(input: BotStatusCopyInput): BotUiState {
   if (input.circuitBreakerTripped) return 'CIRCUIT_BREAKER';
   if (!input.botEnabled || !input.turtleEnabled) return 'PAUSED';
   if (input.openLiveCount >= input.maxConcurrent) return 'IN_POSITION';
+  // Macro guard on + no D1 EMA50 yet: computeTurtleH4Snapshot blocks every entry (Spot and Futures).
+  if (input.macroGuardEnabled && input.regime === 'INSUFFICIENT_DATA') return 'WAITING_D1_DATA';
   if (isIdleSpotBear(input)) return 'IDLE_SPOT_BEAR';
   return 'WATCHING';
 }
@@ -145,11 +179,17 @@ export function buildBotStatusCopy(input: BotStatusCopyInput): BotStatusCopy {
   let plainStatusTh = 'กำลังเชื่อมต่อข้อมูลตลาด BTCUSDT...';
 
   if (state === 'CIRCUIT_BREAKER') {
-    plainStatusTh = 'หยุดทำงานอัตโนมัติเพราะขาดทุนสะสมถึงเกณฑ์ Circuit Breaker — ตรวจสอบพอร์ตก่อนกดเปิดใหม่';
+    // CB is tripped by drawdown, Kill Switch, reconcile drift, orphan fills, cross-venue lock and SL failures:
+    // never guess the cause, show only the stored circuitBreakerReason.
+    const reason = input.circuitBreakerReason?.trim();
+    plainStatusTh = `บอทหยุด (Circuit Breaker)${reason ? ` — สาเหตุ: ${reason}` : ''} · ตรวจพอร์ตและ Binance ก่อนกดปลดล็อก`;
   } else if (state === 'PAUSED') {
     plainStatusTh = 'บอทกำลังพักชั่วคราว (จะไม่เปิดไม้ใหม่ แต่ยังคอยเลื่อน SL/ปิดไม้ที่เปิดค้างอยู่ให้ตามปกติ)';
   } else if (state === 'IN_POSITION') {
     plainStatusTh = `โหมด ${tfTh} · กำลังถือไม้บอทอยู่ ${input.openLiveCount} ไม้ และจะเลื่อนจุดออกตามกำไรอัตโนมัติตอนปิดแท่งรอบ ${nextBkkTime} น.`;
+  } else if (state === 'WAITING_D1_DATA') {
+    idleNoteTh = 'รอข้อมูลกราฟรายวันให้ครบก่อน (ใช้คำนวณ EMA50) — ระหว่างนี้ไม่เข้าไม้';
+    plainStatusTh = `โหมด ${tfTh} · ${idleNoteTh}`;
   } else if (state === 'IDLE_SPOT_BEAR') {
     const emaTxt = ema50 ? fmtUsd(ema50) : 'เส้น EMA50';
     const distTxt =
@@ -188,6 +228,8 @@ export function botStateHeadlineTh(state: BotUiState, cbReason?: string | null):
       return '⏸ บอทพักอยู่ (ไม่เปิดไม้ใหม่)';
     case 'IN_POSITION':
       return '📈 กำลังถือไม้';
+    case 'WAITING_D1_DATA':
+      return '⏳ รอข้อมูลรายวัน (ยังไม่เข้าไม้)';
     case 'IDLE_SPOT_BEAR':
       return '⏸ พักรอขาขึ้น (Spot ซื้อได้อย่างเดียว)';
     default:
@@ -222,11 +264,29 @@ export interface ExpectancyCi {
   method: 't';
 }
 
-/** Two-sided 95% Student-t critical values for df = 1..30; df > 30 uses 1.96. */
+/** Two-sided 95% Student-t critical values for df = 1..30 (df > 30: see t95). */
 const T95: number[] = [
   12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.16, 2.145, 2.131,
   2.12, 2.11, 2.101, 2.093, 2.086, 2.08, 2.074, 2.069, 2.064, 2.06, 2.056, 2.052, 2.048, 2.045, 2.042,
 ];
+
+const Z975 = 1.959963984540054;
+
+/**
+ * Two-sided 95% t critical value. df <= 30 from the table; above that the Cornish-Fisher expansion
+ * (error < 1e-4 for df > 30), so N = 50 is not ~2.5% too narrow as it was with z = 1.96.
+ */
+export function t95(df: number): number {
+  if (df < 1) return Number.NaN;
+  if (df <= 30) return T95[Math.floor(df) - 1];
+  const z = Z975;
+  return (
+    z +
+    (z ** 3 + z) / (4 * df) +
+    (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2) +
+    (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * df ** 3)
+  );
+}
 
 function round3(n: number): number {
   return Number(n.toFixed(3));
@@ -250,7 +310,7 @@ export function computeExpectancyCi(rList: number[]): ExpectancyCi {
   }
   const variance = xs.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1);
   const se = Math.sqrt(variance / n);
-  const t = n - 1 <= 30 ? T95[n - 2] : 1.96;
+  const t = t95(n - 1);
   const lo = mean - t * se;
   const hi = mean + t * se;
   return {

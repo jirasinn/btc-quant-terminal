@@ -18,8 +18,11 @@ export interface WebhookAlertPayload {
   description: string;
   color: 'good' | 'gold' | 'bad' | 'blue';
   fields?: WebhookField[];
-  /** Where the money in this alert lives (e.g. position.venue). Defaults to the active execution mode. */
-  venue?: string;
+  /**
+   * Where the money in this alert lives (e.g. position.venue; several venues for a cross-venue lock).
+   * Defaults to the active execution mode.
+   */
+  venue?: string | readonly string[];
   /** Rendered venue label, stamped by TradingService.dispatchAlert (owner-copy.util getVenueLabel). */
   venueLabelTh?: string;
 }
@@ -92,7 +95,7 @@ export function buildLineFlexPushBody(
   const contents: Array<Record<string, unknown>> = [
     {
       type: 'text',
-      text: `BTC QUANT · ${alert.venueLabelTh ?? alert.event}`,
+      text: `BTC QUANT · ${alert.event}${alert.venueLabelTh ? ` · ${alert.venueLabelTh}` : ''}`,
       weight: 'bold',
       size: 'xs',
       color: accent,

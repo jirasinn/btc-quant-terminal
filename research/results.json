@@ -1,13 +1,13 @@
 {
-  "generatedAt": "2026-12-07T07:39:12.775Z",
+  "generatedAt": "2026-12-14T08:33:04.374Z",
   "reproduceCommand": "node research/oos-validate.mjs",
   "frozenRule": "H4 Donchian(20/10) + D1 EMA(50) Macro + 2.0*ATR(14) SL (ZERO tuning)",
   "windows": {
     "inSample": {
       "start": "2023-12-15T00:00:00.000Z",
       "end": "2026-12-04T20:00:00.000Z",
-      "calendar2026BtcPct": -39.7,
-      "trailing365dBtcPct": -42.6
+      "calendar2026BtcPct": -48.09,
+      "trailing365dBtcPct": -50.59
     },
     "oos2019_2023": {
       "start": "2019-01-01T00:00:00.000Z",
@@ -15,14 +15,20 @@
     }
   },
   "checksums": {
-    "btcusdt_4h_3y": "36de94938a8560ab",
-    "btcusdt_4h_2019_2023": "040b9c3baba0e896",
-    "btcusdt_perp_4h_3y": "5f1ab9a73c537dde",
-    "ethusdt_4h_3y": "b89ecb5427e1bfaf",
-    "solusdt_4h_3y": "5cf918ecfc569985"
+    "btcusdt_4h_3y.json": "c300cc3c1c20b4c11f4b4afe9bfa605b2b70afb371f566996cf9c681ccb33f8b",
+    "btcusdt_1d_3y.json": "ac03c8d366f75bf8a83307abd0330e05531b6db409fd3cee68cb6baac69de4a0",
+    "btcusdt_perp_4h_3y.json": "e2dc791a214cf174be12fb4a8245cfafeb5a1d32068f588cec719827b5cfd52e",
+    "btcusdt_perp_1d_3y.json": "799a25fe4f2008aceb10a46143bac21650245e5049885a70d0f7f077eae4b696",
+    "btcusdt_perp_funding_3y.json": "1b176f7132d5a580c3b5e2e3db4a89835a988e45e8090cfa1a1e5986a8520418",
+    "btcusdt_4h_2019_2023_oos.json": "afee5c8b6729c1c9b551c7d0c03a7182a7fb7c01d8d184c6405b30c2d5663b05",
+    "btcusdt_1d_2019_2023_oos.json": "cff74608e9ee341d75cfae6a938d70e6833fde845d045ebd21b1825024d22cfd",
+    "ethusdt_4h_3y.json": "3fe30c5546c320da50203ef4c68202b96e1d5aef54519244e05b473fb95c57ad",
+    "ethusdt_1d_3y.json": "3ac426632387a71fcfa0385232af31d4878a61909ff2f8e98e80361feec238d5",
+    "solusdt_4h_3y.json": "99191173961aad324f2ae05ddad4e19addd7cfe5e48d67c45b9e3c1d130993ef",
+    "solusdt_1d_3y.json": "c956a6f45a8bd2f8e1af9be1a9d499e722880a0208af7cf72422ae1a3992344d"
   },
   "inSample_BTC_010pct": {
-    "barsEvaluated": 6512,
+    "barsEvaluated": 6516,
     "trades": 131,
     "wins": 41,
     "winRatePct": 31.3,
@@ -39,9 +45,9 @@
       96.07
     ],
     "regimeTimingNull": {
-      "pValue": 0.1029,
-      "medianR": 21.61,
-      "p95R": 44.97
+      "pValue": 0.1354,
+      "medianR": 23.57,
+      "p95R": 47.65
     },
     "byYearR": {
       "2023": 0.19,
@@ -51,7 +57,7 @@
     }
   },
   "inSample_BTC_020pct_stopSlip": {
-    "barsEvaluated": 6512,
+    "barsEvaluated": 6516,
     "trades": 131,
     "wins": 41,
     "winRatePct": 31.3,
@@ -68,15 +74,44 @@
       87.82
     ],
     "regimeTimingNull": {
-      "pValue": 0.1384,
-      "medianR": 16.44,
-      "p95R": 39.71
+      "pValue": 0.1909,
+      "medianR": 18.51,
+      "p95R": 42.36
     },
     "byYearR": {
       "2023": 0.14,
       "2024": 16.08,
       "2025": 2.75,
       "2026": 13.01
+    }
+  },
+  "inSample_BTC_SpotLongOnly_020pct_stopSlip": {
+    "barsEvaluated": 6516,
+    "trades": 73,
+    "wins": 24,
+    "winRatePct": 32.9,
+    "totalR": 21.46,
+    "totalRWithoutTop5": -17.22,
+    "expectancyR": 0.294,
+    "profitFactor": 1.57,
+    "maxDdClosedR": 9.37,
+    "maxDdMtmR": 15.54,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      -15.3,
+      67.08
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.069,
+      "medianR": 3.33,
+      "p95R": 23.35
+    },
+    "byYearR": {
+      "2023": 0.14,
+      "2024": 15.58,
+      "2025": 2.21,
+      "2026": 3.53
     }
   },
   "inSample_BTC_Perp_RealFunding": {
@@ -136,6 +171,36 @@
       "2021": 6.31,
       "2022": -3.06,
       "2023": 25.97
+    }
+  },
+  "oos_BTC_2019_2023_SpotLongOnly_020pct_stopSlip": {
+    "barsEvaluated": 10765,
+    "trades": 123,
+    "wins": 45,
+    "winRatePct": 36.6,
+    "totalR": 82.75,
+    "totalRWithoutTop5": 11.4,
+    "expectancyR": 0.673,
+    "profitFactor": 2.3,
+    "maxDdClosedR": 6.74,
+    "maxDdMtmR": 13.28,
+    "fundingCostR": 0,
+    "fundingIntervals": 0,
+    "bootTotalR95CI": [
+      15.12,
+      164.64
+    ],
+    "regimeTimingNull": {
+      "pValue": 0.0235,
+      "medianR": 46.03,
+      "p95R": 77.06
+    },
+    "byYearR": {
+      "2019": 36.01,
+      "2020": 19.52,
+      "2021": 7.54,
+      "2022": -5.33,
+      "2023": 25.02
     }
   },
   "oos_ETH_3Y": {

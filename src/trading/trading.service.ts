@@ -42,6 +42,8 @@ import {
   computeExpectancyCi,
   fmtMoney,
   getVenueLabel,
+  getVenueLabelFor,
+  openCardTitleTh,
   sideTh,
   stampVenueTitle,
   TRAIL_LOCKED_DESCRIPTION_TH,
@@ -117,8 +119,11 @@ export interface DailySummaryBotContext {
 /**
  * Per-position stop status for the dashboard, from the LAST KNOWN exchange_orders row
  * (not a live exchange query): CONFIRMED = a NEW/PARTIALLY_FILLED SL row exists.
+ * NOT_APPLICABLE = Paper position while Paper mode is active (the paper engine watches its SL).
+ * UNWATCHED = Paper position while an exchange mode is active: handleLiveTick skips cross-venue
+ * positions, so nothing watches its stop.
  */
-export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPLICABLE';
+export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPLICABLE' | 'UNWATCHED';
 
 const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'];
 
@@ -206,6 +211,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           '🚨 พบไม้เปิดค้างจาก Venue อื่น — ล็อกบอทอัตโนมัติ',
           `โหมด ${activeVenue} พบไม้จาก venue อื่น: ${detail} (บูตในโหมดล็อกเพื่อความปลอดภัย)`,
           reason,
+          crossVenue.map((p) => p.venue),
         );
       }
     } else {
@@ -465,6 +471,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /** Closed non-SIM trades in the ACTIVE venue: the forward-test N / 50 counter (read-only). */
+  private countForwardTestTrades(): Promise<number> {
+    return this.prisma.position.count({
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED', isSimulated: false, venue: this.getActiveVenue() },
+    });
+  }
+
   /**
    * Read-only, dashboard-only: last known SL order status per live exchange position, from exchange_orders.
    * A failed lookup yields UNKNOWN (shown as ⚠️) and never fails the account endpoint.
@@ -473,6 +486,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     positions: Array<{ id: string; venue: ExecutionVenue; isSimulated: boolean }>,
   ): Promise<Map<string, SlOnExchangeStatus>> {
     const out = new Map<string, SlOnExchangeStatus>();
+    const activeVenue = this.getActiveVenue();
+    for (const p of positions) {
+      if (!p.isSimulated && p.venue === 'PAPER') out.set(p.id, activeVenue === 'PAPER' ? 'NOT_APPLICABLE' : 'UNWATCHED');
+    }
     const exchangeIds = positions.filter((p) => !p.isSimulated && p.venue !== 'PAPER').map((p) => p.id);
     if (exchangeIds.length === 0) return out;
     try {
@@ -1324,13 +1341,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       void this.dispatchAlert(created.acc, {
         event: 'POSITION_OPENED',
         venue: created.pos.venue,
-        title: `${simPrefix}เปิดไม้${sideTh(params.side)} BTC`,
+        title: openCardTitleTh(params.side, params.rule, simPrefix),
         description: params.entryNote,
         color: params.side === 'LONG' ? 'good' : 'bad',
         fields: [
           { name: 'ราคาเข้า', value: `$${fmtMoney(entry.toFixed(2), 2)}` },
           { name: 'ขนาดไม้', value: `${qtyBtc.toFixed(5)} BTC · ใช้เงิน ≈ ฿${fmtMoney(notionalThb.toFixed(2))}` },
-          { name: 'จุดตัดขาดทุนเริ่มต้น (2×ATR)', value: `$${fmtMoney(finalSl.toFixed(2), 2)}` },
+          {
+            name: params.rule === 'TURTLE_H4' ? 'จุดตัดขาดทุนเริ่มต้น (2×ATR)' : 'จุดตัดขาดทุนเริ่มต้น',
+            value: `$${fmtMoney(finalSl.toFixed(2), 2)}`,
+          },
           { name: 'ทางออก', value: finalTp ? `TP $${fmtMoney(finalTp.toFixed(2), 2)}` : 'เลื่อนตาม Donchian 10' },
           { name: 'ถ้าโดน SL เสียราว (1R)', value: `฿${fmtMoney(Number(created.pos.initialRiskThb), 2)}` },
         ],
@@ -1367,6 +1387,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 ปฏิเสธการเลื่อน SL ข้าม Venue',
                 `Position ${pos.id} มี venue=${pos.venue} ไม่ตรงกับโหมด ${activeMode}`,
                 `Cross-venue ratchet blocked for ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -2469,6 +2490,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     );
 
     const ledgerNetSum = new Decimal(ledgerSumRow._sum.amountThb?.toString() ?? '0').toFixed(4);
+    const activeVenue = getVenueLabel(this.getActiveVenue());
 
     return {
       mode,
@@ -2476,7 +2498,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         startedAt: account.createdAt.toISOString(),
         daysRunning,
         targetDays: 14,
-        liveClosedTrades: closedPositions.filter((p) => !p.isSimulated).length,
+        // The N / 50 counter belongs to one venue: Paper trades do not count toward a Testnet test.
+        liveClosedTrades: await this.countForwardTestTrades(),
+        venue: activeVenue.mode,
+        venueLabelTh: activeVenue.labelTh,
       },
       botQuant,
       botExpectancyCi,
@@ -2614,6 +2639,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 พบไม้ CLOSING ข้าม Venue ตอนกู้คืนระบบ',
                 `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeMode}`,
                 `Cross-venue CLOSING position ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -2654,6 +2680,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               '🚨 พบไม้ OPEN ข้าม Venue ตอนกู้คืนระบบ',
               `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeMode}`,
               `Cross-venue OPEN position ${pos.id}`,
+              pos.venue,
             );
             continue;
           }
@@ -2697,6 +2724,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 พบไม้ OPEN ข้าม Venue ในโหมด PAPER',
                 `Position ${pos.id} (venue=${pos.venue}) จะไม่ถูกจำลองปิดด้วย 1m klines ในโหมด PAPER`,
                 `Cross-venue OPEN position ${pos.id} in PAPER`,
+                pos.venue,
               );
             }
             continue;
@@ -3146,6 +3174,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     let canceledOrders = 0;
     const cancelErrors: string[] = [];
+    // A failed open-orders fetch means we do not know what is still on the book: not "1 cancel failure".
+    let openOrdersError: string | null = null;
     let closedPositions = 0;
     const slRestoredPositions: string[] = [];
     const failedPositions: string[] = [];
@@ -3169,7 +3199,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            cancelErrors.push(`getOpenOrders: ${msg}`);
+            openOrdersError = msg;
             this.logger.warn(`Kill switch getOpenOrders failed: ${msg}`);
           }
         });
@@ -3230,7 +3260,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         }
       }
     } finally {
-      const fields = [{ name: 'ยกเลิกคำสั่งซื้อที่ค้าง', value: `${canceledOrders} รายการ` }];
+      // isProtectiveOrder skips only SL orders: every other open BTCUSDT order (incl. non-SL SELLs) is cancelled.
+      const fields = [{ name: 'ยกเลิกคำสั่งค้าง (ยกเว้น Stop-Loss)', value: `${canceledOrders} รายการ` }];
+      if (openOrdersError) {
+        fields.push({ name: 'ดึงรายการคำสั่งค้างไม่ได้', value: `ไม่รู้ว่ายกเลิกครบไหม: ${openOrdersError}`.slice(0, 200) });
+      }
       if (opts?.flatten) {
         fields.push({ name: 'ขายปิดไม้แล้ว', value: `${closedPositions} ไม้` });
       } else {
@@ -3252,7 +3286,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       }
       await this.dispatchAlert(acc, {
         event: 'CIRCUIT_BREAKER',
-        title: cancelErrors.length > 0 || failedPositions.length > 0
+        title: cancelErrors.length > 0 || failedPositions.length > 0 || openOrdersError
           ? '⚠️ Kill Switch ทำงานไม่ครบ — เปิด Binance ตรวจทันที'
           : '🛑 Kill Switch: หยุดบอทแล้ว',
         description: reason,
@@ -3264,10 +3298,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     return {
-      ok: failedPositions.length === 0 && cancelErrors.length === 0,
+      ok: failedPositions.length === 0 && cancelErrors.length === 0 && openOrdersError === null,
       mode: this.execution?.getMode() ?? 'PAPER',
       canceledOrders,
       cancelErrorCount: cancelErrors.length,
+      openOrdersError,
       closedPositions,
       slRestoredPositions,
       failedPositions,
@@ -3304,6 +3339,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 ข้ามการประเมินไม้ข้าม Venue (Isolation Lock)',
                 `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeVenue}`,
                 `Cross-venue tick blocked for ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -3407,16 +3443,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const a = state.account;
     const liveOpen = state.openPositions.filter((p) => !p.isSimulated);
     const liveOpenPnlThb = liveOpen.reduce((s, p) => s.plus(p.unrealizedPnlThb), new Decimal(0));
-    const closedLiveTrades = await this.prisma.position.count({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED', isSimulated: false },
-    });
+    const closedLiveTrades = await this.countForwardTestTrades();
 
     const fallbackState: BotUiState = account.circuitBreakerTripped
       ? 'CIRCUIT_BREAKER'
       : !account.botEnabled || !account.turtleEnabled
         ? 'PAUSED'
         : 'WATCHING';
-    const headline = botStateHeadlineTh(botCtx?.state ?? fallbackState, account.circuitBreakerReason);
+    // With botCtx the CB reason is already in plainStatusTh (line 2): do not repeat it in the headline.
+    const headline = botStateHeadlineTh(botCtx?.state ?? fallbackState, botCtx ? null : account.circuitBreakerReason);
     const description = botCtx ? `${headline}\n${botCtx.plainStatusTh}` : headline;
 
     const isExchange = Boolean(this.execution?.isExchangeMode());
@@ -3442,7 +3477,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       },
       { name: 'Drawdown', value: `${a.currentDrawdownPct}% (เพดาน ${a.maxDrawdownPct}%)` },
       { name: 'ตรวจยอด Binance', value: recText },
-      { name: 'ไม้ปิดสะสม', value: `${closedLiveTrades} / 50 ไม้` },
+      { name: 'ไม้ปิดสะสม (โหมดนี้)', value: `${closedLiveTrades} / 50 ไม้` },
     ];
     if (botCtx) fields.splice(1, 0, { name: 'เทรนด์ใหญ่ (D1)', value: botCtx.d1RegimeLineTh });
 
@@ -3461,7 +3496,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     rawAlert: WebhookAlertPayload,
   ): Promise<{ ok: boolean; error?: string }> {
     // Single choke point: every LINE / webhook card carries the venue of the money it talks about.
-    const venue = getVenueLabel(rawAlert.venue ?? this.getActiveVenue());
+    const venue = getVenueLabelFor(rawAlert.venue ?? this.getActiveVenue());
     const alert: WebhookAlertPayload = {
       ...rawAlert,
       title: stampVenueTitle(rawAlert.title, venue),
@@ -3751,6 +3786,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     title: string,
     description: string,
     reason: string,
+    /** Venue(s) of the positions the alert is about; defaults to the active mode in dispatchAlert. */
+    venue?: string | readonly string[],
   ): Promise<void> {
     try {
       const updatedAcc = await this.prisma.paperAccount.update({
@@ -3763,6 +3800,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       });
       void this.dispatchAlert(updatedAcc ?? acc, {
         event: 'CIRCUIT_BREAKER',
+        venue,
         title,
         description,
         color: 'bad',
@@ -3770,6 +3808,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     } catch {
       void this.dispatchAlert(acc, {
         event: 'CIRCUIT_BREAKER',
+        venue,
         title,
         description,
         color: 'bad',

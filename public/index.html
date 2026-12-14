@@ -114,7 +114,7 @@
       <div id="cbBanner" class="alert-banner" hidden>
         <div>
           <strong>⚠️ ระบบหยุดฉุกเฉิน (Circuit Breaker)</strong>
-          <p id="cbReason">พอร์ตบอทขาดทุนสะสมถึงเพดานความปลอดภัยแล้ว</p>
+          <p id="cbReason">บอทหยุดเปิดไม้ใหม่ — ตรวจพอร์ตและ Binance ก่อนปลดล็อก</p>
         </div>
         <button id="cbUnlockBtn" class="btn btn-danger btn-sm">ปลดล็อกเปิดบอทใหม่</button>
       </div>
@@ -334,6 +334,7 @@
       </div>
 
       <div class="card">
+        <p class="hint">ตัวเลขชุดนี้และตารางด้านล่างรวมไม้ทุกโหมด (ดูป้ายโหมดในตาราง) · ตัวนับ N / 50 ด้านบนนับเฉพาะโหมดที่เชื่อมต่ออยู่</p>
         <div class="kpi-grid">
           <div class="kpi-box"><span class="kpi-label">กำไร/ขาดทุน (R)</span><strong id="jBotR" class="kpi-val mono">0.00R</strong><span id="jBotTrades" class="kpi-sub">0 ไม้</span></div>
           <div class="kpi-box"><span class="kpi-label">เฉลี่ยต่อไม้ (ช่วง 95%)</span><strong id="jExpR" class="kpi-val mono">—</strong><span id="jExpCi" class="kpi-sub">ต้องมีอย่างน้อย 2 ไม้</span></div>
@@ -430,7 +431,7 @@
 
         <div class="card form-card">
           <div><span class="eyebrow">สูตร &amp; ความเสี่ยง</span><h3>ตั้งค่าสูตร &amp; ความเสี่ยง</h3></div>
-          <p class="hint">🔒 = ค่าที่ล็อกตามแผนทดสอบ (FORWARD_TEST.md) · เปลี่ยนแล้วต้องเริ่มนับผล forward test ใหม่ที่ไม้ #0</p>
+          <p class="hint">🔒 = ค่าที่ล็อกตามแผนทดสอบ (FORWARD_TEST.md) · ถ้าเปลี่ยน ผล forward test ที่สะสมมาจะใช้เทียบไม่ได้ ต้องเริ่มนับใหม่เอง (ระบบไม่รีเซ็ตตัวนับให้)</p>
           <label class="checkbox-row"><input id="cfgTurtle" type="checkbox" /> 🔒 เปิดสูตร BTC Turtle (20/10)</label>
           <label class="checkbox-row"><input id="cfgMacro" type="checkbox" /> 🔒 เปิดกรองเทรนด์ใหญ่ D1 EMA50 (แนะนำ)</label>
           <div class="field">
