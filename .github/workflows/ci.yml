@@ -44,6 +44,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # HEAD^1 = base tip on the PR merge commit (strict protection keeps it current)
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -54,6 +56,14 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npx jest --runInBand
+      - name: Regression mutants (PRs that change src/ or the registry)
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(src/|scripts/mutants/)'; then
+            node scripts/mutants/run.mjs
+          else
+            echo 'No src/ or scripts/mutants/ change: regression mutants skipped'
+          fi
 
   publish:
     name: Build & Push GHCR Images
