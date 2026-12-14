@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { CandleBar } from '../market/indicators';
+import { CandleBar, computeWilderATR } from '../market/indicators';
 import { BtcTick, MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
@@ -181,6 +181,12 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     expect(call.isSimulated).toBe(false);
     expect(call.side).toBe('LONG');
     expect(call.entryPrice).toBe('91100.50');
+    // reviews#60: the initial stop must be exactly 2.0 x Wilder ATR(14) of the closed 4H bars (literal 2, not the constant)
+    const closedBars = tfBars.filter((b) => b.time + 4 * 3600 <= Math.floor(Date.now() / 1000));
+    const atrSeries = computeWilderATR(closedBars, 14);
+    const atr14 = Number(atrSeries[atrSeries.length - 1].value.toFixed(2));
+    expect(call.slDistanceUsd).toBeCloseTo(Number((2 * atr14).toFixed(2)), 1);
+    expect(call.slDistanceUsd).toBeGreaterThan(0);
     expect(call.liveGuards).toEqual({ maxOpenSameRule: 1, forbidOppositeBotSide: true });
     expect(h.trading.ratchetTrailingStops).toHaveBeenCalledTimes(1);
 

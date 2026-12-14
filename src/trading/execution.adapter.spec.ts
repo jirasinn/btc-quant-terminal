@@ -3236,6 +3236,58 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
     trading.onModuleDestroy();
   });
 
+  it('reviews#60: exchange-mode entry sizes ENTRY_BUY at exactly riskPerTradePct of bot equity / slDistance (no explicitRiskThb)', async () => {
+    const prisma = makeBatch2Prisma();
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const sentQty: string[] = [];
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      executeSpotOrder: jest.fn(async (req: any) => {
+        sentQty.push(String(req.quantityBtc));
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '9101',
+          clientOrderId: req.clientOrderId,
+          status: 'FILLED',
+          executedQtyBtc: req.quantityBtc,
+          netReceivedQtyBtc: req.quantityBtc,
+          avgFillPriceUsd: '95001.00',
+          cumQuoteUsd: '139.65',
+          commissionUsd: '0',
+          commission: '0',
+          commissionAsset: 'USDT',
+          slippageBps: '0.00',
+          latencyMs: 10,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '9102',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '92535.00',
+        status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '95001.00',
+      slDistanceUsd: 2000,
+      setupTag: 'Sizing Test',
+      entryNote: 'exchange-mode sizing regression',
+    });
+    expect(pos).not.toBeNull();
+    // 1% of ฿10,000 = ฿100 -> $2.941176 / $2,000 = 0.00147059 BTC -> floored to 0.00147 (1x cap not engaged: ~฿4,748)
+    expect(sentQty).toHaveLength(1);
+    expect(Number(sentQty[0])).toBe(0.00147);
+    trading.onModuleDestroy();
+  });
+
   it('P0-3 (2): timeout on ENTRY_BUY -> spaced query finds FILLED -> adopts fill without duplicate BUY; unresolved UNKNOWN blocks retry', async () => {
     jest.useFakeTimers();
     try {
