@@ -6671,7 +6671,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(res.slRestoredPositions).toEqual([posId]);
       expect(res.failedPositions).toEqual([]);
       expect(res.ok).toBe(false);
-      // Merge with main (#16 owner copy): the LINE title follows ok, so an SL_RESTORED-only flatten is still 'ไม่ครบ'
+      // Merge with main (PR #16 owner-facing copy): the LINE title follows ok, so an SL_RESTORED-only flatten is still 'ไม่ครบ'
       const killTitleA = String((alertA.mock.calls.find((c: any) => c[1]?.event === 'CIRCUIT_BREAKER' && /Kill Switch/.test(String(c[1]?.title))) as any)?.[1]?.title);
       expect(killTitleA).toContain('ไม่ครบ');
       trading.onModuleDestroy();
