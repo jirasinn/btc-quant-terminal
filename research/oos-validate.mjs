@@ -15,6 +15,37 @@ const IS_END = Date.UTC(2026, 11, 4, 20, 0, 0);   // 2026-12-04 20:00 UTC
 const OOS_START = Date.UTC(2019, 0, 1, 0, 0, 0);  // 2019-01-01
 const OOS_END = Date.UTC(2023, 10, 30, 23, 59, 59); // 2023-11-30
 
+// reviews#49: every dataset is trimmed to its exact window and checked against a pinned SHA-256 of the
+// full rows (OHLCV / funding), so a rerun either reproduces results.json exactly or refuses to run.
+// Caches use an `oos-` prefix so other research scripts' files with similar names are never reused.
+// After an intentional data/window change, run with --repin and update PINNED_SHA from the printout.
+const REPIN = process.argv.includes('--repin');
+const INTERVAL_MS = { '4h': 4 * 3600_000, '1d': 86400_000 };
+const PINNED_SHA = {
+  'btcusdt_4h_3y.json': 'c300cc3c1c20b4c11f4b4afe9bfa605b2b70afb371f566996cf9c681ccb33f8b',
+  'btcusdt_1d_3y.json': 'ac03c8d366f75bf8a83307abd0330e05531b6db409fd3cee68cb6baac69de4a0',
+  'btcusdt_perp_4h_3y.json': 'e2dc791a214cf174be12fb4a8245cfafeb5a1d32068f588cec719827b5cfd52e',
+  'btcusdt_perp_1d_3y.json': '799a25fe4f2008aceb10a46143bac21650245e5049885a70d0f7f077eae4b696',
+  'btcusdt_perp_funding_3y.json': '1b176f7132d5a580c3b5e2e3db4a89835a988e45e8090cfa1a1e5986a8520418',
+  'btcusdt_4h_2019_2023_oos.json': 'afee5c8b6729c1c9b551c7d0c03a7182a7fb7c01d8d184c6405b30c2d5663b05',
+  'btcusdt_1d_2019_2023_oos.json': 'cff74608e9ee341d75cfae6a938d70e6833fde845d045ebd21b1825024d22cfd',
+  'ethusdt_4h_3y.json': '3fe30c5546c320da50203ef4c68202b96e1d5aef54519244e05b473fb95c57ad',
+  'ethusdt_1d_3y.json': '3ac426632387a71fcfa0385232af31d4878a61909ff2f8e98e80361feec238d5',
+  'solusdt_4h_3y.json': '99191173961aad324f2ae05ddad4e19addd7cfe5e48d67c45b9e3c1d130993ef',
+  'solusdt_1d_3y.json': 'c956a6f45a8bd2f8e1af9be1a9d499e722880a0208af7cf72422ae1a3992344d',
+};
+const DATASET_SHA = {};
+function verifyPinned(name, rows) {
+  const got = crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+  DATASET_SHA[name] = got;
+  if (PINNED_SHA[name] === got) return;
+  if (REPIN) {
+    console.error(`[repin] ${name}: ${got}`);
+    return;
+  }
+  throw new Error(`${name}: dataset sha256 ${got} != pinned ${PINNED_SHA[name] ?? '(none)'}; delete research/data/oos-${name} to refetch, or --repin after an intentional change`);
+}
+
 async function fetchJson(url) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
@@ -22,12 +53,24 @@ async function fetchJson(url) {
 }
 
 async function loadOrFetchKlines(filename, baseUrl, symbol, interval, startMs, endMs) {
-  const file = path.join(DATA_DIR, filename);
+  const file = path.join(DATA_DIR, `oos-${filename}`);
+  const iv = INTERVAL_MS[interval];
+  const inWindow = (rows) => rows.filter((b) => b.openTime >= startMs && b.openTime <= endMs);
   try {
     const raw = await fs.readFile(file, 'utf8');
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-  } catch {
+    const covers =
+      Array.isArray(parsed) &&
+      parsed.length > 0 &&
+      parsed[0].openTime <= startMs + iv &&
+      parsed[parsed.length - 1].openTime >= endMs - iv;
+    if (covers) {
+      const rows = inWindow(parsed);
+      verifyPinned(filename, rows);
+      return rows;
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.includes('dataset sha256')) throw e;
     // fetch from Binance
   }
 
@@ -62,18 +105,30 @@ async function loadOrFetchKlines(filename, baseUrl, symbol, interval, startMs, e
 
   const map = new Map();
   for (const b of out) map.set(b.openTime, b);
-  const sorted = Array.from(map.values()).sort((a, b) => a.openTime - b.openTime);
+  const sorted = inWindow(Array.from(map.values()).sort((a, b) => a.openTime - b.openTime));
   await fs.writeFile(file, JSON.stringify(sorted));
+  verifyPinned(filename, sorted);
   return sorted;
 }
 
 async function loadOrFetchFunding(filename, symbol, startMs, endMs) {
-  const file = path.join(DATA_DIR, filename);
+  const file = path.join(DATA_DIR, `oos-${filename}`);
+  const inWindow = (rows) => rows.filter((x) => x.fundingTime >= startMs && x.fundingTime <= endMs);
   try {
     const raw = await fs.readFile(file, 'utf8');
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-  } catch {
+    const covers =
+      Array.isArray(parsed) &&
+      parsed.length > 0 &&
+      parsed[0].fundingTime <= startMs + 8 * 3600_000 &&
+      parsed[parsed.length - 1].fundingTime >= endMs - 8 * 3600_000;
+    if (covers) {
+      const rows = inWindow(parsed);
+      verifyPinned(filename, rows);
+      return rows;
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.includes('dataset sha256')) throw e;
     // fetch from Binance fapi
   }
 
@@ -102,8 +157,9 @@ async function loadOrFetchFunding(filename, symbol, startMs, endMs) {
 
   const map = new Map();
   for (const x of out) map.set(x.fundingTime, x);
-  const sorted = Array.from(map.values()).sort((a, b) => a.fundingTime - b.fundingTime);
+  const sorted = inWindow(Array.from(map.values()).sort((a, b) => a.fundingTime - b.fundingTime));
   await fs.writeFile(file, JSON.stringify(sorted));
+  verifyPinned(filename, sorted);
   return sorted;
 }
 
@@ -446,6 +502,8 @@ const trail365RetPct =
 
 const isBase = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.001 });
 const isRealisticSpotCost = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.002, stopSlipRate: 0.0005 });
+// reviews#49: the deployed BINANCE_SPOT mode is LONG-only; report that exact config (Spot 0.20% round trip + 0.05% stop slip).
+const isSpotLongOnly = runFrozenTurtle({ h4Bars: h4Is, d1Bars: d1Is, evalStartMs: IS_START, evalEndMs: IS_END, costRate: 0.002, stopSlipRate: 0.0005, longOnly: true });
 
 // 2. Real Binance Futures Perp + Real Historical 8h Funding (2023-12-15 -> 2026-12-04)
 const fapiH4 = await loadOrFetchKlines(
@@ -500,6 +558,16 @@ const oosBtc2019_2023 = runFrozenTurtle({
   costRate: 0.001,
   stopSlipRate: 0.0005,
 });
+// reviews#49: deployed Spot LONG-only config on the 2019-2023 out-of-sample window.
+const oosBtc2019_2023SpotLongOnly = runFrozenTurtle({
+  h4Bars: h4Oos,
+  d1Bars: d1Oos,
+  evalStartMs: OOS_START,
+  evalEndMs: OOS_END,
+  costRate: 0.002,
+  stopSlipRate: 0.0005,
+  longOnly: true,
+});
 
 // 4. Cross-Asset ETHUSDT & SOLUSDT (2023-12-15 -> 2026-12-04) — ZERO tuning!
 const ethH4 = await loadOrFetchKlines('ethusdt_4h_3y.json', 'https://api.binance.com/api/v3/klines', 'ETHUSDT', '4h', IS_START - 30 * 86400_000, IS_END);
@@ -518,17 +586,14 @@ const results = {
     inSample: { start: new Date(IS_START).toISOString(), end: new Date(IS_END).toISOString(), calendar2026BtcPct: cal2026RetPct, trailing365dBtcPct: trail365RetPct },
     oos2019_2023: { start: new Date(OOS_START).toISOString(), end: new Date(OOS_END).toISOString() },
   },
-  checksums: {
-    btcusdt_4h_3y: sha256(JSON.stringify(h4Is.map((b) => [b.openTime, b.close]))),
-    btcusdt_4h_2019_2023: sha256(JSON.stringify(h4Oos.map((b) => [b.openTime, b.close]))),
-    btcusdt_perp_4h_3y: sha256(JSON.stringify(fapiH4.map((b) => [b.openTime, b.close]))),
-    ethusdt_4h_3y: sha256(JSON.stringify(ethH4.map((b) => [b.openTime, b.close]))),
-    solusdt_4h_3y: sha256(JSON.stringify(solH4.map((b) => [b.openTime, b.close]))),
-  },
+  checksums: DATASET_SHA, // sha256 of the full rows of every dataset (see PINNED_SHA)
+
   inSample_BTC_010pct: isBase,
   inSample_BTC_020pct_stopSlip: isRealisticSpotCost,
+  inSample_BTC_SpotLongOnly_020pct_stopSlip: isSpotLongOnly,
   inSample_BTC_Perp_RealFunding: isPerpWithFunding,
   oos_BTC_2019_2023: oosBtc2019_2023,
+  oos_BTC_2019_2023_SpotLongOnly_020pct_stopSlip: oosBtc2019_2023SpotLongOnly,
   oos_ETH_3Y: oosEth,
   oos_SOL_3Y: oosSol,
 };
