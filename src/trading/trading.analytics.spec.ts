@@ -102,7 +102,7 @@ describe('getJournalAndAnalytics avgCostR', () => {
       { id: 'p1', rMultiple: '2.1', costUsd: '10', initialRiskUsd: '100', isSimulated: false },
     ];
     const svc = makeService('BINANCE_SPOT', {
-      position: { findMany: jest.fn(async () => closed) },
+      position: { findMany: jest.fn(async () => closed), count: jest.fn(async () => closed.length) },
       shadowTrade: { findMany: jest.fn(async () => []) },
       ledgerEntry: {
         findMany: jest.fn(async () => []),
