@@ -24,6 +24,27 @@ export interface ReplayOptions {
   costModel: CostModel;
   macroGuardEnabled: boolean;
   usdThb: number;
+  /**
+   * Adverse entry slippage in basis points of the bar open (default 0). LONG buys at
+   * open x (1 + bps/10,000), SHORT sells at open x (1 - bps/10,000); the initial stop is anchored to
+   * that fill, as live anchors it to the actual fill. reviews#65
+   */
+  entrySlippageBps?: number;
+  /**
+   * Adverse exit slippage in basis points of the trigger price (default 0). Every replay exit is a
+   * stop exit (initial SL, trailing SL, or a gap through the stop), so it applies to all of them.
+   * reviews#65
+   */
+  stopSlippageBps?: number;
+}
+
+/** Default 0 bps keeps replay output identical to the commission-only model; negative values are rejected. */
+function resolveSlippageBps(value: number | undefined, name: string): number {
+  if (value === undefined) return 0;
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError(`${name} must be a finite number >= 0 (got ${value})`);
+  }
+  return value;
 }
 
 export interface ReplayTrade {
@@ -91,6 +112,7 @@ export interface BtcReplayResult {
     entry: string;
     exit: string;
     cost: string;
+    slippageBps: { entry: number; stop: number };
     knownLimitations: string[];
     /** Same list in plain Thai for the owner-facing replay page (keep in sync with knownLimitations). */
     knownLimitationsTh: string[];
@@ -129,8 +151,10 @@ function donchianLow(bars: CandleBar[], idx: number, lookback: number): number {
 /**
  * Pure, strictly causal H4 + D1 BTC Turtle (20/10) Historical Replay engine.
  * - Signal evaluated ONLY on closed H4 bar i-1; fills at H4 bar i open (zero intrabar entry ambiguity).
- * - Trailing stop updates ONLY after bar closes, protecting subsequent bars.
+ * - Trailing stop updates ONLY after bar closes, protecting subsequent bars. Like live, the first
+ *   ratchet happens at the close of the entry bar itself (reviews#40, first-ratchet parity).
  * - Includes 10,000-run seeded Direction Randomisation test (same entry bars, coin-flip side).
+ * - Costs: commission from COST_MODEL_ROUND_TRIP_RATE plus optional entry/stop slippage (default 0 bps).
  */
 export function runBtcHistoricalReplay(
   h4Bars: CandleBar[],
@@ -140,6 +164,23 @@ export function runBtcHistoricalReplay(
   const tf: '1h' | '4h' = opts.timeframe === '1h' ? '1h' : '4h';
   const tfLabel = tf === '1h' ? '1H' : '4H';
   const costRate = COST_MODEL_ROUND_TRIP_RATE[opts.costModel] ?? 0.001;
+  const entrySlipBps = resolveSlippageBps(opts.entrySlippageBps, 'entrySlippageBps');
+  const stopSlipBps = resolveSlippageBps(opts.stopSlippageBps, 'stopSlippageBps');
+  const entrySlip = entrySlipBps / 10_000;
+  const stopSlip = stopSlipBps / 10_000;
+  // Both move the fill against the trade. With 0 bps these multiply by exactly 1 (bit-identical output).
+  const entryFill = (side: Side, open: number) => (side === 'LONG' ? open * (1 + entrySlip) : open * (1 - entrySlip));
+  const exitFill = (side: Side, trigger: number) =>
+    side === 'LONG' ? trigger * (1 - stopSlip) : trigger * (1 + stopSlip);
+  const costLabel =
+    `${(costRate * 100).toFixed(2)}% round-trip commission (${opts.costModel}); ` +
+    (entrySlipBps === 0 && stopSlipBps === 0
+      ? 'zero slippage'
+      : `slippage ${entrySlipBps} bps entry / ${stopSlipBps} bps stop exit`);
+  const slippageLimitation =
+    entrySlipBps === 0 && stopSlipBps === 0
+      ? 'Fills assume zero slippage (entrySlippageBps = stopSlippageBps = 0); costs are exchange commission only'
+      : `Fills include ${entrySlipBps} bps adverse entry and ${stopSlipBps} bps adverse stop-exit slippage on top of commission`;
   const emptyResult = (): BtcReplayResult => ({
     symbol: 'BTCUSDT',
     timeframe: tf,
@@ -187,9 +228,11 @@ export function runBtcHistoricalReplay(
     fillModel: {
       entry: 'Closed H4 breakout fills at next H4 bar open (zero intrabar entry ambiguity)',
       exit: '2x Wilder ATR(14) initial SL ratcheted via closed H4 Donchian 10 channel; gap-open honored',
-      cost: `${(costRate * 100).toFixed(2)}% round-trip (${opts.costModel})`,
+      cost: costLabel,
+      slippageBps: { entry: entrySlipBps, stop: stopSlipBps },
       knownLimitations: [
         'Funding rate (8h perp funding) is not modelled',
+        slippageLimitation,
         'No partial fills or API latency modelled',
         'Past performance does not guarantee future live results',
       ],
@@ -267,12 +310,33 @@ export function runBtcHistoricalReplay(
     sl: number;
     riskUsd: number;
     riskThb: Decimal;
-    trailed: boolean;
+    /** Same meaning as live Position.trailLocked: the stop was ratcheted to (or beyond) the entry. */
+    trailLocked: boolean;
   }
 
   let pos: OpenSimPos | null = null;
 
-  const closeSim = (p: OpenSimPos, bar: CandleBar, exitPrice: number, reason: CloseReason) => {
+  /** Donchian 10 ratchet after bar `i` closes, mirroring live ratchetTrailingStops on each closed bar. */
+  const ratchetAfterClose = (p: OpenSimPos, i: number) => {
+    if (i < TURTLE_EXIT_LOOKBACK) return;
+    if (p.side === 'LONG') {
+      const dLo = donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
+      if (dLo > p.sl) {
+        p.sl = dLo;
+        if (p.sl >= p.entry) p.trailLocked = true;
+      }
+    } else {
+      const dHi = donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
+      if (dHi < p.sl) {
+        p.sl = dHi;
+        if (p.sl <= p.entry) p.trailLocked = true;
+      }
+    }
+  };
+
+  /** `triggerPrice` is the stop level (or the gap-open through it); stop slippage is applied here. */
+  const closeSim = (p: OpenSimPos, bar: CandleBar, triggerPrice: number, reason: CloseReason) => {
+    const exitPrice = exitFill(p.side, triggerPrice);
     const rawPnlUsdPerBtc = p.side === 'LONG' ? exitPrice - p.entry : p.entry - exitPrice;
     const costUsdPerBtc = ((p.entry + exitPrice) / 2) * costRate;
     const costR = costUsdPerBtc / p.riskUsd;
@@ -347,7 +411,8 @@ export function runBtcHistoricalReplay(
       }
 
       if (exitPrice !== null) {
-        const reason: CloseReason = pos.trailed ? 'TRAILING_EXIT' : 'STOP_LOSS';
+        // Same label rule as live closePosition: STOP_LOSS becomes TRAILING_EXIT once profit was locked
+        const reason: CloseReason = pos.trailLocked ? 'TRAILING_EXIT' : 'STOP_LOSS';
         closeSim(pos, bar, exitPrice, reason);
         pos = null;
       } else {
@@ -366,21 +431,7 @@ export function runBtcHistoricalReplay(
           mtmMaxDdR = peakMtmEqR - (realizedEqR + worstFloatR);
         }
 
-        if (i >= TURTLE_EXIT_LOOKBACK) {
-          if (pos.side === 'LONG') {
-            const dLo = donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
-            if (dLo > pos.sl) {
-              pos.sl = dLo;
-              pos.trailed = true;
-            }
-          } else {
-            const dHi = donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK);
-            if (dHi < pos.sl) {
-              pos.sl = dHi;
-              pos.trailed = true;
-            }
-          }
-        }
+        ratchetAfterClose(pos, i);
       }
       continue;
     }
@@ -411,7 +462,7 @@ export function runBtcHistoricalReplay(
       if (side === 'SHORT' && isBull) continue;
     }
 
-    const entry = bar.open;
+    const entry = entryFill(side, bar.open);
     const riskUsd = TURTLE_SL_ATR_MULT * atr;
     const initialSl = side === 'LONG' ? entry - riskUsd : entry + riskUsd;
     const baseRiskThb = bot.mul(opts.riskPerTradePct).div(100);
@@ -427,7 +478,7 @@ export function runBtcHistoricalReplay(
       sl: initialSl,
       riskUsd,
       riskThb,
-      trailed: false,
+      trailLocked: false,
     };
 
     // Check entry bar immediately (entered at bar.open)
@@ -437,35 +488,44 @@ export function runBtcHistoricalReplay(
     } else if (pos.side === 'SHORT' && bar.high >= pos.sl) {
       closeSim(pos, bar, bar.open >= pos.sl ? bar.open : pos.sl, 'STOP_LOSS');
       pos = null;
+    } else {
+      // Survived the entry bar: live ratchets at this bar's close too, so the next bar already
+      // sees the Donchian 10 stop (reviews#40 first-ratchet / entry-bar trail parity)
+      ratchetAfterClose(pos, i);
     }
   }
 
-  // 10,000-run Seeded Random-Direction Test (same entry bars, coin-flip LONG vs SHORT)
+  // 10,000-run Seeded Random-Direction Test (same entry bars, coin-flip LONG vs SHORT).
+  // Null samples pay the same commission and slippage as the bot so the comparison stays like-for-like.
   const simWithExit = (entryIdx: number, side: Side, riskUsd: number): { netR: number; exitIdx: number } => {
-    const entry = h4Bars[entryIdx].open;
+    const entry = entryFill(side, h4Bars[entryIdx].open);
     let sl = side === 'LONG' ? entry - riskUsd : entry + riskUsd;
     for (let i = entryIdx; i < h4Bars.length; i++) {
       const bar = h4Bars[i];
       if (side === 'LONG') {
         if (bar.open <= sl) {
-          const cost = ((entry + bar.open) / 2) * costRate;
-          return { netR: (bar.open - entry - cost) / riskUsd, exitIdx: i };
+          const fill = exitFill(side, bar.open);
+          const cost = ((entry + fill) / 2) * costRate;
+          return { netR: (fill - entry - cost) / riskUsd, exitIdx: i };
         }
         if (bar.low <= sl) {
-          const cost = ((entry + sl) / 2) * costRate;
-          return { netR: (sl - entry - cost) / riskUsd, exitIdx: i };
+          const fill = exitFill(side, sl);
+          const cost = ((entry + fill) / 2) * costRate;
+          return { netR: (fill - entry - cost) / riskUsd, exitIdx: i };
         }
         if (i >= TURTLE_EXIT_LOOKBACK) {
           sl = Math.max(sl, donchianLow(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK));
         }
       } else {
         if (bar.open >= sl) {
-          const cost = ((entry + bar.open) / 2) * costRate;
-          return { netR: (entry - bar.open - cost) / riskUsd, exitIdx: i };
+          const fill = exitFill(side, bar.open);
+          const cost = ((entry + fill) / 2) * costRate;
+          return { netR: (entry - fill - cost) / riskUsd, exitIdx: i };
         }
         if (bar.high >= sl) {
-          const cost = ((entry + sl) / 2) * costRate;
-          return { netR: (entry - sl - cost) / riskUsd, exitIdx: i };
+          const fill = exitFill(side, sl);
+          const cost = ((entry + fill) / 2) * costRate;
+          return { netR: (entry - fill - cost) / riskUsd, exitIdx: i };
         }
         if (i >= TURTLE_EXIT_LOOKBACK) {
           sl = Math.min(sl, donchianHigh(h4Bars, i + 1, TURTLE_EXIT_LOOKBACK));
@@ -643,9 +703,13 @@ export function runBtcHistoricalReplay(
     fillModel: {
       entry: `Closed ${tfLabel} Donchian 20 breakout fills at next ${tfLabel} bar open (zero intrabar entry ambiguity)`,
       exit: `2.0x Wilder ATR(14) initial SL ratcheted via closed ${tfLabel} Donchian 10 channel; gap-open honored`,
-      cost: `${(costRate * 100).toFixed(2)}% round-trip (${opts.costModel})`,
+      cost: costLabel,
+      slippageBps: { entry: entrySlipBps, stop: stopSlipBps },
       knownLimitations: [
-        'All replay results are in-sample simulations; 8h perpetual funding rate, stop slippage, and lot/min-notional filters are excluded here',
+        'All replay results are in-sample simulations; 8h perpetual funding rate and lot/min-notional filters are excluded here',
+        slippageLimitation,
+        'Mark-to-market drawdown is pessimistic inside a bar: the bar extreme in favour updates the peak before the adverse extreme is measured',
+        'A position still open when the window ends is left out of trades and stats; null-model samples that never exit are marked at the last close',
         'Top-5 trades typically contribute more than total net R (tail concentration)',
         'Use pre-registered forward-testing (FORWARD_TEST.md, >=50-100 live trades) rather than short 14-day snapshots',
       ],
