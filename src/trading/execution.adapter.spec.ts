@@ -3339,6 +3339,7 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
     const sentQty: string[] = [];
     const execution = {
       isExchangeMode: jest.fn().mockReturnValue(true),
+      getSpotSymbolFilters: jest.fn().mockResolvedValue(SPOT_FILTERS_OK),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
       executeSpotOrder: jest.fn(async (req: any) => {
         sentQty.push(String(req.quantityBtc));
