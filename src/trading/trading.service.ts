@@ -12,6 +12,7 @@ import {
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import {
   CloseReason,
+  CostModel,
   ExchangeOrderRole,
   ExchangeOrderStatus,
   ExecutionVenue,
@@ -73,6 +74,7 @@ import {
   computeBtcTradeCostsUsd,
   computeQuantStats,
   computeRatchetedTrailingStop,
+  COST_MODEL_ROUND_TRIP_RATE,
   evaluateProfitSkim,
 } from './quant.util';
 import {
@@ -127,6 +129,16 @@ export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPL
 
 const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'];
 
+/** Shadow-trade round-trip commission: same cost model as the bot's own trades, so the comparison is fair. */
+function shadowCostRate(costModel: CostModel): Decimal {
+  return new Decimal(COST_MODEL_ROUND_TRIP_RATE[costModel] ?? COST_MODEL_ROUND_TRIP_RATE.BINANCE_PERP);
+}
+
+/*
+ * Note (reviews#40, god-class nit): this service is a known god class and its spec drives private
+ * internals, so a refactor breaks many tests at once. Before splitting it, pin behaviour with
+ * characterization tests at the public seams (open/close/ratchet/reconcile), then move code.
+ */
 @Injectable()
 export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TradingService.name);
@@ -2342,9 +2354,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       where: { sourcePositionId: positionId },
     });
     if (simShadow && simShadow.status === 'OPEN' && simShadow.isSimulated) {
+      const shAccount = await this.ensureAccount();
       const shEntry = new Decimal(simShadow.entryPrice.toString());
       const diff = simShadow.side === 'LONG' ? exitPrice.minus(shEntry) : shEntry.minus(exitPrice);
-      const cost = shEntry.plus(exitPrice).div(2).mul('0.001');
+      const cost = shEntry.plus(exitPrice).div(2).mul(shadowCostRate(shAccount.costModel));
       const r = diff.minus(cost).div(new Decimal(simShadow.slDistanceUsd.toString()));
       await this.prisma.shadowTrade.updateMany({
         where: { id: simShadow.id, status: 'OPEN' },
@@ -2479,8 +2492,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     const chronological = [...closedPositions].reverse();
     const rMultiples = chronological.map((p) => Number(p.rMultiple ?? 0));
+    // Commission per trade in R (costUsd / initial risk), so avgCostR is no longer always 0. reviews#40 stats nit
+    const costRs = chronological
+      .filter((p) => Number(p.initialRiskUsd) > 0 && p.costUsd !== null)
+      .map((p) => Number(p.costUsd) / Number(p.initialRiskUsd));
     const shadowRs = [...shadowTrades].reverse().map((s) => Number(s.rMultiple ?? 0));
-    const botQuant = computeQuantStats(rMultiples);
+    const botQuant = computeQuantStats(rMultiples, costRs);
     const botExpectancyCi = computeExpectancyCi(rMultiples);
     const shadowQuant = computeQuantStats(shadowRs);
 
@@ -3374,10 +3391,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             sh.takeProfit?.toString() ?? null,
           );
           if (trigger) {
+            // Loaded only when a shadow actually closes (rare), not on every tick. reviews#40 shadow-cost nit
+            const shAccount = await this.ensureAccount();
             const entry = new Decimal(sh.entryPrice.toString());
             const exit = new Decimal(execPrice);
             const diff = sh.side === 'LONG' ? exit.minus(entry) : entry.minus(exit);
-            const cost = entry.plus(exit).div(2).mul('0.001');
+            const cost = entry.plus(exit).div(2).mul(shadowCostRate(shAccount.costModel));
             const r = diff.minus(cost).div(new Decimal(sh.slDistanceUsd.toString()));
             await this.prisma.shadowTrade.updateMany({
               where: { id: sh.id, status: 'OPEN' },

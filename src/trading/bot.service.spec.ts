@@ -75,7 +75,8 @@ function createHarness(
     skimTriggerPct: 5,
     skimMode: 'HYBRID_50_50',
     maxDrawdownPct: 15,
-    costModel: 'BINANCE_PERP',
+    // Production runs BINANCE_SPOT (exchange mode forces it); PERP-only cases opt in explicitly. reviews#40
+    costModel: 'BINANCE_SPOT',
     ...(opts.account ?? {}),
   };
 
@@ -363,8 +364,9 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     const tfBars = makeClosedBars(30, closedEnd, 3600, () => 90_000);
     const d1Bars = makeClosedBars(65, nowSec, 86_400, (i) => 110_000 - i * 350);
 
+    // PERP opt-in: on SPOT a D1 bear shows the idle-by-design text instead of the next bar time
     const h = createHarness({
-      account: { strategyTimeframe: '1h' },
+      account: { strategyTimeframe: '1h', costModel: 'BINANCE_PERP' },
       h4Bars: tfBars,
       d1Bars,
     });
