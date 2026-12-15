@@ -449,5 +449,174 @@
       "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
     ]
+  },
+  {
+    "id": "V13P7",
+    "finding": "reviews#60/#61",
+    "description": "paper realised risk = pre-floor budget",
+    "file": "src/trading/trading.service.ts",
+    "find": "riskUsd = quantityBtc.mul(slDist);",
+    "replace": "riskUsd = riskThb.div(fx);",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "caps SPOT notional at the FREE bot balance (1x), not at equity, then floors"
+    ]
+  },
+  {
+    "id": "V13P10",
+    "finding": "reviews#60/#61",
+    "description": "paper SPOT 1x cap measured vs equity not free",
+    "file": "src/trading/trading.service.ts",
+    "find": "notionalThb.gt(botFree)",
+    "replace": "notionalThb.gt(botEquityBase)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "caps SPOT notional at the FREE bot balance (1x), not at equity, then floors"
+    ]
+  },
+  {
+    "id": "V13Q3",
+    "finding": "reviews#60/#61",
+    "description": "SPOT step 0.0001 instead of 0.00001",
+    "file": "src/trading/quant.util.ts",
+    "find": "stepSize: 0.00001,",
+    "replace": "stepSize: 0.0001,",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "V13E8",
+    "finding": "reviews#60/#61",
+    "description": "exchange fx off by one (35 not 34)",
+    "file": "src/trading/trading.service.ts",
+    "find": "preRiskThb.div(fx)",
+    "replace": "preRiskThb.div(fx.plus(1))",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "#27: critical section covers BUY + DB position.create + INITIAL_SL so concurrent reconcile waits and never orphans a normal entry"
+    ]
+  },
+  {
+    "id": "V13A5",
+    "finding": "reviews#60/#61",
+    "description": "TR = high-low only",
+    "file": "src/market/indicators.ts",
+    "find": "Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose))",
+    "replace": "high - low + 0 * prevClose",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A6",
+    "finding": "reviews#60/#61",
+    "description": "seed window shifted by one bar",
+    "file": "src/market/indicators.ts",
+    "find": "atr += trueRanges[i];",
+    "replace": "atr += trueRanges[i + 1];",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A8",
+    "finding": "reviews#60/#61",
+    "description": "closed-bar filter keeps forming bar",
+    "file": "src/trading/quant.util.ts",
+    "find": "b.time + intervalSeconds <= nowSec",
+    "replace": "b.time <= nowSec",
+    "spec": "src/trading/replay.parity.spec.ts",
+    "tests": [
+      "takes the same trades (side, entry bar, exit bar)",
+      "agrees on R per trade within 0.02R (ATR seeding window and 2-dp rounding differ)",
+      "has no systematic R bias: signed mean dR within 0.003R (a hidden ~1 bps stop slip shows here)"
+    ]
+  },
+  {
+    "id": "V13A9",
+    "finding": "reviews#60/#61",
+    "description": "closed-bar filter boundary <= -> <",
+    "file": "src/trading/quant.util.ts",
+    "find": "<= nowSec",
+    "replace": "< nowSec",
+    "spec": "src/trading/replay.parity.spec.ts",
+    "tests": [
+      "takes the same trades (side, entry bar, exit bar)",
+      "agrees on R per trade within 0.02R (ATR seeding window and 2-dp rounding differ)",
+      "has no systematic R bias: signed mean dR within 0.003R (a hidden ~1 bps stop slip shows here)"
+    ]
+  },
+  {
+    "id": "V13A12",
+    "finding": "reviews#60/#61",
+    "description": "seed divided by 13",
+    "file": "src/market/indicators.ts",
+    "find": "atr /= period;",
+    "replace": "atr /= period - 1;",
+    "spec": "src/trading/replay.util.spec.ts",
+    "tests": [
+      "ratchets at the entry bar close like live, so the next bar is stopped at the Donchian-10 level",
+      "honours a gap-open through the stop (fills at the open)",
+      "labels TRAILING_EXIT only once the stop reached the entry (live trailLocked rule)"
+    ]
+  },
+  {
+    "id": "V13D5",
+    "finding": "reviews#60/#61",
+    "description": "peak never ratchets up to new equity",
+    "file": "src/trading/trading.service.ts",
+    "find": ", botEquity);",
+    "replace": ", botEquity.mul(0));",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "ratchets the saved drawdown peak up to a new equity high on a winning close (skim not firing)"
+    ]
+  },
+  {
+    "id": "V13D7",
+    "finding": "reviews#60/#61",
+    "description": "DD evaluated on pre-skim equity/peak",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(botEquity).div(nextPeak)",
+    "replace": "nextPeak.plus(skimmedThb).minus(botEquity.plus(skimmedThb)).div(nextPeak.plus(skimmedThb))",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D9",
+    "finding": "reviews#60/#61",
+    "description": "peak not reduced by skim",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(skimmedThb)",
+    "replace": "nextPeak",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D11",
+    "finding": "reviews#60/#61",
+    "description": "DD sign flipped",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(botEquity)",
+    "replace": "botEquity.minus(nextPeak)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
   }
 ]
