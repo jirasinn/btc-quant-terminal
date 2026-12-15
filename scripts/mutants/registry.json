@@ -89,7 +89,7 @@
     "description": "a backed-off CLOSING position retries RESTORE_SL on every pass (no due-time gate)",
     "file": "src/trading/trading.service.ts",
     "find": "    if (Date.now() < st.nextAttemptAtMs) {",
-    "replace": "    if (false) {",
+    "replace": "    if (Date.now() < 0) {",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "reviews#50 transient RESTORE_SL failures back off"
@@ -98,10 +98,10 @@
   {
     "id": "M50d",
     "finding": "reviews#50",
-    "description": "a CLOSING position's retry sets the global gapPending again: tick stops of every OPEN position are skipped",
+    "description": "a failed RESTORE_SL reports needsRetry again: the pass is re-run every <=60 s and holds the gap instead of waiting for its due time",
     "file": "src/trading/trading.service.ts",
-    "find": "    if (failed || needsRetry) this.gapPending = true;",
-    "replace": "    if (failed || needsRetry || closingRetry) this.gapPending = true;",
+    "find": "        return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason };\n      }\n    }",
+    "replace": "        return { resolved: false, closed: false, needsRetry: true, tripBreaker: true, reason };\n      }\n    }",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "reviews#50 a failed restore schedules the next attempt at its due time"
