@@ -110,7 +110,8 @@ export interface QuantStatsSummary {
 
 /**
  * Evaluates BTC Daily Macro Trend strictly from CLOSED D1 candles (drops forming bar).
- * Verified over 3-year BTCUSDT data: D1 EMA50 cuts whipsaw losses while staying active in both Bull & Bear regimes.
+ * EMA50 was chosen in-sample on ~3 years of BTCUSDT data after comparing several variants (not out-of-sample
+ * validated). On BINANCE_SPOT (LONG only) with the macro guard on, the bot opens no trades while D1 is BEAR.
  */
 export function computeD1MacroRegime(d1Bars: CandleBar[], nowMs = Date.now()): D1MacroState {
   const closed = filterClosedBars(d1Bars, 86_400, nowMs);

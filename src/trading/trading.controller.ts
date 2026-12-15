@@ -126,7 +126,7 @@ export class TradingController {
 
   @Post('settings/send-daily-summary')
   sendDailySummary() {
-    return this.trading.sendDailySummary(true);
+    return this.bot.sendDailySummaryNow();
   }
 
   @Post('replay')

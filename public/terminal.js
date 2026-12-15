@@ -17,11 +17,30 @@
   let don10LoSeries = null;
   let replayChart = null;
   let socket = null;
+  let lastBotStatus = null;
+  let ema50PriceLine = null;
+  let lastLiveClosedTrades = null;
 
   const $ = (id) => document.getElementById(id);
+  const BKK_TZ = 'Asia/Bangkok';
 
   function getApiKey() {
     return localStorage.getItem(API_KEY_STORAGE) || '';
+  }
+
+  // ---------- Venue label (single source: server account.venueLabelTh from execution mode) ----------
+  function applyVenue(a) {
+    const label = a?.venueLabelTh || 'ไม่ทราบโหมด';
+    document.title = `BTC Quant · ${label}`;
+    ['venueLabelTop', 'footerVenue', 'omsVenueLabel', 'journalVenueLabel'].forEach((id) => {
+      if ($(id)) $(id).textContent = label;
+    });
+    $('liveBanner').hidden = !a?.venueIsRealMoney;
+    if ($('walletVenueHint')) {
+      $('walletVenueHint').textContent = a?.venueMode === 'PAPER'
+        ? 'โหมด Paper: เงินทั้งหมดเป็นตัวเลขจำลอง'
+        : 'ตัวเลขในสมุดบัญชีบอทเท่านั้น — ไม่ได้ย้ายเงินจริงบน Binance';
+    }
   }
 
   function escHtml(v) {
@@ -33,12 +52,23 @@
       .replace(/'/g, '&#39;');
   }
 
-  function showToast(msg) {
+  // Toast is a permanent aria-live region: change its text instead of toggling [hidden],
+  // so screen readers announce every message.
+  function showToast(msg, ms = 3500) {
     const el = $('toast');
     el.textContent = msg;
-    el.hidden = false;
+    el.classList.add('show');
     clearTimeout(el._t);
-    el._t = setTimeout(() => { el.hidden = true; }, 3500);
+    el._t = setTimeout(() => {
+      el.classList.remove('show');
+      el.textContent = '';
+    }, ms);
+  }
+
+  function openApiKeyModal() {
+    $('apiKeyInput').value = getApiKey();
+    $('apiKeyModal').hidden = false;
+    $('apiKeyInput').focus();
   }
 
   async function api(path, opts = {}) {
@@ -47,7 +77,7 @@
     if (key) headers['X-API-Key'] = key;
     const res = await fetch(path, { ...opts, headers });
     if (res.status === 401) {
-      $('apiKeyModal').hidden = false;
+      if ($('apiKeyModal').hidden) openApiKeyModal();
       throw new Error('กรุณากรอก API Key');
     }
     const data = await res.json().catch(() => ({}));
@@ -130,6 +160,7 @@
         }, 1000);
       }
 
+      const returnFocusTo = document.activeElement;
       const cleanup = (result) => {
         if (timer) clearInterval(timer);
         modal.hidden = true;
@@ -137,19 +168,38 @@
         cancelBtn.removeEventListener('click', onCancel);
         modal.removeEventListener('click', onBackdrop);
         document.removeEventListener('keydown', onKey);
+        if (returnFocusTo && typeof returnFocusTo.focus === 'function') returnFocusTo.focus();
         resolve(result);
       };
 
       const onOk = () => cleanup(true);
       const onCancel = () => cleanup(false);
       const onBackdrop = (e) => { if (e.target === modal) cleanup(false); };
-      const onKey = (e) => { if (e.key === 'Escape') cleanup(false); };
+      const onKey = (e) => {
+        if (e.key === 'Escape') {
+          cleanup(false);
+          return;
+        }
+        // a11y: keep Tab inside the dialog while it is open
+        if (e.key === 'Tab') {
+          const focusable = [cancelBtn, okBtn].filter((b) => !b.disabled);
+          if (!focusable.length) return;
+          const idx = focusable.indexOf(document.activeElement);
+          const next = e.shiftKey
+            ? focusable[(idx - 1 + focusable.length) % focusable.length]
+            : focusable[(idx + 1) % focusable.length];
+          e.preventDefault();
+          next.focus();
+        }
+      };
 
       okBtn.addEventListener('click', onOk);
       cancelBtn.addEventListener('click', onCancel);
       modal.addEventListener('click', onBackdrop);
       document.addEventListener('keydown', onKey);
       modal.hidden = false;
+      // a11y: move focus into the dialog; Cancel is the safe default for risky actions
+      cancelBtn.focus();
     });
   }
 
@@ -214,15 +264,37 @@
   });
 
   // ---------- TradingView Chart ----------
+  // Bars are UTC unix seconds; render every label in Asia/Bangkok (never shift the data itself).
+  function fmtBkk(sec, opts) {
+    return new Date(sec * 1000).toLocaleString('th-TH', { timeZone: BKK_TZ, ...opts });
+  }
+  function chartTimeFormatter(time) {
+    return typeof time === 'number'
+      ? fmtBkk(time, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+      : String(time);
+  }
+  function chartTickFormatter(time, tickMarkType) {
+    if (typeof time !== 'number') return null;
+    // TickMarkType: 0 Year, 1 Month, 2 DayOfMonth, 3 Time, 4 TimeWithSeconds
+    if (tickMarkType === 0) return fmtBkk(time, { year: 'numeric' });
+    if (tickMarkType === 1) return fmtBkk(time, { month: 'short' });
+    if (tickMarkType === 2) return fmtBkk(time, { day: 'numeric', month: 'short' });
+    return fmtBkk(time, { hour: '2-digit', minute: '2-digit' });
+  }
+  const BKK_CHART_OPTIONS = {
+    localization: { locale: 'th-TH', timeFormatter: chartTimeFormatter },
+  };
+
   function initChart() {
     const box = $('btcChart');
     if (!box || !window.LightweightCharts) return;
     const p = chartPalette();
     chart = LightweightCharts.createChart(box, {
+      ...BKK_CHART_OPTIONS,
       layout: { background: { color: p.bg }, textColor: p.text },
       grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
       crosshair: { mode: 1 },
-      timeScale: { timeVisible: true, borderColor: p.border },
+      timeScale: { timeVisible: true, borderColor: p.border, tickMarkFormatter: chartTickFormatter },
       rightPriceScale: { borderColor: p.border },
     });
     candleSeries = chart.addCandlestickSeries({
@@ -241,6 +313,10 @@
     }).observe(box);
   }
 
+  function strategyTf() {
+    return accountState?.account?.strategyTimeframe === '1h' ? '1h' : '4h';
+  }
+
   async function loadChart(tf = currentTf, fitView = false) {
     currentTf = tf;
     try {
@@ -248,14 +324,39 @@
       if (!candleSeries || !data.bars?.length) return;
       candleSeries.setData(data.bars);
       lastCandleBar = { ...data.bars[data.bars.length - 1] };
-      don20HiSeries.setData(data.donchian20Upper || []);
-      don20LoSeries.setData(data.donchian20Lower || []);
-      don10HiSeries.setData(data.donchian10Upper || []);
-      don10LoSeries.setData(data.donchian10Lower || []);
+      // Donchian entry/exit lines only mean "bot levels" on the bot's own timeframe (reviews#79).
+      const onBotTf = tf === strategyTf();
+      don20HiSeries.setData(onBotTf ? data.donchian20Upper || [] : []);
+      don20LoSeries.setData(onBotTf ? data.donchian20Lower || [] : []);
+      don10HiSeries.setData(onBotTf ? data.donchian10Upper || [] : []);
+      don10LoSeries.setData(onBotTf ? data.donchian10Lower || [] : []);
+      $('legendDon20').hidden = !onBotTf;
+      $('legendDon10').hidden = !onBotTf;
+      $('donchianTfNote').hidden = onBotTf;
+      $('donchianTfLabel').textContent = strategyTf() === '1h' ? '1 ชม.' : '4 ชม.';
       if (fitView) chart.timeScale().fitContent();
     } catch (e) {
       console.warn('Chart load error:', e.message);
     }
+  }
+
+  /** D1 EMA50 the bot actually uses (closed daily bars) as a flat price line on every timeframe. */
+  function syncEma50Line(ema50) {
+    if (!candleSeries) return;
+    if (ema50PriceLine && ema50 && ema50PriceLine.options().price === Number(ema50)) return;
+    if (ema50PriceLine) {
+      candleSeries.removePriceLine(ema50PriceLine);
+      ema50PriceLine = null;
+    }
+    if (!ema50) return;
+    ema50PriceLine = candleSeries.createPriceLine({
+      price: Number(ema50),
+      color: '#7c3aed',
+      lineWidth: 2,
+      lineStyle: 0,
+      axisLabelVisible: true,
+      title: 'EMA50 รายวัน',
+    });
   }
 
   document.querySelectorAll('.tf-btn').forEach((btn) => {
@@ -352,9 +453,11 @@
     $('kpiTotal').textContent = `฿${fmtNum(a.totalEquityThb, 0)}`;
     $('kpiRiskBadge').textContent = `1R = ฿${fmtNum(a.oneRThb, 0)}`;
 
+    applyVenue(a);
+
     const uPnl = Number(a.botUnrealizedPnlThb);
     const uEl = $('kpiUnrealized');
-    uEl.textContent = `วิ่ง: ${uPnl >= 0 ? '+' : ''}฿${fmtNum(uPnl)}`;
+    uEl.textContent = `ยังไม่ปิด: ${uPnl >= 0 ? '+' : ''}฿${fmtNum(uPnl)}`;
     uEl.className = `pill mono ${uPnl > 0 ? 'pill-good' : uPnl < 0 ? 'pill-bad' : ''}`;
 
     $('kpiSkimPct').textContent = a.skimTriggerPct;
@@ -367,10 +470,13 @@
 
     $('botMasterSwitch').checked = a.botEnabled && !a.circuitBreakerTripped;
     $('cbBanner').hidden = !a.circuitBreakerTripped;
-    if (a.circuitBreakerReason) $('cbReason').textContent = a.circuitBreakerReason;
+    // CB has many triggers (drawdown, Kill Switch, reconcile drift, orphan fill, SL failure): show only the stored cause.
+    $('cbReason').textContent = a.circuitBreakerReason
+      ? `สาเหตุ: ${a.circuitBreakerReason}`
+      : 'ไม่ได้บันทึกสาเหตุ — ตรวจพอร์ตและ Binance ก่อนปลดล็อก';
 
     if ($('heroTfBadge')) {
-      $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. (Experimental)' : '🛡️ 4 ชม. นิ่ง';
+      $('heroTfBadge').textContent = a.strategyTimeframe === '1h' ? '⚡ 1 ชม. (Experimental)' : '🛡️ 4 ชม.';
       $('heroTfBadge').className = `pill mono ${a.strategyTimeframe === '1h' ? 'pill-amber' : ''}`;
     }
     if ($('heroSkimBadge')) {
@@ -385,6 +491,25 @@
     renderOpenPositions(data.openPositions || []);
   }
 
+  function emptyPositionsText() {
+    const st = lastBotStatus?.turtle?.state;
+    if (st === 'WAITING_D1_DATA') return 'ยังไม่มีไม้ — รอข้อมูลกราฟรายวันให้ครบก่อน (ระหว่างนี้ไม่เข้าไม้)';
+    if (st === 'IDLE_SPOT_BEAR') return 'ยังไม่มีไม้ — บอทพักรอขาขึ้นตามแผน (Spot ซื้อได้อย่างเดียว ตลาดใหญ่ยังขาลง)';
+    if (st === 'PAUSED') return 'ยังไม่มีไม้ — บอทพักอยู่ จะไม่เปิดไม้ใหม่';
+    if (st === 'CIRCUIT_BREAKER') return 'ยังไม่มีไม้ — บอทหยุดฉุกเฉินอยู่';
+    return 'ยังไม่มีไม้ที่เปิดอยู่ — บอทรอแท่งปิดทะลุกรอบตามแผน';
+  }
+
+  // SL status comes from the last exchange_orders record (not a live query) — say so.
+  const SL_STATUS_TEXT = {
+    CONFIRMED: ['✅ มีคำสั่งบน Binance (ตามบันทึกล่าสุด)', 'pos'],
+    MISSING: ['⚠️ ไม่พบคำสั่ง SL ในบันทึก — เปิด Binance ตรวจ', 'neg'],
+    UNKNOWN: ['⚠️ ตรวจสถานะไม่ได้ตอนนี้', 'neg'],
+    NOT_APPLICABLE: ['ระบบจำลองเฝ้า SL ให้ (Paper)', ''],
+    // Paper position while connected to Binance: the tick loop skips other-venue positions.
+    UNWATCHED: ['⚠️ ไม่มีระบบเฝ้า SL (ไม้ Paper แต่ตอนนี้เชื่อม Binance) — สลับกลับโหมด Paper เพื่อดูแลไม้นี้', 'neg'],
+  };
+
   function renderOpenPositions(list) {
     $('openPosBadge').textContent = `${list.length} ไม้`;
     const card = $('openPositionsCard');
@@ -392,10 +517,11 @@
 
     const box = $('openPositionsList');
     if (!list.length) {
-      box.innerHTML = '<div class="empty-state">ยังไม่มีไม้ที่เปิดอยู่ — บอทกำลังรอปิดแท่งทะลุกรอบตามแผนครับ</div>';
+      box.innerHTML = `<div class="empty-state">${escHtml(emptyPositionsText())}</div>`;
       return;
     }
 
+    const botEquity = Number(accountState?.account?.botEquityThb);
     box.innerHTML = list.map((p) => {
       const uR = Number(p.unrealizedR);
       const uThb = Number(p.unrealizedPnlThb);
@@ -403,23 +529,37 @@
       const sideTh = p.side === 'LONG' ? 'ซื้อ (LONG)' : 'ขาย (SHORT)';
       const typeBadge = p.isSimulated
         ? '<span class="pill pill-amber">🧪 SIM</span>'
-        : '<span class="pill pill-blue">● Demo จริง</span>';
-      const lockBadge = p.trailLocked ? '<span class="pill pill-good">🔒 ล็อกกำไร</span>' : '';
+        : `<span class="pill ${p.venue === 'BINANCE_LIVE' ? 'pill-bad' : 'pill-blue'}">● ไม้บอท · ${escHtml(p.venueLabelTh || p.venue)}</span>`;
+      const lockBadge = p.trailLocked ? '<span class="pill pill-good">🔒 SL พ้นทุน</span>' : '';
+      const closing = p.status !== 'OPEN';
+      const closingChip = closing ? '<span class="pill chip-closing">⏳ กำลังปิด — ห้ามกดซ้ำ</span>' : '';
       const safeId = escHtml(p.id);
       const actions = p.isSimulated
         ? `<button class="btn btn-good btn-xs" data-action="sim" data-id="${safeId}" data-outcome="TRAILING_EXIT">ปิด +2.5R</button>
            <button class="btn btn-danger-outline btn-xs" data-action="sim" data-id="${safeId}" data-outcome="STOP_LOSS">ชน SL (-1R)</button>`
-        : `<button class="btn btn-outline btn-xs" data-action="close" data-id="${safeId}">ปิดไม้ด้วยมือ</button>`;
+        : `<button class="btn btn-outline btn-xs" data-action="close" data-id="${safeId}" ${closing ? 'disabled' : ''}>ปิดไม้ด้วยมือ</button>`;
+
+      const notionalThb = Number(p.notionalThb);
+      const pctOfBot = !p.isSimulated && botEquity > 0 && Number.isFinite(notionalThb)
+        ? ` (${((notionalThb / botEquity) * 100).toFixed(0)}% ของพอร์ตบอท)`
+        : '';
+      // Missing status (older API) is "unknown", never "Paper is watching it".
+      const [slText, slCls] = p.isSimulated
+        ? ['ไม้ฝึก (ไม่มีคำสั่งจริง)', '']
+        : SL_STATUS_TEXT[p.slOnExchange] || ['ไม่ทราบ', 'neg'];
 
       return `<div class="pos-item">
         <div class="pos-top">
-          <div class="pos-title">${typeBadge}<span class="${p.side === 'LONG' ? 'pos' : 'neg'}">${sideTh}</span>${lockBadge}</div>
+          <div class="pos-title">${typeBadge}<span class="${p.side === 'LONG' ? 'pos' : 'neg'}">${sideTh}</span>${lockBadge}${closingChip}</div>
           <div class="pos-pnl mono ${cls}">${uThb >= 0 ? '+' : ''}฿${fmtNum(uThb)} (${uR >= 0 ? '+' : ''}${uR.toFixed(2)}R)</div>
         </div>
         <div class="pos-meta mono">
           <div>ราคาเข้า<b>$${fmtNum(p.entryPrice)}</b></div>
-          <div>SL → Trailing<b>$${fmtNum(p.stopLoss)}</b></div>
-          <div>เสี่ยง (1R)<b>฿${fmtNum(p.initialRiskThb)}</b></div>
+          <div>ขนาด<b>${Number(p.quantity).toFixed(5)} BTC</b></div>
+          <div>ใช้เงิน ≈<b>฿${fmtNum(notionalThb, 0)}${pctOfBot}</b></div>
+          <div>จุดตัดขาดทุน (เลื่อนตามกำไร)<b>$${fmtNum(p.stopLoss)}</b></div>
+          <div>SL บน Binance<b class="${slCls}">${escHtml(slText)}</b></div>
+          <div>ถ้าโดน SL เสียราว (1R)<b>฿${fmtNum(p.initialRiskThb)}</b></div>
         </div>
         <div class="pos-actions">${actions}</div>
       </div>`;
@@ -431,11 +571,12 @@
     const uThb = pos ? Number(pos.unrealizedPnlThb) : 0;
     const uR = pos ? Number(pos.unrealizedR) : 0;
     const summary = pos
-      ? `ไม้ ${pos.side} BTC @ $${fmtNum(pos.entryPrice)}\nผลลัพธ์ตอนนี้: ${uThb >= 0 ? '+' : ''}฿${fmtNum(uThb)} (${uR >= 0 ? '+' : ''}${uR.toFixed(2)}R)`
+      ? `ไม้ ${pos.side} BTC @ $${fmtNum(pos.entryPrice)} · โหมด ${pos.venueLabelTh || pos.venue}\nผลลัพธ์ตอนนี้: ${uThb >= 0 ? '+' : ''}฿${fmtNum(uThb)} (${uR >= 0 ? '+' : ''}${uR.toFixed(2)}R)`
       : 'ต้องการปิดไม้นี้ด้วยราคาตลาดตอนนี้?';
+    const realMoney = pos?.venue === 'BINANCE_LIVE';
 
     const ok = await confirmAction({
-      title: 'ยืนยันปิดไม้ Demo จริงด้วยมือ?',
+      title: realMoney ? '💰 ยืนยันขายปิดไม้เงินจริงด้วยมือ?' : 'ยืนยันปิดไม้บอทด้วยมือ?',
       desc: summary,
       warn: '⚠️ สูตรนี้กำไรหลักมาจากไม่กี่ไม้ใหญ่ การปิดไม้กลางเทรนด์อาจทำให้พลาดกำไรก้อนโต',
       tone: 'danger',
@@ -445,8 +586,9 @@
     if (!ok) return;
 
     try {
-      await api(`/api/trading/positions/${id}/close`, { method: 'POST' });
-      showToast('ปิดไม้เรียบร้อยแล้ว');
+      const closed = await api(`/api/trading/positions/${id}/close`, { method: 'POST' });
+      // Server returns null when the position is not OPEN any more (e.g. already CLOSING).
+      showToast(closed?.status === 'CLOSED' ? 'ปิดไม้เรียบร้อยแล้ว' : '⏳ ไม้นี้ไม่ได้อยู่สถานะเปิดแล้ว (อาจกำลังปิดอยู่) — ไม่ได้สั่งซ้ำ');
       await refreshAll();
     } catch (e) { showToast(e.message); }
   };
@@ -475,21 +617,24 @@
   // ---------- Bot Status ----------
   async function loadBotStatus() {
     const s = await api('/api/trading/bot/status');
+    lastBotStatus = s;
     nextH4CloseIso = s.turtle.nextH4CloseAt;
     updateCountdown();
+    const idle = s.turtle.state === 'IDLE_SPOT_BEAR';
+    const canShort = s.canShort !== false;
 
     $('plainStatusText').textContent = s.plainStatusTh || 'กำลังเชื่อมต่อ...';
     const banner = $('statusBanner');
     banner.className = 'card hero-card ' + (
       s.turtle.state === 'CIRCUIT_BREAKER' ? 'danger'
-        : s.turtle.state === 'PAUSED' ? 'paused'
+        : s.turtle.state === 'PAUSED' || s.turtle.state === 'WAITING_D1_DATA' || idle ? 'paused'
         : s.turtle.state === 'IN_POSITION' ? 'inpos'
         : 'watching'
     );
 
     const macroLabel =
-      s.macro.regime === 'BULL' ? 'ขาขึ้น (เน้นซื้อ)'
-        : s.macro.regime === 'BEAR' ? 'ขาลง (เน้นขาย)'
+      s.macro.regime === 'BULL' ? 'ขาขึ้น (หาจุดซื้อ)'
+        : s.macro.regime === 'BEAR' ? (canShort ? 'ขาลง (หาจุดขาย SHORT)' : 'ขาลง (Spot: งดซื้อ)')
         : 'กำลังโหลด';
     const mh = $('macroHeaderBadge');
     mh.textContent = `เทรนด์ใหญ่: ${macroLabel}`;
@@ -497,6 +642,8 @@
 
     const stMap = {
       WATCHING: ['กำลังเฝ้าตลาด', 'pill-good'],
+      WAITING_D1_DATA: ['รอข้อมูลรายวัน', 'pill-amber'],
+      IDLE_SPOT_BEAR: ['พักรอขาขึ้น', 'pill-amber'],
       IN_POSITION: ['กำลังถือไม้', 'pill-blue'],
       PAUSED: ['พักชั่วคราว', 'pill-amber'],
       CIRCUIT_BREAKER: ['หยุดฉุกเฉิน', 'pill-bad'],
@@ -509,13 +656,29 @@
     $('d1Ema50').textContent = s.macro.ema50
       ? `$${fmtNum(s.macro.ema50)} (${s.macro.regime === 'BULL' ? 'ขาขึ้น' : 'ขาลง'})`
       : '—';
+    syncEma50Line(s.macro.ema50);
+
+    // Spot is LONG only: hide every SHORT-only control (reviews#38)
+    $('radarShortBox').hidden = !canShort;
+    $('simShortBtn').hidden = !canShort;
 
     const distL = s.turtle.distToLongPct;
     const distS = s.turtle.distToShortPct;
     $('hi20').textContent = s.turtle.donchianHigh20 ? `$${fmtNum(s.turtle.donchianHigh20)}` : '—';
     $('lo20').textContent = s.turtle.donchianLow20 ? `$${fmtNum(s.turtle.donchianLow20)}` : '—';
 
-    if ($('distLongPill')) {
+    if ($('distLongPill') && s.turtle.state === 'WAITING_D1_DATA') {
+      $('distLongPill').textContent = 'รอข้อมูล D1';
+      $('distLongPill').className = 'pill pill-amber mono';
+    } else if ($('distLongPill') && idle) {
+      // A break above High 20 is still blocked while D1 is BEAR: show what actually unlocks entries.
+      const dE = Number(s.turtle.distToEma50Pct);
+      $('distLongPill').textContent = Number.isFinite(dE) && dE > 0
+        ? `รอ D1 > EMA50 (+${dE.toFixed(1)}%)`
+        : 'รอ D1 ปิดเหนือ EMA50';
+      $('distLongPill').className = 'pill pill-amber mono';
+    } else if ($('distLongPill')) {
+      $('distLongPill').className = 'pill pill-good mono';
       if (distL === null || distL === undefined) {
         $('distLongPill').textContent = '—';
       } else {
@@ -543,6 +706,10 @@
       ? `แท่งก่อนหน้ามีสัญญาณ ${s.turtle.signal} แต่เพิ่งเปิด/สลับโหมดจึงไม่ไล่ราคา รอตรวจแท่งใหม่รอบถัดไป`
       : (s.turtle.reasonTh || '');
 
+    if (!(accountState?.openPositions || []).length) {
+      $('openPositionsList').innerHTML = `<div class="empty-state">${escHtml(emptyPositionsText())}</div>`;
+    }
+
     $('botLogs').innerHTML = (s.logs || []).map((l) => `
       <li>
         <div class="log-meta"><span>${escHtml(l.rule)}</span><span>${escHtml(fmtTime(l.at))}</span></div>
@@ -550,22 +717,45 @@
       </li>`).join('') || '<li class="hint">ยังไม่มีบันทึก</li>';
   }
 
+  // Average R per trade with its 95% range: the honest headline for small samples (reviews#56/reviews#75).
+  const fmtR = (x) => `${Number(x) >= 0 ? '+' : ''}${Number(x).toFixed(2)}R`;
+  function renderExpectancyCi(valEl, subEl, ci) {
+    if (!valEl || !subEl) return;
+    if (!ci || ci.meanR === null || ci.meanR === undefined) {
+      valEl.textContent = '—';
+      valEl.className = 'kpi-val mono kpi-muted';
+      subEl.textContent = 'ต้องมีอย่างน้อย 2 ไม้';
+      return;
+    }
+    const small = ci.n < 30;
+    valEl.textContent = fmtR(ci.meanR);
+    valEl.className = `kpi-val mono ${small ? 'kpi-muted' : ci.includesZero ? 'amber' : ci.meanR > 0 ? 'pos' : 'neg'}`;
+    const range = ci.ci95LowR !== null
+      ? `ช่วง ${fmtR(ci.ci95LowR)} ถึง ${fmtR(ci.ci95HighR)} · ${ci.includesZero ? 'คร่อม 0 = ยังบอกไม่ได้ว่ากำไร' : 'ไม่คร่อม 0'}`
+      : 'ยังคำนวณช่วงไม่ได้';
+    subEl.textContent = `${range}${small ? ` · มีแค่ ${ci.n} ไม้ (น้อยกว่า 30)` : ''}`;
+  }
+
   // ---------- Journal ----------
   async function loadJournal(mode = currentJournalMode) {
     currentJournalMode = mode;
     const j = await api(`/api/trading/journal?mode=${mode}`);
     const fp = j.forwardTestProgress;
+    lastLiveClosedTrades = fp.liveClosedTrades;
     $('navTradeCount').textContent = String(fp.liveClosedTrades);
     const fwdDaysText = `${fp.daysRunning} วัน (${fp.liveClosedTrades} / 50 ไม้เป้าหมาย)`;
     $('demoProgressText').textContent =
-      `เริ่ม ${fmtTime(fp.startedAt)} · เดินระบบแล้ว ${fp.daysRunning} วัน · ปิดไม้ Demo จริง ${fp.liveClosedTrades} ไม้`;
+      `เริ่ม ${fmtTime(fp.startedAt)} · เดินระบบแล้ว ${fp.daysRunning} วัน · ปิดไม้บอทในโหมดนี้แล้ว ${fp.liveClosedTrades} ไม้`;
+    // The N / 50 counter is per active venue (server-side count), so label it with the server's venue.
+    if (fp.venueLabelTh) $('journalVenueLabel').textContent = fp.venueLabelTh;
     $('demoDaysLabel').textContent = fwdDaysText;
     $('demoBar').style.width = `${Math.min(100, (fp.liveClosedTrades / 50) * 100)}%`;
 
+    // No frequency/duration promise: an idle Spot+BEAR period can last months (reviews#38).
     $('demoAdvice').textContent =
       fp.liveClosedTrades < 50
-        ? '💡 ที่ความถี่ ~3.6 ไม้/เดือน ต้องเก็บตัวอย่าง ≥ 50–100 ไม้ (~1–2 ปี) ตามเกณฑ์ FORWARD_TEST.md จึงจะประเมินจริงได้'
-        : '✅ ครบ ≥ 50 ไม้ตามเกณฑ์ pre-registered แล้ว! พร้อมตรวจเทียบกับเกณฑ์ใน FORWARD_TEST.md';
+        ? '💡 ต้องเก็บให้ครบอย่างน้อย 50 ไม้ก่อนตัดสินสูตร (FORWARD_TEST.md) · ช่วงตลาดขาลงบอท Spot จะไม่เปิดไม้ อาจรอนานหลายเดือน'
+        : '✅ ครบ 50 ไม้ตามเกณฑ์ที่ตั้งไว้ล่วงหน้าแล้ว — ตรวจเทียบเกณฑ์ใน FORWARD_TEST.md';
 
     const la = j.ledgerAudit;
     const badge = $('ledgerAuditBadge');
@@ -581,24 +771,24 @@
     $('jPf').textContent = bq.profitFactor !== null ? String(bq.profitFactor) : '—';
     $('jDd').textContent = `${bq.maxDrawdownR}R`;
 
+    renderExpectancyCi($('jExpR'), $('jExpCi'), j.botExpectancyCi);
+
     const sq = j.shadowQuant;
     $('jShadowR').textContent = `${sq.totalR >= 0 ? '+' : ''}${sq.totalR}R`;
     $('jShadowSub').textContent = `${sq.totalTrades} ไม้ · ${sq.winRatePct}%`;
 
-    const reasonTh = {
-      MANUAL: 'ปิดมือ', STOP_LOSS: 'ชน SL', TRAILING_EXIT: 'Trailing',
-      TAKE_PROFIT: 'TP', TIME_EXIT: 'หมดเวลา', CIRCUIT_BREAKER: 'Circuit Breaker',
-    };
-
     $('closedPositionsBody').innerHTML = (j.closedPositions || []).map((p) => {
       const r = Number(p.rMultiple || 0);
       const cls = r >= 0 ? 'pos' : 'neg';
+      const typeBadge = p.isSimulated
+        ? '<span class="pill pill-amber">SIM</span>'
+        : `<span class="pill ${p.venue === 'BINANCE_LIVE' ? 'pill-bad' : 'pill-blue'}">ไม้บอท · ${escHtml(p.venueLabelTh || p.venue || '—')}</span>`;
       return `<tr>
         <td data-label="เวลาปิด" class="mono">${escHtml(fmtTime(p.closedAt))}</td>
-        <td data-label="ประเภท">${p.isSimulated ? '<span class="pill pill-amber">SIM</span>' : '<span class="pill pill-blue">Demo</span>'}</td>
+        <td data-label="ประเภท">${typeBadge}</td>
         <td data-label="ฝั่ง">${escHtml(p.side)}</td>
         <td data-label="เข้า → ออก" class="mono">$${fmtNum(p.entryPrice)} → $${fmtNum(p.exitPrice)}</td>
-        <td data-label="เหตุผล">${escHtml(reasonTh[p.closeReason] || p.closeReason || '—')}</td>
+        <td data-label="เหตุผล">${escHtml(p.closeReasonTh || p.closeReason || '—')}</td>
         <td data-label="สุทธิ" class="mono ${cls}">${Number(p.realizedPnlThb) >= 0 ? '+' : ''}฿${fmtNum(p.realizedPnlThb)}</td>
         <td data-label="R" class="mono ${cls}"><strong>${r >= 0 ? '+' : ''}${r.toFixed(2)}R</strong></td>
       </tr>`;
@@ -634,26 +824,45 @@
     try {
       const r = await api(`/api/trading/replay?days=${days}`, { method: 'POST' });
       const mc = r.regimeTimingNull || r.shadowMonteCarlo;
+      const dirMc = r.shadowMonteCarlo;
       const w = r.walletSummary;
       const top5Excl = r.botQuant.totalRWithoutTop5 ?? r.botQuant.totalR;
       const mtmDd = r.botQuant.mtmMaxDrawdownR ?? r.botQuant.maxDrawdownR;
+      const ci = r.expectancyCi;
+      const small = r.totalTrades < 30;
+      // The coin-flip direction null shorts on SPOT, which the bot can never do: hide it there (reviews#75).
+      const showDir = r.costModel !== 'BINANCE_SPOT' && dirMc && dirMc !== mc;
+      const runs = (n) => (Number(n) > 0 ? `${Number(n).toLocaleString('en-US')} รอบ` : '—');
 
       const verdictBox = $('replayVerdict');
       verdictBox.hidden = false;
+      const ciText = ci && ci.ci95LowR !== null
+        ? `เฉลี่ย ${fmtR(ci.meanR)}/ไม้ (ช่วง 95%: ${fmtR(ci.ci95LowR)} ถึง ${fmtR(ci.ci95HighR)})`
+        : 'ไม้น้อยเกินกว่าจะคำนวณช่วงค่าเฉลี่ย';
       const vText =
-        `ผลย้อนหลัง ${r.days} วัน (in-sample, โหมด ${r.timeframe.toUpperCase()} · ${r.totalTrades} ไม้): ` +
-        `ได้ ${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R (ไม่รวม Top-5 เหลือ ${top5Excl >= 0 ? '+' : ''}${top5Excl}R) · ` +
-        `Regime-Timing Null p=${mc.pValue} (กลาง ${mc.randomMedianR}R, P95 ${mc.randomP95R}R) → ` +
-        `${mc.pValue < 0.05 ? 'ค่าดิบ < 0.05 (ยังต้องตรวจหลังหัก multiple-testing)' : 'NOISE (ยังไม่ต่างจากเข้าแบบสุ่มในเทรนด์เดียวกัน)'}`;
-      verdictBox.innerHTML = `<strong>ผลทดสอบ (In-Sample):</strong> ${escHtml(vText)}`;
+        `ย้อนหลัง ${r.days} วัน (in-sample · ${r.timeframe.toUpperCase()} · ${r.totalTrades} ไม้): ` +
+        `รวม ${fmtR(r.botQuant.totalR)} · ${ciText} · ` +
+        (small
+          ? `มีแค่ ${r.totalTrades} ไม้ — น้อยเกินกว่าจะสรุปว่าสูตรดีหรือแย่ ใช้ดูว่าบอททำงานตามกฎเท่านั้น`
+          : ci?.includesZero
+            ? 'ช่วงคร่อม 0 = ยังบอกไม่ได้ว่าสูตรมีกำไร'
+            : 'ช่วงไม่คร่อม 0 แต่เป็นผลในอดีตชุดเดียว ไม่ใช่การรับประกัน');
+      verdictBox.innerHTML = `<strong>สรุปผลย้อนหลัง:</strong> ${escHtml(vText)}`;
 
       $('replaySummary').innerHTML = `
-        <div class="kpi-box"><span class="kpi-label">กำไรบอท (${r.totalTrades} ไม้)</span><strong class="kpi-val mono ${r.botQuant.totalR >= 0 ? 'pos' : 'neg'}">${r.botQuant.totalR >= 0 ? '+' : ''}${r.botQuant.totalR}R</strong><span class="kpi-sub">ตัด Top-5 เหลือ ${top5Excl >= 0 ? '+' : ''}${top5Excl}R · WR ${r.botQuant.winRatePct}%</span></div>
-        <div class="kpi-box"><span class="kpi-label">Timing Null p (2,000 รอบ)</span><strong class="kpi-val mono ${mc.pValue < 0.05 ? 'pos' : 'amber'}">${mc.pValue}</strong><span class="kpi-sub">กลาง ${mc.randomMedianR}R (ทิศสุ่ม p=${r.shadowMonteCarlo?.pValue ?? '—'})</span></div>
+        <div class="kpi-box"><span class="kpi-label">เฉลี่ยต่อไม้ (ช่วง 95%)</span><strong id="rExpR" class="kpi-val mono">—</strong><span id="rExpCi" class="kpi-sub"></span></div>
+        <div class="kpi-box"><span class="kpi-label">กำไรบอทรวม (${r.totalTrades} ไม้)</span><strong class="kpi-val mono ${r.botQuant.totalR >= 0 ? 'pos' : 'neg'}">${fmtR(r.botQuant.totalR)}</strong><span class="kpi-sub ${small ? 'kpi-muted' : ''}">ตัด 5 ไม้กำไรสูงสุด เหลือ ${fmtR(top5Excl)} · ชนะ ${r.botQuant.winRatePct}%</span></div>
+        <div class="kpi-box"><span class="kpi-label">ดีกว่าเข้าสุ่มไหม? p (${runs(mc.samples)})</span><strong class="kpi-val mono ${small ? 'kpi-muted' : mc.pValue < 0.05 ? 'pos' : 'amber'}">${mc.pValue}</strong><span class="kpi-sub">${small ? `ไม้ไม่ถึง 30 — ค่านี้ยังใช้ตัดสินไม่ได้` : 'ยิ่งต่ำยิ่งต่างจากสุ่ม (ไม่ใช่โอกาสกำไร)'}${showDir ? ` · ทิศสุ่ม p=${dirMc.pValue} (${runs(dirMc.samples)})` : ''}</span></div>
         <div class="kpi-box"><span class="kpi-label">เงินรวมตอนจบ</span><strong class="kpi-val mono">฿${fmtNum(w.finalTotalThb, 0)}</strong><span class="kpi-sub">${w.netReturnPct >= 0 ? '+' : ''}${w.netReturnPct}%</span></div>
         <div class="kpi-box"><span class="kpi-label">ตัดเก็บเข้าเซฟ</span><strong class="kpi-val mono pos">฿${fmtNum(w.totalSkimmedToVaultThb, 0)}</strong><span class="kpi-sub">${w.skimCount} ครั้ง</span></div>
         <div class="kpi-box"><span class="kpi-label">MTM MaxDD (R)</span><strong class="kpi-val mono">${mtmDd}R</strong><span class="kpi-sub">Bot DD ${w.maxBotDrawdownPct}% · BTC ${r.buyAndHoldPct >= 0 ? '+' : ''}${r.buyAndHoldPct}%</span></div>
       `;
+
+      renderExpectancyCi($('rExpR'), $('rExpCi'), ci);
+
+      const limits = r.fillModel?.knownLimitationsTh || [];
+      $('replayLimits').innerHTML = limits.map((t) => `<li>${escHtml(t)}</li>`).join('');
+      $('replayLimitsBox').hidden = !limits.length;
 
       $('replayMeta').textContent =
         `${fmtTime(r.periodStart)} → ${fmtTime(r.periodEnd)} (${r.barsEvaluated} แท่ง ${r.timeframe.toUpperCase()}) · ค่าธรรมเนียม ${r.roundTripCostPct}%`;
@@ -667,6 +876,8 @@
       if (window.LightweightCharts && r.equityCurve?.length) {
         const p = chartPalette();
         replayChart = LightweightCharts.createChart(box, {
+          ...BKK_CHART_OPTIONS,
+          timeScale: { tickMarkFormatter: chartTickFormatter },
           layout: { background: { color: p.bg }, textColor: p.text },
           grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
           width: box.clientWidth, height: 250,
@@ -739,7 +950,7 @@
     await withButtonLock($('simLongBtn'), async () => {
       try {
         await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'LONG' }) });
-        showToast('เปิดไม้ SIM LONG แล้ว (ไม่หักเงิน Demo)');
+        showToast('เปิดไม้ฝึก SIM LONG แล้ว (ไม่ใช้เงิน ไม่ส่งออเดอร์)');
         await refreshAll();
       } catch (e) { showToast(e.message); }
     });
@@ -749,7 +960,7 @@
     await withButtonLock($('simShortBtn'), async () => {
       try {
         await api('/api/trading/bot/simulate-signal', { method: 'POST', body: JSON.stringify({ rule: 'TURTLE_H4', side: 'SHORT' }) });
-        showToast('เปิดไม้ SIM SHORT แล้ว (ไม่หักเงิน Demo)');
+        showToast('เปิดไม้ฝึก SIM SHORT แล้ว (ไม่ใช้เงิน ไม่ส่งออเดอร์)');
         await refreshAll();
       } catch (e) { showToast(e.message); }
     });
@@ -795,8 +1006,8 @@
     const amt = String($('depositAmt').value);
     const split = $('depositSplit').checked;
     const ok = await confirmAction({
-      title: 'ยืนยันเติมเงินจำลองเพิ่ม?',
-      desc: `ยอดฝากเพิ่ม: ฿${fmtNum(amt, 2)}\n${split ? 'แบ่งครึ่ง 50/50 เข้าตู้เซฟและพอร์ตบอท' : 'เข้าตู้เซฟ 100% (Safe Vault)'}`,
+      title: 'ยืนยันเพิ่มยอดในสมุดบัญชีบอท?',
+      desc: `ยอดเพิ่ม: ฿${fmtNum(amt, 2)}\n${split ? 'แบ่งครึ่ง 50/50 เข้าตู้เซฟและพอร์ตบอท' : 'เข้าตู้เซฟ 100% (Safe Vault)'}\nเป็นตัวเลขในสมุดบัญชีเท่านั้น ไม่ได้โอนเงินเข้า Binance`,
       tone: 'info',
       confirmText: 'ยืนยันเติมเงิน',
     });
@@ -808,7 +1019,7 @@
           method: 'POST',
           body: JSON.stringify({ amountThb: amt, splitHalfToBot: split }),
         });
-        showToast('เติมเงินจำลองเพิ่มเรียบร้อย');
+        showToast('เพิ่มยอดในสมุดบัญชีบอทแล้ว (ไม่ได้โอนเงินจริง)');
         await refreshAll();
       } catch (e) { showToast(e.message); }
     });
@@ -819,7 +1030,7 @@
     const v = String($('resetVault').value);
     const b = String($('resetBot').value);
     const ok = await confirmAction({
-      title: 'ยืนยันรีเซ็ตบัญชี Demo ทั้งหมด?',
+      title: 'ยืนยันรีเซ็ตบัญชี Paper ทั้งหมด?',
       desc: `เริ่มนับวันที่ 1 ใหม่ด้วยยอด:\n• ตู้เซฟ (Safe Vault): ฿${fmtNum(v, 0)}\n• พอร์ตบอท (Bot Wallet): ฿${fmtNum(b, 0)}`,
       warn: '⚠️ ประวัติไม้ที่ปิดแล้วและไม้ที่เปิดอยู่ทั้งหมดจะถูกล้างและเริ่มนับวันใหม่ทันที',
       tone: 'danger',
@@ -848,15 +1059,50 @@
     const riskPct = Number($('cfgRiskPct').value);
     const skimPct = Number($('cfgSkimPct').value);
     const maxDd = Number($('cfgMaxDd').value);
+    const turtleOn = $('cfgTurtle').checked;
+    const macroOn = $('cfgMacro').checked;
 
-    const is1h = stf === '1h';
+    // List only what actually changes; 🔒 fields are frozen by FORWARD_TEST.md (reviews#73).
+    const cur = accountState?.account || {};
+    const onOff = (v) => (v ? 'เปิด' : 'ปิด');
+    const tfTh = (v) => (v === '1h' ? '⚡ 1 ชม.' : '🛡️ 4 ชม.');
+    const mktTh = (v) => (v === 'BINANCE_SPOT' ? 'Spot (ซื้ออย่างเดียว)' : 'Futures (2 ทาง)');
+    const changes = [
+      { frozen: true, label: 'สูตร Turtle', from: cur.turtleEnabled, to: turtleOn, fmt: onOff },
+      { frozen: true, label: 'กรองเทรนด์ใหญ่ D1', from: cur.macroGuardEnabled, to: macroOn, fmt: onOff },
+      { frozen: true, label: 'รอบเทรด', from: cur.strategyTimeframe || '4h', to: stf, fmt: tfTh },
+      { frozen: true, label: 'ตลาด', from: cur.costModel, to: costModel, fmt: mktTh },
+      { frozen: true, label: 'เสี่ยง/ไม้', from: Number(cur.riskPerTradePct), to: riskPct, fmt: (v) => `${v}%` },
+      { frozen: false, label: 'แบ่งกำไร', from: cur.skimMode, to: skimMode, fmt: (v) => SKIM_LABELS[v] || v },
+      { frozen: false, label: 'ตัดกำไรเข้าเซฟ', from: Number(cur.skimTriggerPct), to: skimPct, fmt: (v) => `${v}%` },
+      { frozen: false, label: 'เบรก DD', from: Number(cur.maxDrawdownPct), to: maxDd, fmt: (v) => `${v}%` },
+    ].filter((c) => c.from !== c.to);
+    const frozenChanged = changes.some((c) => c.frozen);
+    const is1h = stf === '1h' && (cur.strategyTimeframe || '4h') !== '1h';
+
+    const warns = [];
+    if (frozenChanged) {
+      if (lastLiveClosedTrades === null) {
+        try {
+          const j = await api('/api/trading/journal?mode=live');
+          lastLiveClosedTrades = j.forwardTestProgress.liveClosedTrades;
+        } catch { /* count stays unknown; the warning still shows */ }
+      }
+      const soFar = lastLiveClosedTrades === null ? 'ทั้งหมด' : `${lastLiveClosedTrades} ไม้`;
+      // updateBotConfig resets nothing (config versioning is reviews#47): do not promise an automatic reset.
+      warns.push(`⚠️ การเปลี่ยนค่า 🔒 = เปลี่ยนสูตร ผล forward test ที่สะสมมา ${soFar} จะใช้เทียบไม่ได้ (FORWARD_TEST.md ข้อ 4) · ระบบไม่รีเซ็ตตัวนับให้ ต้องเริ่มนับใหม่เอง`);
+    }
+    if (is1h) warns.push('⚠️ โหมด 1 ชม. เคยขาดทุนสะสมหนักในผลทดสอบย้อนหลัง ไม่แนะนำสำหรับเงินจริง');
+
     const ok = await confirmAction({
-      title: is1h ? 'คำเตือน: คุณกำลังเลือกโหมด ⚡ 1 ชม.' : 'ยืนยันบันทึกการตั้งค่าบอท?',
-      desc: `• รอบเทรด: ${is1h ? '1 ชม. เร็ว' : '4 ชม. นิ่ง'}\n• แบ่งกำไร: ${SKIM_LABELS[skimMode] || skimMode}\n• ตลาด: ${costModel === 'BINANCE_SPOT' ? 'Binance Spot (ซื้อขึ้นอย่างเดียว)' : 'Binance Futures (2 ทาง)'}\n• เสี่ยง/ไม้ ${riskPct}% · ตัดกำไร ${skimPct}% · เบรก ${maxDd}%`,
-      warn: is1h ? '⚠️ ผลเทสต์ 3 ปี โหมด 1 ชม. เคยยุบสูงสุด 53% และแพ้หนักในปีไซด์เวย์ ไม่แนะนำสำหรับเงินจริง' : '',
-      tone: is1h ? 'danger' : 'info',
-      confirmText: is1h ? 'เข้าใจความเสี่ยงและบันทึก' : 'บันทึกการตั้งค่า',
-      countdownSec: is1h ? 2 : 0,
+      title: frozenChanged ? 'คำเตือน: กำลังเปลี่ยนค่าที่ล็อกไว้ 🔒' : 'ยืนยันบันทึกการตั้งค่าบอท?',
+      desc: changes.length
+        ? changes.map((c) => `• ${c.frozen ? '🔒 ' : ''}${c.label}: ${c.fmt(c.from)} → ${c.fmt(c.to)}`).join('\n')
+        : 'ไม่มีค่าที่เปลี่ยน',
+      warn: warns.join('\n'),
+      tone: frozenChanged || is1h ? 'danger' : 'info',
+      confirmText: frozenChanged ? 'เข้าใจแล้ว บันทึก' : 'บันทึกการตั้งค่า',
+      countdownSec: frozenChanged ? 3 : is1h ? 2 : 0,
     });
     if (!ok) return;
 
@@ -865,8 +1111,8 @@
         await api('/api/trading/bot/config', {
           method: 'PATCH',
           body: JSON.stringify({
-            turtleEnabled: $('cfgTurtle').checked,
-            macroGuardEnabled: $('cfgMacro').checked,
+            turtleEnabled: turtleOn,
+            macroGuardEnabled: macroOn,
             strategyTimeframe: stf,
             skimMode,
             costModel,
@@ -944,8 +1190,11 @@
     }
 
     const st = statusRes.value;
-    const mode = st.mode || 'PAPER';
-    $('execModeBadge').textContent = `OMS: ${mode}`;
+    // Never default an unknown mode to PAPER: that would hide real-money risk.
+    const mode = st.mode || 'UNKNOWN';
+    const acct = accountState?.account;
+    const modeLabel = acct?.venueMode === mode && acct?.venueLabelTh ? acct.venueLabelTh : mode;
+    $('execModeBadge').textContent = `โหมด: ${modeLabel}`;
     $('execModeBadge').className = `pill mono ${
       mode === 'BINANCE_TESTNET' ? 'pill-good' : mode === 'BINANCE_LIVE' ? 'pill-bad' : ''
     }`;
@@ -1017,10 +1266,11 @@
 
   if ($('omsKillBtn')) {
     $('omsKillBtn').addEventListener('click', async () => {
+      // Matches the server: every open BTCUSDT order except SLs is cancelled, nothing is sold (reviews#55).
       const ok = await confirmAction({
-        title: 'ยืนยันเปิด Emergency Kill Switch?',
-        desc: 'ระบบจะปิดบอททันที (Circuit Breaker) และยกเลิกคำสั่ง Stop-Loss/Open Orders ที่ค้างอยู่บน Binance ทั้งหมด',
-        warn: 'ไม้ที่เปิดอยู่จะยังไม่ถูกขายทิ้งอัตโนมัติ (ยกเลิกเฉพาะออเดอร์ค้างและล็อกบอท)',
+        title: 'หยุดบอทฉุกเฉิน (Kill Switch)?',
+        desc: '• หยุดบอททันที ไม่เปิดไม้ใหม่ (ล็อก Circuit Breaker)\n• ยกเลิกคำสั่งค้างบน Binance ทั้งหมด ยกเว้น Stop-Loss\n• คำสั่ง Stop-Loss ของไม้ที่ถืออยู่ยังอยู่บน Binance',
+        warn: 'ไม่ได้ขาย BTC ทิ้ง ถ้าต้องการขายให้กด "ปิดไม้ด้วยมือ" ที่การ์ดไม้',
         tone: 'danger',
         confirmText: 'ยืนยัน Kill Switch',
         countdownSec: 3,
@@ -1032,7 +1282,11 @@
             method: 'POST',
             body: JSON.stringify({ reason: 'Emergency Kill Switch จากหน้า Dashboard', flatten: false }),
           });
-          showToast(`🛑 Kill Switch ทำงานแล้ว (ยกเลิก ${r.canceledOrders} ออเดอร์)`);
+          showToast(r.ok
+            ? `🛑 หยุดบอทแล้ว · ยกเลิกคำสั่งค้าง ${r.canceledOrders} รายการ (ยกเว้น Stop-Loss) · SL ยังอยู่`
+            : r.openOrdersError
+              ? '⚠️ หยุดบอทแล้ว แต่ดึงรายการคำสั่งค้างจาก Binance ไม่ได้ — ไม่รู้ว่ายกเลิกครบไหม เปิด Binance ตรวจทันที'
+              : `⚠️ Kill Switch ทำงานไม่ครบ (ยกเลิกไม่สำเร็จ ${r.cancelErrorCount ?? '?'} รายการ) — เปิด Binance ตรวจคำสั่งค้างทันที`);
           await refreshAll();
         } catch (e) { showToast(e.message); }
       });
@@ -1040,14 +1294,23 @@
   }
 
   // ---------- API Key Modal & Socket.IO ----------
+  let apiKeyReturnFocus = null;
   $('apiKeyBtn').addEventListener('click', () => {
-    $('apiKeyInput').value = getApiKey();
-    $('apiKeyModal').hidden = false;
+    apiKeyReturnFocus = $('apiKeyBtn');
+    openApiKeyModal();
   });
-  $('closeApiKeyBtn').addEventListener('click', () => { $('apiKeyModal').hidden = true; });
+  function closeApiKeyModal() {
+    $('apiKeyModal').hidden = true;
+    if (apiKeyReturnFocus) apiKeyReturnFocus.focus();
+    apiKeyReturnFocus = null;
+  }
+  $('closeApiKeyBtn').addEventListener('click', closeApiKeyModal);
+  $('apiKeyModal').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeApiKeyModal();
+  });
   $('saveApiKeyBtn').addEventListener('click', async () => {
     localStorage.setItem(API_KEY_STORAGE, $('apiKeyInput').value.trim());
-    $('apiKeyModal').hidden = true;
+    closeApiKeyModal();
     connectSocket();
     await refreshAll();
   });
@@ -1059,7 +1322,7 @@
     socket.on('btc:tick', (t) => renderTick(t));
     socket.on('position:closed', () => void refreshAll());
     socket.on('bot:activity', () => void loadBotStatus());
-    socket.on('auth:error', () => { $('apiKeyModal').hidden = false; });
+    socket.on('auth:error', () => { if ($('apiKeyModal').hidden) openApiKeyModal(); });
   }
 
   async function refreshAll() {
