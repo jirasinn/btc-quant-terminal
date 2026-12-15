@@ -6651,18 +6651,21 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       } as unknown as ExecutionAdapterService;
       const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
       fastPolls(trading);
-      jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const alertA = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
       const res: any = await trading.emergencyKillSwitch({ reason: 'kill labels a', flatten: true });
       expect(res.results).toEqual([expect.objectContaining({ positionId: posId, outcome: 'SL_RESTORED' })]);
       expect(res.slRestoredPositions).toEqual([posId]);
       expect(res.failedPositions).toEqual([]);
       expect(res.ok).toBe(false);
+      // Merge with main (#16 owner copy): the LINE title follows ok, so an SL_RESTORED-only flatten is still 'ไม่ครบ'
+      const killTitleA = String((alertA.mock.calls.find((c: any) => c[1]?.event === 'CIRCUIT_BREAKER' && /Kill Switch/.test(String(c[1]?.title))) as any)?.[1]?.title);
+      expect(killTitleA).toContain('ไม่ครบ');
       trading.onModuleDestroy();
 
       // (b) closePosition returns null: position went CLOSING meanwhile -> SKIPPED; already CLOSED -> ALREADY_CLOSED
       const prismaB = makeB5Prisma({ positions: [makeLivePosB5('pos-kill-b'), makeLivePosB5('pos-kill-c')] });
       const tradingB = new TradingService(prismaB as unknown as PrismaService, market, new EventEmitter2(), { ...execBase(), getOpenOrders: jest.fn(async () => []) } as unknown as ExecutionAdapterService);
-      jest.spyOn(tradingB as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const alertB = jest.spyOn(tradingB as any, 'dispatchAlert').mockResolvedValue({ ok: true });
       jest.spyOn(tradingB, 'closePosition').mockImplementation(async (id: string) => {
         const st = prismaB.__getState();
         const p = st.positions.find((x: any) => x.id === id);
@@ -6676,6 +6679,9 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       ]);
       expect(resB.slRestoredPositions).toEqual([]);
       expect(resB.ok).toBe(false);
+      const killB = (alertB.mock.calls.find((c: any) => /Kill Switch/.test(String(c[1]?.title))) as any)?.[1];
+      expect(String(killB?.title)).toContain('ไม่ครบ');
+      expect(Object.fromEntries((killB?.fields ?? []).map((x: any) => [x.name, x.value]))['ข้าม (ไม้ไม่ได้อยู่สถานะ OPEN แล้ว)']).toBe('pos-kill-b');
       tradingB.onModuleDestroy();
     });
   });
