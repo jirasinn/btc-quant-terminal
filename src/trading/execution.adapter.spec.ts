@@ -5575,4 +5575,55 @@ describe('Soak Day 3-4 fixes (filled SL reconcile & exchange_orders status sync)
     expect(new Decimal(prisma.__getState().exchangeOrders[0].bookedQty.toString()).toFixed(5)).toBe('0.00157');
     trading.onModuleDestroy();
   });
+
+  it.each([
+    ['CANCELED', 'CANCELED'],
+    ['EXPIRED', 'EXPIRED'],
+  ])(
+    'syncAndCancelPositionStopOrders: cancel recheck %s with no new fill syncs exchange_orders.status (reviews#35 nit)',
+    async (exchangeStatus, expectedRowStatus) => {
+      const prisma = makeSoakPrisma({
+        positions: [makePos('pos-soak-35')],
+        exchangeOrders: [
+          {
+            id: 'eo-sl-35',
+            positionId: 'pos-soak-35',
+            venue: 'BINANCE_TESTNET',
+            symbol: 'BTCUSDT',
+            role: 'INITIAL_SL',
+            side: 'SELL',
+            clientOrderId: 'sl_soak35_S',
+            status: 'NEW',
+            origQty: new Decimal('0.00157'),
+            executedQty: new Decimal('0'),
+            bookedQty: new Decimal('0'),
+          },
+        ],
+        stopEvents: [
+          { positionId: 'pos-soak-35', stopLoss: new Decimal('45951.13'), stopClientOrderId: 'sl_soak35_S', effectiveFrom: new Date() },
+        ],
+      });
+      const market = { getLatest: jest.fn(), getUsdThb: jest.fn().mockReturnValue('33.95') } as unknown as MarketService;
+      const order = (status: string) => ({
+        kind: 'found',
+        order: { symbol: 'BTCUSDT', orderId: 935, clientOrderId: 'sl_soak35_S', status, origQty: '0.00157', executedQty: '0', cummulativeQuoteQty: '0' },
+      });
+      const exec = {
+        isExchangeMode: jest.fn().mockReturnValue(true),
+        getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+        // 1st query: still NEW (so it is cancelled); recheck after cancel: terminal status, nothing filled.
+        queryOrderByClientId: jest.fn().mockResolvedValueOnce(order('NEW')).mockResolvedValueOnce(order(exchangeStatus)),
+        cancelOrderByClientId: jest.fn(async () => ({ canceled: true })),
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+
+      const res = await (trading as any).syncAndCancelPositionStopOrders(makePos('pos-soak-35'));
+
+      expect(exec.cancelOrderByClientId).toHaveBeenCalledWith('BTCUSDT', 'sl_soak35_S'); // reachability
+      expect(res.stillOpenClientIds).toEqual([]);
+      expect(res.markBookedOrders).toEqual([]); // no fill -> nothing to book
+      expect(prisma.__getState().exchangeOrders[0].status).toBe(expectedRowStatus);
+      trading.onModuleDestroy();
+    },
+  );
 });
