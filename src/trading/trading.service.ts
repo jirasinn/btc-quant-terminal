@@ -623,6 +623,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         '🚨 ค่า filter ของ Binance ไม่ตรงกับที่ระบบตั้งไว้ — หยุดเปิดไม้ใหม่',
         `${reasons.join(' · ')} (ไม้ที่เปิดอยู่ยังดูแล SL และปิดไม้ได้ตามปกติ)`,
         reason,
+        this.execution?.getMode(),
+        'OPERATIONAL',
       );
     }
   }
@@ -1986,7 +1988,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    */
   async ratchetTrailingStops(donchianHigh10: number, donchianLow10: number): Promise<number> {
     // Exchange positions whose new trailing stop is already at/above the bid: exited after the lock (closePosition serializes itself)
-    const crossed: Array<{ positionId: string; newStop: string; bid: string; protectionNote?: string }> = [];
+    const crossed: Array<{ positionId: string; venue: ExecutionVenue; newStop: string; bid: string; protectionNote?: string }> = [];
     let ratchetAccount: PaperAccount | null = null;
     const updatedTotal = await this.runSerialized(async () => {
       const account = await this.ensureAccount();
@@ -2039,7 +2041,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         if (!pos.isSimulated && pos.side === 'LONG' && isExchange) {
           const crossQuote = this.market.getLatest();
           if (this.isFreshQuote(crossQuote) && new Decimal(newStopStr).gte(crossQuote.bestBid)) {
-            crossed.push({ positionId: pos.id, newStop: newStopStr, bid: crossQuote.bestBid });
+            crossed.push({ positionId: pos.id, venue: pos.venue, newStop: newStopStr, bid: crossQuote.bestBid });
             continue;
           }
           try {
@@ -2086,7 +2088,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             const protection = await this.reprotectAfterFailedRatchet(pos, activeMode);
             if (err instanceof ExchangeOrderRejectedError && /trigger immediately/i.test(err.message)) {
               const q = this.market.getLatest();
-              crossed.push({ positionId: pos.id, newStop: newStopStr, bid: q?.bestBid ?? '?', protectionNote: protection.note });
+              crossed.push({ positionId: pos.id, venue: pos.venue, newStop: newStopStr, bid: q?.bestBid ?? '?', protectionNote: protection.note });
               continue;
             }
             await this.tripUnprotectedStopBreaker(
@@ -2096,6 +2098,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 : '🚨 อัปเดต Server-side Trailing SL ไม่สำเร็จ — ไม่มี SL บน Binance!',
               `Position ${pos.id}: ${protection.note} · Trailing SL ใหม่ $${newStopStr} ล้มเหลว: ${msg}`,
               `อัปเดต Trailing SL ไม่สำเร็จสำหรับไม้ ${pos.id}`,
+              pos.venue,
+              'OPERATIONAL',
             );
             continue;
           }
@@ -2177,7 +2181,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    * Falls back to alert + circuit breaker when the exit does not complete (closePosition keeps or restores the SL).
    */
   private async exitCrossedTrailingStop(
-    c: { positionId: string; newStop: string; bid: string; protectionNote?: string },
+    c: { positionId: string; venue: ExecutionVenue; newStop: string; bid: string; protectionNote?: string },
     account: PaperAccount | null,
   ): Promise<void> {
     let failure: string | null = null;
@@ -2211,6 +2215,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       '🚨 Trailing SL ถูกราคาข้ามแล้ว แต่ขายปิดไม้ไม่สำเร็จ',
       `Position ${c.positionId}: Trailing SL ใหม่ $${c.newStop} ≥ Bid $${c.bid} · ขายไม่สำเร็จ: ${failure}${c.protectionNote ? ` · ${c.protectionNote}` : ''}`,
       `Crossed trailing stop exit failed for ${c.positionId}`,
+      c.venue,
+      'OPERATIONAL',
     );
   }
 
@@ -2597,7 +2603,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 );
                 // Schedules the next attempt (or parks the position); the booking below leaves it CLOSING
                 restoreFailureNoted = true;
-                await this.noteRestoreFailure(pos.id, restoreErr);
+                await this.noteRestoreFailure(pos.id, pos.venue, restoreErr);
               }
             }
 
@@ -5654,7 +5660,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    * retrying, so it parks at once; other failures retry after restoreRetryDelaysMs (1m, 2m, 5m, 15m, then hourly) and
    * park after restoreRetryMaxFailures. Alerts once on the hourly escalation and once when parked (CB kept tripped).
    */
-  private async noteRestoreFailure(positionId: string, err: unknown): Promise<string> {
+  private async noteRestoreFailure(positionId: string, venue: ExecutionVenue, err: unknown): Promise<string> {
     const msg = err instanceof Error ? err.message : String(err);
     const st: RestoreRetryState = this.restoreRetry.get(positionId) ?? {
       failures: 0,
@@ -5676,6 +5682,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         '🚨 หยุดวาง SL คืนอัตโนมัติ — BTC ไม่มี SL บน Binance',
         `Position ${positionId}: วาง RESTORE_SL ไม่สำเร็จ ${st.failures} ครั้ง (${definite ? 'ยอด BTC บน Binance ไม่พอ' : 'ครบจำนวนครั้งที่ให้ลอง'}): ${st.lastReason} · ระบบหยุดลองเอง — ตรวจบน Binance แล้วกด Recover`,
         `RESTORE_SL parked for ${positionId}: ${st.lastReason}`,
+        venue,
+        'OPERATIONAL',
       );
       return `restore_parked: ${st.lastReason}`;
     }
@@ -5690,6 +5698,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         '⚠️ วาง SL คืนยังไม่สำเร็จ — ลองใหม่ทุก 60 นาที',
         `Position ${positionId}: วาง RESTORE_SL ไม่สำเร็จ ${st.failures} ครั้ง ล่าสุด: ${st.lastReason} · ลองใหม่ทุก ${Math.round(delayMs / 60_000)} นาที อีกไม่เกิน ${this.restoreRetryMaxFailures - st.failures} ครั้ง · BTC ยังไม่มี SL บน Binance`,
         `RESTORE_SL retry escalated for ${positionId}`,
+        venue,
+        'OPERATIONAL',
       );
     }
     return `restore_failed (${st.failures}/${this.restoreRetryMaxFailures}), next ${new Date(st.nextAttemptAtMs).toISOString()}: ${st.lastReason}`;
@@ -5892,7 +5902,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
       } catch (restoreErr) {
         // Bounded: the next attempt waits on the backoff schedule (its own timer), or the position is parked
-        const reason = await this.noteRestoreFailure(pos.id, restoreErr);
+        const reason = await this.noteRestoreFailure(pos.id, pos.venue, restoreErr);
         return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason };
       }
     }
