@@ -1,0 +1,62 @@
+[
+  {
+    "id": "M3",
+    "finding": "reviews#3",
+    "description": "tick watermark advanced from the outer catch (a failed evaluation still moves the watermark)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    } catch (err) {\n      this.logger.warn(`Tick evaluation error:",
+    "replace": "    } catch (err) {\n      await this.writeWatermark(new Date(tickTs)).catch(() => undefined);\n      this.logger.warn(`Tick evaluation error:",
+    "spec": "src/trading/trading.spec.ts",
+    "tests": [
+      "advances tick watermark from happy path"
+    ]
+  },
+  {
+    "id": "M6a",
+    "finding": "reviews#6",
+    "description": "ratchet stop-event write error swallowed (.catch): history row missing while the stop move commits",
+    "file": "src/trading/trading.service.ts",
+    "find": "              effectiveFrom: ratchetAt,\n            },\n          });\n          return true;",
+    "replace": "              effectiveFrom: ratchetAt,\n            },\n          }).catch(() => undefined);\n          return true;",
+    "spec": "src/trading/trading.spec.ts",
+    "tests": [
+      "ratchet: positionStopEvent.create failure rolls back the stop move"
+    ]
+  },
+  {
+    "id": "M6b",
+    "finding": "reviews#6",
+    "description": "no stop-event history falls back to the current (trailed) stop from openedAt (OMS-1 regression)",
+    "file": "src/trading/trading.service.ts",
+    "find": "skipping kline stop replay`);\n    return [];",
+    "replace": "skipping kline stop replay`);\n    return [{ stopLoss: pos.stopLoss as Prisma.Decimal, effectiveFrom: pos.openedAt }];",
+    "spec": "src/trading/trading.spec.ts",
+    "tests": [
+      "PAPER replay with NO stop-event history never falls back"
+    ]
+  },
+  {
+    "id": "M35",
+    "finding": "reviews#35",
+    "description": "status sync after cancel recheck dropped: a cancelled/expired SL row stays NEW in exchange_orders",
+    "file": "src/trading/trading.service.ts",
+    "find": "              data: { status: this.mapExchangeOrderStatus(recheck.order.status) },",
+    "replace": "              data: {},",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "cancel recheck"
+    ]
+  },
+  {
+    "id": "M5",
+    "finding": "reviews#5",
+    "description": "long lock-hold warning threshold loosened (60s -> 10min): a slow money op holds the lock unnoticed",
+    "file": "src/trading/trading.service.ts",
+    "find": "        if (elapsedMs > 60_000) {",
+    "replace": "        if (elapsedMs > 600_000) {",
+    "spec": "src/trading/trading.spec.ts",
+    "tests": [
+      "runSerialized warns when an operation held the lock"
+    ]
+  }
+]
