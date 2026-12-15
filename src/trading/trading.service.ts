@@ -36,6 +36,19 @@ import {
 } from './dto/trading.dto';
 import { buildBalancedJournalRows, buildPositionCloseLegs } from './ledger.util';
 import {
+  BotUiState,
+  botStateHeadlineTh,
+  closeReasonTh,
+  computeExpectancyCi,
+  fmtMoney,
+  getVenueLabel,
+  getVenueLabelFor,
+  openCardTitleTh,
+  sideTh,
+  stampVenueTitle,
+  TRAIL_LOCKED_DESCRIPTION_TH,
+} from './owner-copy.util';
+import {
   BinanceSpotOrderRaw,
   buildDeterministicClientOrderId,
   buildUniqueIntentClientOrderId,
@@ -95,6 +108,24 @@ export interface OpenBotPositionParams {
 }
 
 export const MONEY_TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
+
+/** Bot-side context for the LINE daily summary (TradingService cannot see the D1 regime). */
+export interface DailySummaryBotContext {
+  state: BotUiState;
+  plainStatusTh: string;
+  d1RegimeLineTh: string;
+}
+
+/**
+ * Per-position stop status for the dashboard, from the LAST KNOWN exchange_orders row
+ * (not a live exchange query): CONFIRMED = a NEW/PARTIALLY_FILLED SL row exists.
+ * NOT_APPLICABLE = Paper position while Paper mode is active (the paper engine watches its SL).
+ * UNWATCHED = Paper position while an exchange mode is active: handleLiveTick skips cross-venue
+ * positions, so nothing watches its stop.
+ */
+export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPLICABLE' | 'UNWATCHED';
+
+const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'];
 
 @Injectable()
 export class TradingService implements OnModuleInit, OnModuleDestroy {
@@ -180,6 +211,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           '🚨 พบไม้เปิดค้างจาก Venue อื่น — ล็อกบอทอัตโนมัติ',
           `โหมด ${activeVenue} พบไม้จาก venue อื่น: ${detail} (บูตในโหมดล็อกเพื่อความปลอดภัย)`,
           reason,
+          crossVenue.map((p) => p.venue),
         );
       }
     } else {
@@ -316,6 +348,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let totalMarginUsedThb = new Decimal(0);
     let totalUnrealizedPnlUsd = new Decimal(0);
     let totalUnrealizedPnlThb = new Decimal(0);
+    const slStatusById = await this.loadSlOnExchangeStatus(openPositions);
+    const activeVenue = getVenueLabel(this.getActiveVenue());
 
     const enrichedOpen = openPositions.map((p) => {
       const countsTowardBalances = !p.isSimulated;
@@ -342,11 +376,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const initRiskUsd = new Decimal(p.initialRiskUsd.toString());
       const unrealizedR = initRiskUsd.gt(0) ? unrealizedUsd.div(initRiskUsd) : new Decimal(0);
 
+      const notionalUsd = new Decimal(p.quantity.toString()).mul(markPrice);
+
       return {
         ...p,
         unrealizedPnlUsd: unrealizedUsd.toFixed(4),
         unrealizedPnlThb: unrealizedThb.toFixed(2),
         unrealizedR: unrealizedR.toFixed(2),
+        notionalUsd: notionalUsd.toFixed(2),
+        notionalThb: notionalUsd.mul(fx).toFixed(2),
+        venueLabelTh: p.isSimulated ? 'SIM (ไม่ใช้เงิน)' : getVenueLabel(p.venue).labelTh,
+        slOnExchange: slStatusById.get(p.id) ?? 'NOT_APPLICABLE',
       };
     });
 
@@ -405,6 +445,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         maxDrawdownPct: new Decimal(account.maxDrawdownPct.toString()).toFixed(1),
         currentDrawdownPct: currentDrawdownPct.toFixed(2),
         costModel: account.costModel,
+        venueMode: activeVenue.mode,
+        venueLabelTh: activeVenue.labelTh,
+        venueIsRealMoney: activeVenue.isRealMoney,
         botEnabled: account.botEnabled,
         turtleEnabled: account.turtleEnabled,
         macroGuardEnabled: account.macroGuardEnabled,
@@ -426,6 +469,45 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       },
       openPositions: enrichedOpen,
     };
+  }
+
+  /** Closed non-SIM trades in the ACTIVE venue: the forward-test N / 50 counter (read-only). */
+  private countForwardTestTrades(): Promise<number> {
+    return this.prisma.position.count({
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED', isSimulated: false, venue: this.getActiveVenue() },
+    });
+  }
+
+  /**
+   * Read-only, dashboard-only: last known SL order status per live exchange position, from exchange_orders.
+   * A failed lookup yields UNKNOWN (shown as ⚠️) and never fails the account endpoint.
+   */
+  private async loadSlOnExchangeStatus(
+    positions: Array<{ id: string; venue: ExecutionVenue; isSimulated: boolean }>,
+  ): Promise<Map<string, SlOnExchangeStatus>> {
+    const out = new Map<string, SlOnExchangeStatus>();
+    const activeVenue = this.getActiveVenue();
+    for (const p of positions) {
+      if (!p.isSimulated && p.venue === 'PAPER') out.set(p.id, activeVenue === 'PAPER' ? 'NOT_APPLICABLE' : 'UNWATCHED');
+    }
+    const exchangeIds = positions.filter((p) => !p.isSimulated && p.venue !== 'PAPER').map((p) => p.id);
+    if (exchangeIds.length === 0) return out;
+    try {
+      const rows = await this.prisma.exchangeOrder.findMany({
+        where: {
+          positionId: { in: exchangeIds },
+          role: { in: SL_ORDER_ROLES },
+          status: { in: ['NEW', 'PARTIALLY_FILLED'] },
+        },
+        select: { positionId: true },
+      });
+      const covered = new Set(rows.map((r) => r.positionId));
+      for (const id of exchangeIds) out.set(id, covered.has(id) ? 'CONFIRMED' : 'MISSING');
+    } catch (err) {
+      this.logger.warn(`SL status lookup for dashboard failed: ${err instanceof Error ? err.message : String(err)}`);
+      for (const id of exchangeIds) out.set(id, 'UNKNOWN');
+    }
+    return out;
   }
 
   async updateBotConfig(dto: UpdateBotConfigDto) {
@@ -600,7 +682,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     await this.dispatchAlert(updatedAcc, {
       event: 'CIRCUIT_BREAKER',
       title: '🔓 ปลดล็อก Circuit Breaker แล้ว',
-      description: `Reconcile ผ่านเรียบร้อย${enableBot ? ' และเปิดบอทอัตโนมัติแล้ว' : ' (บอทยังพักอยู่)'}`,
+      description: `${this.execution?.isExchangeMode() ? 'ตรวจยอด Binance (Reconcile) ผ่านแล้ว' : 'โหมด Paper (ไม่ต้องตรวจยอด Binance)'}${enableBot ? ' และเปิดบอทอัตโนมัติแล้ว' : ' (บอทยังพักอยู่)'}`,
       color: 'good',
     }).catch(() => undefined);
 
@@ -1254,16 +1336,23 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     if (created.acc.notifyOnOpen) {
       const simPrefix = isSimulated ? '[SIM ฝึกซ้อม] ' : '';
+      const qtyBtc = new Decimal(created.pos.quantity.toString());
+      const notionalThb = qtyBtc.mul(entry).mul(fx);
       void this.dispatchAlert(created.acc, {
         event: 'POSITION_OPENED',
-        title: `${simPrefix}เปิดไม้ ${params.side} BTCUSDT (${params.rule})`,
+        venue: created.pos.venue,
+        title: openCardTitleTh(params.side, params.rule, simPrefix),
         description: params.entryNote,
         color: params.side === 'LONG' ? 'good' : 'bad',
         fields: [
-          { name: 'ราคาเข้า', value: `$${entry.toFixed(2)}` },
-          { name: 'Initial SL (2×ATR)', value: `$${finalSl.toFixed(2)}` },
-          { name: 'ทางออก', value: finalTp ? `TP $${finalTp.toFixed(2)}` : 'Donchian 10 Trailing' },
-          { name: 'ความเสี่ยง (1R)', value: `฿${Number(created.pos.initialRiskThb).toFixed(2)}` },
+          { name: 'ราคาเข้า', value: `$${fmtMoney(entry.toFixed(2), 2)}` },
+          { name: 'ขนาดไม้', value: `${qtyBtc.toFixed(5)} BTC · ใช้เงิน ≈ ฿${fmtMoney(notionalThb.toFixed(2))}` },
+          {
+            name: params.rule === 'TURTLE_H4' ? 'จุดตัดขาดทุนเริ่มต้น (2×ATR)' : 'จุดตัดขาดทุนเริ่มต้น',
+            value: `$${fmtMoney(finalSl.toFixed(2), 2)}`,
+          },
+          { name: 'ทางออก', value: finalTp ? `TP $${fmtMoney(finalTp.toFixed(2), 2)}` : 'เลื่อนตาม Donchian 10' },
+          { name: 'ถ้าโดน SL เสียราว (1R)', value: `฿${fmtMoney(Number(created.pos.initialRiskThb), 2)}` },
         ],
       });
     }
@@ -1298,6 +1387,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 ปฏิเสธการเลื่อน SL ข้าม Venue',
                 `Position ${pos.id} มี venue=${pos.venue} ไม่ตรงกับโหมด ${activeMode}`,
                 `Cross-venue ratchet blocked for ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -1418,8 +1508,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           const simPrefix = pos.isSimulated ? '[SIM] ' : '';
           void this.dispatchAlert(account, {
             event: 'TRAIL_LOCKED',
-            title: `${simPrefix}ล็อกกำไร Trailing Stop (${pos.side} BTC)`,
-            description: 'Donchian 10 เลื่อนจุดออกพ้นราคาทุนแล้ว — ไม้นี้ไม่ขาดทุนแน่นอน',
+            venue: pos.venue,
+            title: `${simPrefix}จุดตัดขาดทุนพ้นราคาทุนแล้ว (ไม้${sideTh(pos.side)} BTC)`,
+            description: TRAIL_LOCKED_DESCRIPTION_TH,
             color: 'gold',
             fields: [
               { name: 'ราคาเข้า', value: `$${Number(pos.entryPrice).toFixed(2)}` },
@@ -2198,12 +2289,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const sign = result.rMultiple.gte(0) ? '+' : '';
       void this.dispatchAlert(result.acc, {
         event: 'POSITION_CLOSED',
-        title: `${simPrefix}ปิดไม้ ${result.closedPos.side} BTC (${sign}${result.rMultiple.toFixed(2)}R)`,
-        description: `เหตุผล: ${result.closedPos.closeReason}${result.skimmedThb.gt(0) ? ` · ตัดกำไรเข้าตู้เซฟ ฿${result.skimmedThb.toFixed(2)}` : ''}`,
+        venue: result.closedPos.venue,
+        title: `${simPrefix}ปิดไม้${sideTh(result.closedPos.side)} BTC (${sign}${result.rMultiple.toFixed(2)}R)`,
+        description: `เหตุผล: ${closeReasonTh(result.closedPos.closeReason)}${result.skimmedThb.gt(0) ? ` · ตัดกำไรเข้าตู้เซฟ ฿${fmtMoney(result.skimmedThb.toFixed(2), 2)}` : ''}`,
         color: result.rMultiple.gte(0) ? 'good' : 'bad',
         fields: [
-          { name: 'เข้า / ออก', value: `$${Number(result.closedPos.entryPrice).toFixed(2)} → $${Number(result.closedPos.exitPrice).toFixed(2)}` },
-          { name: 'กำไร/ขาดทุนสุทธิ', value: `${result.netPnlThb.gte(0) ? '+' : ''}฿${result.netPnlThb.toFixed(2)}` },
+          { name: 'เข้า / ออก', value: `$${fmtMoney(Number(result.closedPos.entryPrice), 2)} → $${fmtMoney(Number(result.closedPos.exitPrice), 2)}` },
+          { name: 'กำไร/ขาดทุนสุทธิ', value: `${result.netPnlThb.gte(0) ? '+' : ''}฿${fmtMoney(result.netPnlThb.toFixed(2), 2)}` },
         ],
       });
     }
@@ -2288,7 +2380,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   async resetAccount(dto: ResetAccountDto) {
     if (this.execution?.isExchangeMode()) {
       throw new BadRequestException(
-        'ห้ามรีเซ็ตบัญชี Demo ในขณะที่เชื่อมต่อโหมด BINANCE_TESTNET/BINANCE_LIVE',
+        'รีเซ็ตบัญชีได้เฉพาะโหมด Paper เท่านั้น (ตอนนี้เชื่อมต่อ BINANCE_TESTNET/BINANCE_LIVE อยู่)',
       );
     }
     if (this.crossVenueLocked) {
@@ -2389,6 +2481,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const rMultiples = chronological.map((p) => Number(p.rMultiple ?? 0));
     const shadowRs = [...shadowTrades].reverse().map((s) => Number(s.rMultiple ?? 0));
     const botQuant = computeQuantStats(rMultiples);
+    const botExpectancyCi = computeExpectancyCi(rMultiples);
     const shadowQuant = computeQuantStats(shadowRs);
 
     const daysRunning = Math.max(
@@ -2397,6 +2490,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     );
 
     const ledgerNetSum = new Decimal(ledgerSumRow._sum.amountThb?.toString() ?? '0').toFixed(4);
+    const activeVenue = getVenueLabel(this.getActiveVenue());
 
     return {
       mode,
@@ -2404,16 +2498,24 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         startedAt: account.createdAt.toISOString(),
         daysRunning,
         targetDays: 14,
-        liveClosedTrades: closedPositions.filter((p) => !p.isSimulated).length,
+        // The N / 50 counter belongs to one venue: Paper trades do not count toward a Testnet test.
+        liveClosedTrades: await this.countForwardTestTrades(),
+        venue: activeVenue.mode,
+        venueLabelTh: activeVenue.labelTh,
       },
       botQuant,
+      botExpectancyCi,
       shadowQuant,
       ledgerAudit: {
         totalRows: ledgerSumRow._count.id,
         sumThb: ledgerNetSum,
         balanced: ledgerNetSum === '0.0000',
       },
-      closedPositions,
+      closedPositions: closedPositions.map((p) => ({
+        ...p,
+        closeReasonTh: closeReasonTh(p.closeReason),
+        venueLabelTh: p.isSimulated ? 'SIM (ไม่ใช้เงิน)' : getVenueLabel(p.venue).labelTh,
+      })),
       ledgerEntries,
     };
   }
@@ -2537,6 +2639,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 พบไม้ CLOSING ข้าม Venue ตอนกู้คืนระบบ',
                 `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeMode}`,
                 `Cross-venue CLOSING position ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -2577,6 +2680,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               '🚨 พบไม้ OPEN ข้าม Venue ตอนกู้คืนระบบ',
               `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeMode}`,
               `Cross-venue OPEN position ${pos.id}`,
+              pos.venue,
             );
             continue;
           }
@@ -2620,6 +2724,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 พบไม้ OPEN ข้าม Venue ในโหมด PAPER',
                 `Position ${pos.id} (venue=${pos.venue}) จะไม่ถูกจำลองปิดด้วย 1m klines ในโหมด PAPER`,
                 `Cross-venue OPEN position ${pos.id} in PAPER`,
+                pos.venue,
               );
             }
             continue;
@@ -3069,6 +3174,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     let canceledOrders = 0;
     const cancelErrors: string[] = [];
+    // A failed open-orders fetch means we do not know what is still on the book: not "1 cancel failure".
+    let openOrdersError: string | null = null;
     let closedPositions = 0;
     const slRestoredPositions: string[] = [];
     const failedPositions: string[] = [];
@@ -3092,7 +3199,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            cancelErrors.push(`getOpenOrders: ${msg}`);
+            openOrdersError = msg;
             this.logger.warn(`Kill switch getOpenOrders failed: ${msg}`);
           }
         });
@@ -3153,22 +3260,35 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         }
       }
     } finally {
-      const fields = [
-        { name: 'Cancel Entry Orders', value: String(canceledOrders) },
-        { name: 'Flattened Positions', value: String(closedPositions) },
-      ];
+      // isProtectiveOrder skips only SL orders: every other open BTCUSDT order (incl. non-SL SELLs) is cancelled.
+      const fields = [{ name: 'ยกเลิกคำสั่งค้าง (ยกเว้น Stop-Loss)', value: `${canceledOrders} รายการ` }];
+      if (openOrdersError) {
+        fields.push({ name: 'ดึงรายการคำสั่งค้างไม่ได้', value: `ไม่รู้ว่ายกเลิกครบไหม: ${openOrdersError}`.slice(0, 200) });
+      }
+      if (opts?.flatten) {
+        fields.push({ name: 'ขายปิดไม้แล้ว', value: `${closedPositions} ไม้` });
+      } else {
+        fields.push({
+          name: 'Stop-Loss ของไม้ที่ถือ',
+          value: this.execution?.isExchangeMode()
+            ? 'ไม่ถูกยกเลิก (Kill Switch ข้ามคำสั่ง SL) · ไม่ได้ขาย BTC'
+            : 'ระบบจำลองยังเฝ้า SL ให้ · ไม่ได้ปิดไม้',
+        });
+      }
       if (slRestoredPositions.length > 0) {
-        fields.push({ name: 'SL Restored', value: slRestoredPositions.join(', ') });
+        fields.push({ name: 'ยังไม่ปิด (ตรวจต่อ)', value: slRestoredPositions.join(', ') });
       }
       if (failedPositions.length > 0) {
-        fields.push({ name: 'Failed Positions', value: failedPositions.join(', ') });
+        fields.push({ name: 'ปิดไม่สำเร็จ', value: failedPositions.join(', ') });
       }
       if (cancelErrors.length > 0) {
-        fields.push({ name: 'Cancel Errors', value: cancelErrors.join(' | ').slice(0, 200) });
+        fields.push({ name: 'ยกเลิกไม่สำเร็จ', value: cancelErrors.join(' | ').slice(0, 200) });
       }
       await this.dispatchAlert(acc, {
         event: 'CIRCUIT_BREAKER',
-        title: '🛑 Emergency Kill Switch ทำงานแล้ว',
+        title: cancelErrors.length > 0 || failedPositions.length > 0 || openOrdersError
+          ? '⚠️ Kill Switch ทำงานไม่ครบ — เปิด Binance ตรวจทันที'
+          : '🛑 Kill Switch: หยุดบอทแล้ว',
         description: reason,
         color: 'bad',
         fields,
@@ -3178,9 +3298,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     return {
-      ok: failedPositions.length === 0 && cancelErrors.length === 0,
+      ok: failedPositions.length === 0 && cancelErrors.length === 0 && openOrdersError === null,
       mode: this.execution?.getMode() ?? 'PAPER',
       canceledOrders,
+      cancelErrorCount: cancelErrors.length,
+      openOrdersError,
       closedPositions,
       slRestoredPositions,
       failedPositions,
@@ -3217,6 +3339,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 '🚨 ข้ามการประเมินไม้ข้าม Venue (Isolation Lock)',
                 `Position ${pos.id} (venue=${pos.venue}) ไม่ตรงกับโหมด ${activeVenue}`,
                 `Cross-venue tick blocked for ${pos.id}`,
+                pos.venue,
               );
             }
             continue;
@@ -3309,29 +3432,76 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return { ok: true, channel: merged.notifyChannel };
   }
 
-  async sendDailySummary(force = false) {
+  /**
+   * LINE daily summary. `botCtx` comes from BotService (bot state + D1 regime); without it the card
+   * falls back to the account flags only, so a tripped CB / paused bot is still visible.
+   */
+  async sendDailySummary(force = false, botCtx?: DailySummaryBotContext) {
     const account = await this.ensureAccount();
     if (!force && !account.notifyDailySummary) return { ok: false, skipped: true };
     const state = await this.getAccountState();
-    const liveOpenCount = state.openPositions.filter((p) => !p.isSimulated).length;
+    const a = state.account;
+    const liveOpen = state.openPositions.filter((p) => !p.isSimulated);
+    const liveOpenPnlThb = liveOpen.reduce((s, p) => s.plus(p.unrealizedPnlThb), new Decimal(0));
+    const closedLiveTrades = await this.countForwardTestTrades();
+
+    const fallbackState: BotUiState = account.circuitBreakerTripped
+      ? 'CIRCUIT_BREAKER'
+      : !account.botEnabled || !account.turtleEnabled
+        ? 'PAUSED'
+        : 'WATCHING';
+    // With botCtx the CB reason is already in plainStatusTh (line 2): do not repeat it in the headline.
+    const headline = botStateHeadlineTh(botCtx?.state ?? fallbackState, botCtx ? null : account.circuitBreakerReason);
+    const description = botCtx ? `${headline}\n${botCtx.plainStatusTh}` : headline;
+
+    const isExchange = Boolean(this.execution?.isExchangeMode());
+    const rec = isExchange && typeof this.execution?.getStatus === 'function'
+      ? this.execution.getStatus().lastReconciliation
+      : null;
+    const recText = !isExchange
+      ? 'ไม่ต้องตรวจ (โหมด Paper)'
+      : !rec
+        ? '⚠️ ยังไม่ได้ตรวจรอบนี้'
+        : rec.ok
+          ? `✅ BTC ตรงกัน (${new Date(rec.checkedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Bangkok' })} น.)`
+          : `⚠️ ไม่ตรง: ${rec.reasonTh ?? `ต่าง ${rec.driftBtc} BTC`}`;
+
+    const bkkDate = new Date().toLocaleDateString('th-TH', { day: 'numeric', month: 'short', timeZone: 'Asia/Bangkok' });
+    const fields = [
+      { name: 'เงินรวม', value: `฿${fmtMoney(a.totalEquityThb)} (ตู้เซฟ ฿${fmtMoney(a.vaultBalanceThb)} · บอท ฿${fmtMoney(a.botEquityThb)})` },
+      {
+        name: 'ไม้ที่ถือ',
+        value: liveOpen.length === 0
+          ? 'ไม่มี'
+          : `${liveOpen.length} ไม้ · ยังไม่ปิด ${liveOpenPnlThb.gte(0) ? '+' : ''}฿${fmtMoney(liveOpenPnlThb.toFixed(2))}`,
+      },
+      { name: 'Drawdown', value: `${a.currentDrawdownPct}% (เพดาน ${a.maxDrawdownPct}%)` },
+      { name: 'ตรวจยอด Binance', value: recText },
+      { name: 'ไม้ปิดสะสม (โหมดนี้)', value: `${closedLiveTrades} / 50 ไม้` },
+    ];
+    if (botCtx) fields.splice(1, 0, { name: 'เทรนด์ใหญ่ (D1)', value: botCtx.d1RegimeLineTh });
+
     const res = await this.dispatchAlert(account, {
       event: 'DAILY_SUMMARY',
-      title: 'สรุปพอร์ต BTC Quant ประจำวัน',
-      description: `เงินรวม 2 กระเป๋า ฿${state.account.totalEquityThb} · Drawdown ${state.account.currentDrawdownPct}%`,
-      color: 'blue',
-      fields: [
-        { name: 'ตู้เซฟ (Safe Vault)', value: `฿${state.account.vaultBalanceThb}` },
-        { name: 'พอร์ตบอท (Bot Wallet)', value: `฿${state.account.botEquityThb}` },
-        { name: 'ไม้ที่เปิดอยู่', value: `${liveOpenCount} ไม้` },
-      ],
+      title: `สรุปบอท BTC · ${bkkDate}`,
+      description,
+      color: (botCtx?.state ?? fallbackState) === 'CIRCUIT_BREAKER' ? 'bad' : 'blue',
+      fields,
     });
     return { ok: res.ok, error: res.error };
   }
 
   async dispatchAlert(
     account: PaperAccount | null,
-    alert: WebhookAlertPayload,
+    rawAlert: WebhookAlertPayload,
   ): Promise<{ ok: boolean; error?: string }> {
+    // Single choke point: every LINE / webhook card carries the venue of the money it talks about.
+    const venue = getVenueLabelFor(rawAlert.venue ?? this.getActiveVenue());
+    const alert: WebhookAlertPayload = {
+      ...rawAlert,
+      title: stampVenueTitle(rawAlert.title, venue),
+      venueLabelTh: venue.labelTh,
+    };
     const channel =
       account?.notifyChannel ??
       (process.env.LINE_BRIDGE_URL
@@ -3616,6 +3786,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     title: string,
     description: string,
     reason: string,
+    /** Venue(s) of the positions the alert is about; defaults to the active mode in dispatchAlert. */
+    venue?: string | readonly string[],
   ): Promise<void> {
     try {
       const updatedAcc = await this.prisma.paperAccount.update({
@@ -3628,6 +3800,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       });
       void this.dispatchAlert(updatedAcc ?? acc, {
         event: 'CIRCUIT_BREAKER',
+        venue,
         title,
         description,
         color: 'bad',
@@ -3635,6 +3808,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     } catch {
       void this.dispatchAlert(acc, {
         event: 'CIRCUIT_BREAKER',
+        venue,
         title,
         description,
         color: 'bad',
