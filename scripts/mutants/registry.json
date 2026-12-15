@@ -215,7 +215,7 @@
     "finding": "reviews#60/#61",
     "description": "exch: apply 1x cap always",
     "file": "src/trading/trading.service.ts",
-    "find": "if (preQty.mul(entry).mul(fx).gt(preBotFree)) {",
+    "find": "if (preQty.mul(worstCaseUnitThb).gt(preBotFree)) {",
     "replace": "if (preQty.gt(0)) {",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -346,8 +346,8 @@
     "finding": "reviews#60/#61",
     "description": "DD >= -> >",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gt(maxDd)",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gt(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
@@ -399,8 +399,8 @@
     "finding": "reviews#60/#61",
     "description": "DD clause removed (wallet<=0 only)",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd) && false",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || (ddPct.gte(maxDd) && false)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -413,8 +413,8 @@
     "finding": "reviews#60/#61",
     "description": "DD requires wallet<=0 AND dd",
     "file": "src/trading/trading.service.ts",
-    "find": "(botFinalFree.lte(0) || ddPct.gte(maxDd))",
-    "replace": "(botFinalFree.lte(0) && ddPct.gte(maxDd))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) && ddPct.gte(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -427,8 +427,8 @@
     "finding": "reviews#60/#61",
     "description": "DD ceiling hard-coded 15",
     "file": "src/trading/trading.service.ts",
-    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());",
-    "replace": "const maxDd = new Decimal(15);",
+    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());\n        const ddUpdate =",
+    "replace": "const maxDd = new Decimal(15);\n        const ddUpdate =",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
@@ -441,8 +441,8 @@
     "finding": "reviews#60/#61",
     "description": "DD compares fraction vs pct",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd.div(100))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gte(maxDd.div(100))",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "does NOT trip below the ceiling (exit 89,700 -> equity ~฿867.5, DD ~13.3%) while wallet stays positive",
@@ -721,6 +721,66 @@
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
       "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "M52c",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap drops the taker fee: a worst-case fill (limit price + USDT fee) spends more than ledger free cash",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = buyLimitPrice.mul(fx);",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52d",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap measured at the entry price instead of the IOC limit",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = entry.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52e",
+    "finding": "reviews#52",
+    "description": "myTrades accepted with partial coverage of executedQty: the BUY is booked gross and its SL can oversell",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (trades.length > 0 && tradedQty.eq(executed)) {",
+    "replace": "      if (trades.length > 0) {",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "myTrades covering only part of executedQty are not trusted"
+    ]
+  },
+  {
+    "id": "M62a",
+    "finding": "reviews#62",
+    "description": "MANUAL blocked while the bot is merely paused (paused treated like a CB / Kill Switch)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (rule !== 'MANUAL' && (!acc.botEnabled || !acc.turtleEnabled)) return false;",
+    "replace": "    if (!acc.botEnabled || !acc.turtleEnabled) return false;",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a merely PAUSED bot (CB clear) still lets a MANUAL exchange open through"
+    ]
+  },
+  {
+    "id": "M62b",
+    "finding": "reviews#62",
+    "description": "MANUAL risk capped at 3R instead of 1R",
+    "file": "src/trading/trading.service.ts",
+    "find": "  if (params.rule === 'MANUAL' && explicit.gt(oneR)) {\n    return { riskThb: oneR, cappedFromThb: explicit };",
+    "replace": "  if (params.rule === 'MANUAL' && explicit.gt(oneR.mul(3))) {\n    return { riskThb: oneR.mul(3), cappedFromThb: explicit };",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a MANUAL request of 2R (no notional or cash cap binding) is cut to exactly 1R"
     ]
   }
 ]

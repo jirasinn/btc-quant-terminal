@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { MarketSession } from '@prisma/client';
@@ -10,6 +10,7 @@ import {
   PRIMARY_SYMBOL,
   SupportedInterval,
 } from '../config/assets.config';
+import { RedisService } from '../redis/redis.service';
 import {
   CandleBar,
   computeDonchianChannel,
@@ -17,6 +18,15 @@ import {
   computeRSI,
   LinePoint,
 } from './indicators';
+
+/** Last good USD/THB rate and the time it was fetched, kept across restarts (reviews#70). */
+export const FX_CACHE_KEY = 'market:fx:usdthb';
+const FX_CACHE_TTL_SEC = 7 * 24 * 3600;
+const FX_REFRESH_MS = 10 * 60_000;
+/** Boot waits at most this long for the first FX fetch. */
+const FX_BOOT_TIMEOUT_MS = 3_000;
+/** While no rate was ever fetched (fresh boot, FX API down), retry this often instead of every 10 min. */
+const FX_UNKNOWN_RETRY_MS = 60_000;
 
 export const BTC_TICK_EVENT = 'btc.tick';
 export const BTC_WS_RECONNECTED_EVENT = 'btc.ws.reconnected';
@@ -106,11 +116,12 @@ interface BinanceCombinedFrame {
 }
 
 @Injectable()
-export class MarketService implements OnModuleInit, OnModuleDestroy {
+export class MarketService implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(MarketService.name);
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private fxTimer: NodeJS.Timeout | null = null;
+  private fxRetryTimer: NodeJS.Timeout | null = null;
   private wsWatchdogTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
   private reconnectAttempt = 0;
@@ -130,22 +141,73 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly config: ConfigService,
     private readonly events: EventEmitter2,
+    @Optional() private readonly redis?: RedisService,
   ) {}
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
     const enabled = this.config.get<string>('MARKET_STREAM_ENABLED', 'true') !== 'false';
     if (!enabled) return;
 
-    void this.refreshUsdThb();
-    this.fxTimer = setInterval(() => void this.refreshUsdThb(), 10 * 60 * 1000);
+    await this.primeUsdThb();
+    this.fxTimer = setInterval(() => void this.refreshUsdThb(), FX_REFRESH_MS);
     this.wsWatchdogTimer = setInterval(() => this.checkWsHealth(), 15_000);
     this.connect();
+  }
+
+  /**
+   * reviews#70: new live entries are refused while FX is stale, and a fresh process used to start with
+   * no FX timestamp at all (blocked until the first 10-min fetch). Boot now waits up to
+   * FX_BOOT_TIMEOUT_MS for one fresh fetch; if no rate is known at all, it keeps retrying every
+   * FX_UNKNOWN_RETRY_MS until one arrives. The last good rate is restored in onApplicationBootstrap.
+   */
+  async primeUsdThb(): Promise<void> {
+    const ok = await this.refreshUsdThb(FX_BOOT_TIMEOUT_MS);
+    if (!ok) this.scheduleUnknownFxRetry();
+  }
+
+  /**
+   * Restores the last good rate with the time it was really fetched (so the staleness gate stays
+   * honest) when the boot fetch failed. Runs at bootstrap, not in onModuleInit: MarketModule sits
+   * deeper than RedisModule (TradingModule imports it), so its onModuleInit runs before Redis has
+   * connected and a read there would only see the empty in-memory fallback.
+   */
+  async onApplicationBootstrap(): Promise<void> {
+    if (this.config.get<string>('MARKET_STREAM_ENABLED', 'true') === 'false') return;
+    await this.restorePersistedUsdThb();
+  }
+
+  private scheduleUnknownFxRetry(): void {
+    if (this.shuttingDown || this.fxRetryTimer || this.fxUpdatedAt) return;
+    this.fxRetryTimer = setTimeout(() => void this.retryUnknownFx(), FX_UNKNOWN_RETRY_MS);
+  }
+
+  private async retryUnknownFx(): Promise<void> {
+    this.fxRetryTimer = null;
+    if (this.shuttingDown || this.fxUpdatedAt) return;
+    await this.refreshUsdThb();
+    this.scheduleUnknownFxRetry();
+  }
+
+  private async restorePersistedUsdThb(): Promise<void> {
+    if (!this.redis || this.fxUpdatedAt) return;
+    try {
+      const saved = await this.redis.getJson<{ rate?: string; fetchedAt?: string }>(FX_CACHE_KEY);
+      const rate = Number(saved?.rate);
+      const ts = Date.parse(saved?.fetchedAt ?? '');
+      if (!(rate > 10) || !Number.isFinite(ts) || ts > Date.now()) return;
+      this.usdThb = rate.toFixed(2);
+      this.fxUpdatedAt = new Date(ts).toISOString();
+      this.logger.log(`Restored USD/THB ${this.usdThb} fetched at ${this.fxUpdatedAt}`);
+    } catch (err) {
+      this.logger.warn(`Could not restore the last USD/THB rate: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   onModuleDestroy(): void {
     this.shuttingDown = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.fxTimer) clearInterval(this.fxTimer);
+    if (this.fxRetryTimer) clearTimeout(this.fxRetryTimer);
     if (this.wsWatchdogTimer) clearInterval(this.wsWatchdogTimer);
     if (this.ws) {
       this.ws.removeAllListeners();
@@ -466,24 +528,32 @@ export class MarketService implements OnModuleInit, OnModuleDestroy {
     return sorted;
   }
 
-  private async refreshUsdThb(): Promise<void> {
+  /** One USD/THB fetch; true when a valid rate was stored (and persisted for the next boot). */
+  private async refreshUsdThb(timeoutMs = 5000): Promise<boolean> {
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 5000);
+    const t = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch('https://open.er-api.com/v6/latest/USD', { signal: controller.signal });
       if (!res.ok) {
         this.logger.warn(`FX rate fetch HTTP ${res.status} — keeping ${this.usdThb}`);
-        return;
+        return false;
       }
       const data = (await res.json()) as { rates?: { THB?: number } };
       if (data.rates?.THB && data.rates.THB > 10) {
         this.usdThb = data.rates.THB.toFixed(2);
         this.fxUpdatedAt = new Date().toISOString();
+        if (this.redis) {
+          // Best effort: setJson never throws (it falls back to memory and logs once).
+          void this.redis.setJson(FX_CACHE_KEY, { rate: this.usdThb, fetchedAt: this.fxUpdatedAt }, FX_CACHE_TTL_SEC);
+        }
+        return true;
       }
+      return false;
     } catch (err) {
       this.logger.warn(
         `FX rate fetch failed: ${err instanceof Error ? err.message : String(err)} — keeping ${this.usdThb}`,
       );
+      return false;
     } finally {
       clearTimeout(t);
     }
