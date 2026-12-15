@@ -6765,7 +6765,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       ['the key can withdraw', { restrictions: { enableWithdrawals: true, ipRestrict: true } }, {}, /enableWithdrawals/],
       ['the key is not IP-restricted', { restrictions: { enableWithdrawals: false, ipRestrict: false } }, {}, /ipRestrict/],
       ['apiRestrictions cannot be read', { restrictions: 'http_401' as Restr }, {}, /apiRestrictions/],
-      ['the clock is 2000 ms off Binance', { skewMs: 2000 }, {}, /2000 ms/],
+      ['the clock is 2000 ms off Binance', { skewMs: 2000 }, {}, /ต่างจาก Binance 20\d\d ms/],
       ['LIVE_MAX_ORDER_NOTIONAL_USD is not set', {}, { LIVE_MAX_ORDER_NOTIONAL_USD: '' }, /LIVE_MAX_ORDER_NOTIONAL_USD/],
     ])('refuses a LIVE BUY without sending it when %s', async (_label, fetchOpts, cfgOver, reason) => {
       const f = routeFetch(fetchOpts as { restrictions?: Restr; skewMs?: number });
