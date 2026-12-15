@@ -9,6 +9,7 @@
 // Usage:
 //   node scripts/mutants/run.mjs                 # all entries
 //   node scripts/mutants/run.mjs reviews#3 M6a   # only entries whose id or finding matches
+//   node scripts/mutants/run.mjs --files=src/a.ts,src/a.spec.ts   # only entries whose file or spec changed (CI on PRs)
 //
 // Exit 1 when any mutant SURVIVES, is STALE (its `find` text no longer occurs exactly once,
 // so it must be re-anchored), or is INVALID (does not compile, or the clean baseline fails).
@@ -20,11 +21,21 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const registry = JSON.parse(readFileSync(join(ROOT, 'scripts/mutants/registry.json'), 'utf8'));
-const filters = process.argv.slice(2);
+const args = process.argv.slice(2);
+// --files=a.ts,b.spec.ts: only entries whose mutated file or guarding spec is in the list (CI on PRs).
+const filesArg = args.find((a) => a.startsWith('--files='));
+const changed = filesArg ? new Set(filesArg.slice('--files='.length).split(',').filter(Boolean)) : null;
+const filters = args.filter((a) => !a.startsWith('--files='));
 const entries = registry.filter(
-  (m) => filters.length === 0 || filters.some((f) => m.id === f || m.finding === f),
+  (m) =>
+    (filters.length === 0 || filters.some((f) => m.id === f || m.finding === f)) &&
+    (!changed || changed.has(m.file) || changed.has(m.spec)),
 );
 if (entries.length === 0) {
+  if (changed) {
+    console.log('no registry entry covers the changed files: nothing to run');
+    process.exit(0);
+  }
   console.error(`no registry entries match ${filters.join(' ')}`);
   process.exit(1);
 }
@@ -43,12 +54,15 @@ const LF = '\n';
 
 /** Runs one spec (optionally filtered to test names). --no-cache: a stale ts-jest cache can hide a mutant. */
 function runTests(spec, tests) {
-  const args = [jestBin, '--no-cache', '--ci', '--runInBand', '--json', spec];
+  // --outputFile: app logs on stdout can contain '{', so stdout is not a reliable JSON source.
+  const outFile = join(work, 'jest-result.json');
+  rmSync(outFile, { force: true });
+  const args = [jestBin, '--no-cache', '--ci', '--runInBand', '--json', `--outputFile=${outFile}`, spec];
   if (tests?.length) args.push('-t', tests.map(escapeRe).join('|'));
   const r = spawnSync(process.execPath, args, { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   let json = null;
   try {
-    json = JSON.parse(r.stdout.slice(r.stdout.indexOf('{')));
+    json = JSON.parse(readFileSync(outFile, 'utf8'));
   } catch {
     /* unparsable output: reported as a crash */
   }
