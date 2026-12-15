@@ -137,7 +137,10 @@ export function computeD1MacroRegime(d1Bars: CandleBar[], nowMs = Date.now()): D
 }
 
 /**
- * Strictly drops any still-forming candle whose bar end time is >= nowMs.
+ * Keeps only CLOSED candles. A bar (time = open time, seconds) is closed once its end time
+ * `time + intervalSeconds` is <= now (Binance: closeTime = openTime + interval - 1 ms), so a bar
+ * ending exactly at now is kept and any still-forming bar (end time > now) is dropped.
+ * `nowMs` is floored to whole seconds before the comparison.
  */
 export function filterClosedBars(bars: CandleBar[], intervalSeconds: number, nowMs = Date.now()): CandleBar[] {
   const nowSec = Math.floor(nowMs / 1000);
