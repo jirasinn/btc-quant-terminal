@@ -618,5 +618,109 @@
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
       "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
     ]
+  },
+  {
+    "id": "V13P8",
+    "finding": "reviews#60/#61",
+    "description": "paper open-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "V13P9",
+    "finding": "reviews#60/#61",
+    "description": "paper open-margin query ignores CLOSING",
+    "file": "src/trading/trading.service.ts",
+    "find": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN'] }, isSimulated: false },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes from bot EQUITY = free + open margin, not free balance alone"
+    ]
+  },
+  {
+    "id": "V13E5",
+    "finding": "reviews#60/#61",
+    "description": "exchange open-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const preOpenMarginRows = await this.prisma.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "        const preOpenMarginRows = await this.prisma.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "V13A10",
+    "finding": "reviews#60/#61",
+    "description": "TR uses current close not prev close",
+    "file": "src/market/indicators.ts",
+    "find": "    const prevClose = bars[i - 1].close;",
+    "replace": "    const prevClose = bars[i].close;",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A11",
+    "finding": "reviews#60/#61",
+    "description": "SL distance floored to whole $",
+    "file": "src/trading/bot.service.ts",
+    "find": "      this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;\n    const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));",
+    "replace": "      this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;\n    const slDist = Math.floor(TURTLE_SL_ATR_MULT * atr);",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A13",
+    "finding": "reviews#60/#61",
+    "description": "Wilder divisor off-by-one",
+    "file": "src/market/indicators.ts",
+    "find": "    atr = (atr * (period - 1) + trueRanges[i]) / period;",
+    "replace": "    atr = (atr * (period - 1) + trueRanges[i]) / (period + 1);",
+    "spec": "src/trading/replay.util.spec.ts",
+    "tests": [
+      "ratchets at the entry bar close like live, so the next bar is stopped at the Donchian-10 level",
+      "honours a gap-open through the stop (fills at the open)",
+      "labels TRAILING_EXIT only once the stop reached the entry (live trailLocked rule)"
+    ]
+  },
+  {
+    "id": "V13D8",
+    "finding": "reviews#60/#61",
+    "description": "equity not recomputed after skim",
+    "file": "src/trading/trading.service.ts",
+    "find": "          botEquity = botFinalFree.plus(remMargin);",
+    "replace": "          botEquity = botEquity;",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D10",
+    "finding": "reviews#60/#61",
+    "description": "remaining-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const remOpen = await tx.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "        const remOpen = await tx.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
   }
 ]
