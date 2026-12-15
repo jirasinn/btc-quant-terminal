@@ -3237,31 +3237,40 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
   });
 
   it.each([
-    // equity = ฿10,000 free + ฿2,000 open margin = ฿12,000 (initial/peak/HWM deliberately different)
-    // 1%: ฿120 -> $3.529412 / $1,900 = 0.00185758 -> floor 0.00185 (nearest 0.00186; free-only 0.00154)
-    ['1', 1900, 0.00185],
+    // equity = ฿10,000 free + ฿2,000 live margin (OPEN ฿1,200 + CLOSING ฿800) = ฿12,000 (initial/peak/HWM deliberately different);
+    // the simulated OPEN ฿50,000 and live CLOSED ฿50,000 rows must be excluded (counted -> 1x cap -> 0.00309)
+    // 1%: ฿120 -> $3.529412 / $1,900 = 0.00185758 -> floor 0.00185 (nearest 0.00186; free-only 0.00154; CLOSING ignored 0.00173)
+    ['1% of equity, stop $1,900, floored', '1', 1900, 0.00185],
     // 2%: ฿240 -> $7.058824 / $2,850 = 0.00247678 -> floor 0.00247 (nearest 0.00248); notional ~฿7,978 < 1x cap
-    ['2', 2850, 0.00247],
-  ])('reviews#60: exchange-mode ENTRY_BUY = %s%% of equity (free + open margin) / stop distance, floored', async (riskPct, slDist, expectedQty) => {
+    ['2% of equity, stop $2,850, floored', '2', 2850, 0.00247],
+    // 1%: ฿120 -> $3.529412 / $1,000 = 0.00352941 BTC -> notional 0.00352941 x 95,001 x 34 = ฿11,400.12:
+    // above free ฿10,000, below equity ฿12,000 -> SPOT 1x cap: 10,000 / (95,001 x 34 = 3,230,034) = 0.00309594
+    // -> floor 0.00309 (cap removed or measured vs equity -> 0.00352)
+    ['1% of equity, stop $1,000, SPOT 1x-capped at FREE balance, floored', '1', 1000, 0.00309],
+  ])('reviews#60: exchange-mode ENTRY_BUY = %s (equity = free + live open margin)', async (_label, riskPct, slDist, expectedQty) => {
+    const other = (id: string, status: string, isSimulated: boolean, marginThb: string) => ({
+      id,
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'MANUAL',
+      isSimulated,
+      side: 'LONG',
+      status,
+      venue: isSimulated ? 'PAPER' : 'BINANCE_TESTNET',
+      entryPrice: new Decimal('95000'),
+      quantity: new Decimal('0.0006'),
+      marginUsedThb: new Decimal(marginThb),
+      initialRiskUsd: new Decimal('1'),
+      initialRiskThb: new Decimal('34'),
+      stopLoss: new Decimal('93000'),
+      trailLocked: false,
+    });
     const prisma = makeBatch2Prisma({
       positions: [
-        {
-          id: 'pos-open-other',
-          accountId: 'personal',
-          symbol: 'BTCUSDT',
-          rule: 'MANUAL',
-          isSimulated: false,
-          side: 'LONG',
-          status: 'OPEN',
-          venue: 'BINANCE_TESTNET',
-          entryPrice: new Decimal('95000'),
-          quantity: new Decimal('0.0006'),
-          marginUsedThb: new Decimal('2000'),
-          initialRiskUsd: new Decimal('1'),
-          initialRiskThb: new Decimal('34'),
-          stopLoss: new Decimal('93000'),
-          trailLocked: false,
-        },
+        other('pos-open-other', 'OPEN', false, '1200'),
+        other('pos-closing-other', 'CLOSING', false, '800'),
+        other('pos-sim-decoy', 'OPEN', true, '50000'),
+        other('pos-closed-decoy', 'CLOSED', false, '50000'),
       ],
     });
     await (prisma as any).paperAccount.update({
