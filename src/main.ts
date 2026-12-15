@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { configuredApiKey, isProduction, productionApiKeyProblem } from './common/api-key.guard';
 import { resolveAllowedOrigins } from './common/cors.config';
+import { GLOBAL_VALIDATION_PIPE_OPTIONS } from './common/validation.config';
 
 async function bootstrap() {
   const logger = new Logger('BtcTerminal');
@@ -24,13 +25,7 @@ async function bootstrap() {
     origin: resolveAllowedOrigins(),
     credentials: true,
   });
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      forbidNonWhitelisted: true,
-      transform: true,
-    }),
-  );
+  app.useGlobalPipes(new ValidationPipe(GLOBAL_VALIDATION_PIPE_OPTIONS));
   app.enableShutdownHooks();
 
   await app.listen(port);

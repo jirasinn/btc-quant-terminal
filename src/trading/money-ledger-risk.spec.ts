@@ -12,6 +12,8 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
+import { BotService } from './bot.service';
 import { ExecutionAdapterService } from './execution.adapter';
 import { TradingService } from './trading.service';
 
@@ -397,8 +399,56 @@ describe('#70 FX basis and stale-FX entry block', () => {
     const svc = newService(prisma, makeMarket({ fxStale: true }));
     await expect(
       svc.openBotPosition({ rule: 'TURTLE_H4', side: 'LONG', entryPrice: '95000', slDistanceUsd: 1000, setupTag: 't', entryNote: 't' }),
-    ).rejects.toBeInstanceOf(ConflictException);
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(prisma.__state().positions).toHaveLength(0);
+  });
+
+  it('reviews#70: the stale-FX refusal is retry-later (503, not 409) and never blocks an exit', async () => {
+    const prisma = makeFakePrisma({
+      acc: { costModel: 'BINANCE_PERP', botBalanceThb: new Decimal('6770'), botPeakEquityThb: new Decimal('10000') },
+      positions: [livePosition()],
+    });
+    const svc = newService(prisma, makeMarket({ fxStale: true }));
+    const refusal = await svc
+      .openBotPosition({ rule: 'MANUAL', side: 'LONG', entryPrice: '95000', slDistanceUsd: 1000, explicitRiskThb: '50', setupTag: 'm', entryNote: 'm' })
+      .then(() => null, (err: unknown) => err);
+    expect(refusal).toBeInstanceOf(ServiceUnavailableException);
+    expect(refusal).not.toBeInstanceOf(ConflictException);
+    await svc.closePosition('pos-live-1', 'MANUAL', '96000');
+    expect(prisma.__state().positions[0].status).toBe('CLOSED');
+  });
+
+  it('reviews#70: a stale-FX refusal releases the bot bar claim, so the same bar opens once FX is fresh', async () => {
+    const prisma = makeFakePrisma({ acc: { costModel: 'BINANCE_PERP' } });
+    let fxStale = true;
+    const market = makeMarket();
+    (market.isFxStale as jest.Mock).mockImplementation(() => fxStale);
+    const svc = newService(prisma, market);
+    const keys = new Set<string>();
+    const redis = {
+      acquireOnceKey: jest.fn(async (k: string) => {
+        if (keys.has(k)) return false;
+        keys.add(k);
+        return true;
+      }),
+      releaseKey: jest.fn(async (k: string) => {
+        keys.delete(k);
+      }),
+      isReady: jest.fn(() => true),
+    } as unknown as RedisService;
+    const config = { get: jest.fn((_k: string, def?: string) => def) } as unknown as ConfigService;
+    const bot = new BotService(config, prisma as unknown as PrismaService, redis, market, svc, new EventEmitter2());
+    (bot as any).snapshot = { ...(bot as any).snapshot, signal: 'LONG', atr14: 500, closedBarClose: 95000, reasonTh: 'breakout' };
+    const barTime = Math.floor(Date.now() / 1000) - 4 * 3600 - 60;
+
+    expect(await bot.tryExecuteTurtleEntry('4h', barTime)).toBe(false);
+    expect(prisma.__state().positions).toHaveLength(0);
+    expect(keys.size).toBe(0);
+
+    fxStale = false;
+    expect(await bot.tryExecuteTurtleEntry('4h', barTime)).toBe(true);
+    expect(prisma.__state().positions).toHaveLength(1);
+    svc.onModuleDestroy();
   });
 
   it('books a close at the entry FX, not the current FX (THB R == USD R)', async () => {
@@ -425,6 +475,39 @@ describe('#53 pre-BUY USDT check on the exchange', () => {
     expect(exec.executeSpotOrder).not.toHaveBeenCalled();
     expect(prisma.__state().acc.circuitBreakerTripped).toBe(true);
     expect(prisma.__state().acc.circuitBreakerKind).toBe('RECONCILE_MISMATCH');
+    svc.onModuleDestroy();
+  });
+
+  // 1R = ฿100 / 34 = $2.941176 / $2,000 -> 0.00147 BTC; IOC limit 95,001 + 35 bps = 95,333.50
+  // max spend 0.00147 x 95,333.50 = 140.140245 USDT; with a 0.1% taker fee 140.280385245 USDT
+  it.each([
+    ['140.140244', 'SHORTFALL'],
+    ['140.140245', 'FEE_BAND'],
+    ['140.280385', 'FEE_BAND'],
+    ['140.280386', 'OK'],
+  ])('reviews#53: free USDT %s -> %s (only a fee-less shortfall trips RECONCILE_MISMATCH)', async (usdtFree, verdict) => {
+    const prisma = makeFakePrisma();
+    const exec = makeExchange({ usdtFree });
+    const svc = newService(prisma, makeMarket(), exec);
+    const open = svc
+      .openBotPosition({ rule: 'TURTLE_H4', side: 'LONG', entryPrice: '95001.00', slDistanceUsd: 2000, explicitRiskThb: '100', setupTag: 't', entryNote: 't' })
+      .then(() => null, (err: unknown) => err);
+    const err = await open;
+    const acc = prisma.__state().acc;
+    if (verdict === 'SHORTFALL') {
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(acc.circuitBreakerKind).toBe('RECONCILE_MISMATCH');
+    } else {
+      expect(acc.circuitBreakerTripped).toBe(false);
+    }
+    if (verdict === 'FEE_BAND') expect(err).toBeInstanceOf(ServiceUnavailableException);
+    if (verdict === 'OK') {
+      expect(err).toBeNull();
+      expect(exec.executeSpotOrder).toHaveBeenCalledTimes(1);
+      expect(exec.executeSpotOrder.mock.calls[0][0].quantityBtc).toBe('0.00147');
+    } else {
+      expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+    }
     svc.onModuleDestroy();
   });
 
@@ -651,12 +734,12 @@ describe('#63 circuit-breaker kind and reset semantics', () => {
     expect(dec(prisma.__state().acc.botPeakEquityThb).toFixed(4)).toBe('2050.0000');
   });
 
-  it('a drawdown breach at close re-labels an already-tripped OPERATIONAL breaker as DRAWDOWN', async () => {
+  it('reviews#63: a drawdown breach at close keeps an OPERATIONAL trip and its reason (no relabel), noting the drawdown once', async () => {
     const prisma = makeFakePrisma({
       acc: {
         costModel: 'BINANCE_PERP',
         circuitBreakerTripped: true,
-        circuitBreakerReason: 'Stuck CLOSING',
+        circuitBreakerReason: 'SL placement failed for pos-x',
         circuitBreakerKind: 'OPERATIONAL',
         botEnabled: false,
         botBalanceThb: new Decimal('5000'),
@@ -666,9 +749,41 @@ describe('#63 circuit-breaker kind and reset semantics', () => {
     });
     const svc = newService(prisma, makeMarket());
     await svc.closePosition('pos-live-1', 'STOP_LOSS', '93000');
+    const acc = prisma.__state().acc;
+    expect(acc.circuitBreakerTripped).toBe(true);
+    expect(acc.circuitBreakerKind).toBe('OPERATIONAL');
+    expect(String(acc.circuitBreakerReason)).toMatch(/^SL placement failed for pos-x · Drawdown แตะ \d+\.\d{2}%/);
+    // the reset still re-checks the drawdown against the kept peak: first reset refuses and converts to DRAWDOWN
+    await expect(svc.resetCircuitBreaker({ enableBot: false })).rejects.toBeInstanceOf(ConflictException);
     expect(prisma.__state().acc.circuitBreakerKind).toBe('DRAWDOWN');
-    expect(String(prisma.__state().acc.circuitBreakerReason)).toMatch(/^Drawdown /);
   });
+
+  it.each(['OPERATIONAL', 'RECONCILE_MISMATCH', 'USER_KILL'])(
+    'reviews#63: a mark-to-market breach keeps an existing %s trip and its reason; the note and the alert happen once',
+    async (kind) => {
+      // free 5,500 + margin 3,230 + unrealized -510 = 8,220 vs peak 10,000 = 17.8% >= 15%
+      const prisma = makeFakePrisma({
+        acc: {
+          botBalanceThb: new Decimal('5500'),
+          circuitBreakerTripped: true,
+          circuitBreakerReason: 'Unresolved ENTRY_BUY intents: eb_1',
+          circuitBreakerKind: kind,
+          botEnabled: false,
+        },
+        positions: [livePosition()],
+      });
+      const svc = newService(prisma, makeMarket({ tick: () => makeTick('80000.00', '80001.00') }));
+      await (svc as any).evaluateMarkToMarketDrawdown();
+      await (svc as any).evaluateMarkToMarketDrawdown();
+      const acc = prisma.__state().acc;
+      expect(acc.circuitBreakerKind).toBe(kind);
+      expect(String(acc.circuitBreakerReason)).toMatch(/^Unresolved ENTRY_BUY intents: eb_1 · Drawdown แตะ 17\.80%/);
+      expect(String(acc.circuitBreakerReason).split('Drawdown แตะ')).toHaveLength(2);
+      const cbAlerts = (svc.dispatchAlert as jest.Mock).mock.calls.filter((c) => c[1]?.event === 'CIRCUIT_BREAKER');
+      expect(cbAlerts).toHaveLength(1);
+      svc.onModuleDestroy();
+    },
+  );
 
   it('the Kill Switch stores kind USER_KILL', async () => {
     const prisma = makeFakePrisma();
@@ -858,5 +973,90 @@ describe('#52 boot sweep of a queried orphan BUY', () => {
     expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
     expect(exec.placeSpotStopLossOrder.mock.calls[0][0].quantityBtc).toBe('0.00099');
     svc.onModuleDestroy();
+  });
+});
+
+describe('reviews#52 reviews#62 guards for surviving mutants (round 2)', () => {
+  it('reviews#52: the pre-BUY cap sizes at the IOC limit plus a USDT fee, so a worst-case fill never spends more than ledger free cash', async () => {
+    // free ฿10,048.80 at 34; limit 95,333.50 (95,001 + 35 bps). Cap: 10,048.80 / (95,333.50 x 34 x 1.001) = 0.0030971 -> 0.00309.
+    // Without the fee -> 0.00310; at the entry price -> 0.00310: both overspend on a fill at the limit with a USDT fee.
+    const botFree = new Decimal('10048.80');
+    const prisma = makeFakePrisma({ acc: { botBalanceThb: botFree, botPeakEquityThb: botFree, initialBotThb: botFree } });
+    const exec = makeExchange();
+    exec.executeSpotOrder = jest.fn(async (req: Row) => {
+      const qty = new Decimal(req.quantityBtc);
+      const cumQuote = qty.mul('95333.50');
+      const fee = cumQuote.mul('0.001');
+      return {
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '5101',
+        clientOrderId: req.clientOrderId,
+        status: 'FILLED',
+        executedQtyBtc: qty.toFixed(5),
+        netReceivedQtyBtc: qty.toFixed(5),
+        avgFillPriceUsd: '95333.50',
+        cumQuoteUsd: cumQuote.toFixed(8),
+        commissionUsd: fee.toFixed(6),
+        commission: fee.toFixed(8),
+        commissionAsset: 'USDT',
+        signalPriceUsd: '95001.00',
+        slippageBps: '35.00',
+        latencyMs: 10,
+        rawFillsCount: 1,
+        executedAt: new Date().toISOString(),
+      };
+    });
+    const svc = newService(prisma, makeMarket(), exec);
+    const pos = await svc.openBotPosition({ rule: 'TURTLE_H4', side: 'LONG', entryPrice: '95001.00', slDistanceUsd: 500, setupTag: 't', entryNote: 't' });
+    expect(pos).not.toBeNull();
+    const sent = new Decimal(exec.executeSpotOrder.mock.calls[0][0].quantityBtc);
+    expect(sent.toFixed(5)).toBe('0.00309');
+    expect(sent.mul('95333.50').mul('1.001').mul(34).lte(botFree)).toBe(true);
+    expect(dec(prisma.__state().acc.botBalanceThb).gte(0)).toBe(true);
+    svc.onModuleDestroy();
+  });
+
+  it('reviews#52: myTrades covering only part of executedQty are not trusted: the estimated fee is booked, never more BTC than held', async () => {
+    const prisma = makeFakePrisma({ exchangeOrders: [{ id: 'eo-p', clientOrderId: 'eb_p_1', role: 'ENTRY_BUY', side: 'BUY', venue: 'BINANCE_TESTNET', status: 'UNKNOWN', symbol: 'BTCUSDT' }] });
+    const exec = makeExchange();
+    exec.queryOrderByClientId = jest.fn(async () => ({
+      kind: 'found',
+      order: { symbol: 'BTCUSDT', orderId: 7101, clientOrderId: 'eb_p_1', status: 'FILLED', origQty: '0.00150', executedQty: '0.00150', cummulativeQuoteQty: '142.50' },
+    }));
+    // only 0.00100 of 0.00150 BTC, fee in BNB: trusting it would book the full 0.00150 BTC with no BTC fee
+    exec.getMyTrades = jest.fn(async () => [
+      { symbol: 'BTCUSDT', id: 1, orderId: 7101, price: '95000.00', qty: '0.00100', quoteQty: '95.00', commission: '0.00010000', commissionAsset: 'BNB' },
+    ]);
+    const svc = newService(prisma, makeMarket(), exec);
+    (svc as any).unknownOrderPollDelaysMs = [0];
+    const res = await (svc as any).pollUnknownOrder('BTCUSDT', 'eb_p_1', 'eo-p', '95000.00', 'BUY', 'BINANCE_TESTNET');
+    expect(res.outcome).toBe('found');
+    expect(res.execRes.netReceivedQtyBtc).toBe('0.00149');
+    expect(new Decimal(res.execRes.commissionBtc).gt(0)).toBe(true);
+    svc.onModuleDestroy();
+  });
+
+  it('reviews#62: a merely PAUSED bot (CB clear) still lets a MANUAL exchange open through: paused is not a CB or Kill Switch', async () => {
+    const prisma = makeFakePrisma({ acc: { botEnabled: false, turtleEnabled: false } });
+    const exec = makeExchange();
+    const svc = newService(prisma, makeMarket(), exec);
+    const pos = await svc.openBotPosition({ rule: 'MANUAL', side: 'LONG', entryPrice: '95001.00', slDistanceUsd: 2000, explicitRiskThb: '100', setupTag: 'm', entryNote: 'm' });
+    expect(pos).not.toBeNull();
+    expect(exec.executeSpotOrder).toHaveBeenCalledTimes(1);
+    expect(prisma.__state().positions).toHaveLength(1);
+    svc.onModuleDestroy();
+  });
+
+  it('reviews#62: a MANUAL request of 2R (no notional or cash cap binding) is cut to exactly 1R', async () => {
+    // equity ฿100,000 x 1% = ฿1,000 = 1R = $25 at 40; SL $5,000 -> 0.005 BTC (2R would be 0.010 BTC, notional ฿38,000 < free)
+    const prisma = makeFakePrisma({
+      acc: { costModel: 'BINANCE_PERP', botBalanceThb: new Decimal('100000'), botPeakEquityThb: new Decimal('100000'), initialBotThb: new Decimal('100000') },
+    });
+    const svc = newService(prisma, makeMarket({ usdThb: '40.00' }));
+    const pos = await svc.openBotPosition({ rule: 'MANUAL', side: 'LONG', entryPrice: '95000', slDistanceUsd: 5000, explicitRiskThb: '2000', setupTag: 'm', entryNote: 'm' });
+    expect(pos).not.toBeNull();
+    const row = prisma.__state().positions[0];
+    expect(dec(row.quantity).toFixed(5)).toBe('0.00500');
+    expect(dec(row.initialRiskThb).toFixed(4)).toBe('1000.0000');
   });
 });

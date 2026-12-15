@@ -8,6 +8,12 @@ import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
 const RUN_INTEGRATION =
   process.env.RUN_INTEGRATION_TESTS === 'true' && Boolean(process.env.DATABASE_URL);
+// In CI a missing DB must fail loudly: a silently skipped suite makes every DB/trigger guard vacuous.
+if (process.env.CI === 'true' && !RUN_INTEGRATION) {
+  throw new Error(
+    'Integration suite would be skipped in CI: set RUN_INTEGRATION_TESTS=true and DATABASE_URL.',
+  );
+}
 const describeIfDb = RUN_INTEGRATION ? describe : describe.skip;
 
 describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', () => {

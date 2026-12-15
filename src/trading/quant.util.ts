@@ -9,10 +9,15 @@ export const MAX_CONCURRENT_TURTLE = 1; // Single focused BTC trend position at 
 
 export const D1_MACRO_EMA_PERIOD = 50;
 
-/** Round-trip trading cost (commission + half-spread slippage) as a fraction of notional. */
+/**
+ * Round-trip exchange commission (taker fee on both legs) as a fraction of notional.
+ * Slippage is NOT part of this rate: the replay models it separately through
+ * ReplayOptions.entrySlippageBps / stopSlippageBps (default 0 bps), and live R already uses the
+ * actual average fill prices. reviews#65
+ */
 export const COST_MODEL_ROUND_TRIP_RATE: Record<CostModel, number> = {
-  BINANCE_PERP: 0.001, // 0.10% round-trip (0.05% each side: taker + tight BTC book)
-  BINANCE_SPOT: 0.002, // 0.20% round-trip (0.10% each side: standard Spot taker)
+  BINANCE_PERP: 0.001, // 0.10% round-trip (0.05% taker fee each side)
+  BINANCE_SPOT: 0.002, // 0.20% round-trip (0.10% VIP0 Spot taker fee each side)
 };
 
 export const VENUE_ORDER_FILTERS: Record<
@@ -110,7 +115,8 @@ export interface QuantStatsSummary {
 
 /**
  * Evaluates BTC Daily Macro Trend strictly from CLOSED D1 candles (drops forming bar).
- * Verified over 3-year BTCUSDT data: D1 EMA50 cuts whipsaw losses while staying active in both Bull & Bear regimes.
+ * EMA50 was chosen in-sample on ~3 years of BTCUSDT data after comparing several variants (not out-of-sample
+ * validated). On BINANCE_SPOT (LONG only) with the macro guard on, the bot opens no trades while D1 is BEAR.
  */
 export function computeD1MacroRegime(d1Bars: CandleBar[], nowMs = Date.now()): D1MacroState {
   const closed = filterClosedBars(d1Bars, 86_400, nowMs);
@@ -136,7 +142,10 @@ export function computeD1MacroRegime(d1Bars: CandleBar[], nowMs = Date.now()): D
 }
 
 /**
- * Strictly drops any still-forming candle whose bar end time is >= nowMs.
+ * Keeps only CLOSED candles. A bar (time = open time, seconds) is closed once its end time
+ * `time + intervalSeconds` is <= now (Binance: closeTime = openTime + interval - 1 ms), so a bar
+ * ending exactly at now is kept and any still-forming bar (end time > now) is dropped.
+ * `nowMs` is floored to whole seconds before the comparison.
  */
 export function filterClosedBars(bars: CandleBar[], intervalSeconds: number, nowMs = Date.now()): CandleBar[] {
   const nowSec = Math.floor(nowMs / 1000);
@@ -295,7 +304,8 @@ export function computeRatchetedTrailingStop(
 }
 
 /**
- * Computes round-trip BTC execution cost (fees + slippage) in USD.
+ * Computes round-trip BTC commission in USD (fees only, no slippage term; see
+ * COST_MODEL_ROUND_TRIP_RATE). reviews#65
  */
 export function computeBtcTradeCostsUsd(
   entryPrice: Decimal | string | number,
@@ -406,6 +416,12 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
     } else if (r < 0) {
       losses++;
       grossLossR += Math.abs(r);
+      currentStreak = currentStreak < 0 ? currentStreak - 1 : -1;
+      if (Math.abs(currentStreak) > maxLossStreak) maxLossStreak = Math.abs(currentStreak);
+    } else {
+      // A scratch (exactly 0R) trade is not counted in losses or gross loss, but it extends a losing
+      // streak: FORWARD_TEST.md (pre-registered) counts any trade with R <= 0 as a streak loss, and so
+      // does the band in research/forward-test-band.ts. reviews#40
       currentStreak = currentStreak < 0 ? currentStreak - 1 : -1;
       if (Math.abs(currentStreak) > maxLossStreak) maxLossStreak = Math.abs(currentStreak);
     }

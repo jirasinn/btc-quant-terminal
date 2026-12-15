@@ -173,23 +173,29 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     expect(r1.shadowMonteCarlo.pValue).toBe(r2.shadowMonteCarlo.pValue);
   });
 
-  it('disallows SHORT and caps notional to 1x when replay costModel is BINANCE_SPOT', () => {
+  it('disallows SHORT when replay costModel is BINANCE_SPOT (precondition: PERP shorts the same bars)', () => {
+    // reviews#76: the old fixture never broke its 20-bar low, so it produced 0 trades on every venue.
+    // Here each 40-bar cycle falls 150/bar (> the 120 low offset, so it breaks down) and then gaps up,
+    // which stops the SHORT out. The 1x-notional cap has its own hand-computed test in replay.util.spec.ts.
     const startSec = Math.floor(Date.UTC(2026, 0, 1) / 1000);
     const d1 = makeBars(120, startSec - 70 * 86_400, 86_400, (i) => 120_000 - i * 300);
-    const h4 = makeBars(200, startSec, 4 * 3600, (i) => 90_000 - i * 100);
-    const spotRes = runBtcHistoricalReplay(h4, d1, {
+    const h4 = makeBars(200, startSec, 4 * 3600, (i) => 90_000 - 150 * (i % 40) + 2_000 * Math.floor(i / 40));
+    const baseOpts = {
       days: 30,
       initialVaultThb: 0,
       initialBotThb: 3000,
       riskPerTradePct: 2,
       skimTriggerPct: 5,
-      skimMode: 'COMPOUND',
-      maxDrawdownPct: 25,
-      costModel: 'BINANCE_SPOT',
+      skimMode: 'COMPOUND' as const,
+      maxDrawdownPct: 100,
       macroGuardEnabled: true,
       usdThb: 34,
-    });
-    expect(spotRes.trades.some((t) => t.side === 'SHORT')).toBe(false);
+    };
+    const perpRes = runBtcHistoricalReplay(h4, d1, { ...baseOpts, costModel: 'BINANCE_PERP' });
+    const spotRes = runBtcHistoricalReplay(h4, d1, { ...baseOpts, costModel: 'BINANCE_SPOT' });
+    expect(perpRes.trades.filter((t) => t.side === 'SHORT').length).toBeGreaterThan(0);
+    expect(spotRes.trades.filter((t) => t.side === 'SHORT')).toHaveLength(0);
+    expect(spotRes.trades.length).toBeLessThanOrEqual(perpRes.trades.length);
   });
 
   it('produces deterministic regimeTimingNull, mtmMaxDrawdownR, and totalRWithoutTop5 in replay (P0-2)', () => {
@@ -213,8 +219,23 @@ describe('BTC Turtle H4 + D1 Macro Quant Engine', () => {
     expect(r1.regimeTimingNull).toBeDefined();
     expect(r1.regimeTimingNull.samples).toBe(2_000);
     expect(r1.regimeTimingNull.pValue).toBe(r2.regimeTimingNull.pValue);
-    expect(typeof r1.botQuant.mtmMaxDrawdownR).toBe('number');
-    expect(typeof r1.botQuant.totalRWithoutTop5).toBe('number');
+    // reviews#76: values, not types. Independent oracles from the trade list (rounded to 2 dp per trade).
+    const rs = r1.trades.map((t) => t.rMultiple);
+    expect(rs.length).toBeGreaterThan(5); // precondition: dropping the top 5 leaves something
+    const withoutTop5 = [...rs].sort((a, b) => b - a).slice(5).reduce((a, b) => a + b, 0);
+    expect(Math.abs(r1.botQuant.totalRWithoutTop5 - withoutTop5)).toBeLessThan(0.005 * rs.length + 0.01);
+    let eq = 0;
+    let peak = 0;
+    let closedDd = 0;
+    for (const r of rs) {
+      eq += r;
+      peak = Math.max(peak, eq);
+      closedDd = Math.max(closedDd, peak - eq);
+    }
+    expect(closedDd).toBeGreaterThan(0); // precondition: the fixture has a drawdown
+    expect(Math.abs(r1.botQuant.maxDrawdownR - closedDd)).toBeLessThan(0.005 * rs.length + 0.01);
+    // MTM drawdown also sees intrabar excursions, so it can never be below the closed-trade drawdown
+    expect(r1.botQuant.mtmMaxDrawdownR).toBeGreaterThanOrEqual(r1.botQuant.maxDrawdownR);
   });
 
   it('updates HWM in COMPOUND mode on winning replay trades (E-M6)', () => {
@@ -238,7 +259,8 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       skimTriggerPct: { toString: () => '5' },
       skimMode: 'HYBRID_50_50',
       maxDrawdownPct: { toString: () => '18' },
-      costModel: 'BINANCE_PERP',
+      // Production runs BINANCE_SPOT (exchange mode forces it); PERP-only cases opt in explicitly. reviews#40
+      costModel: 'BINANCE_SPOT',
       botEnabled: true,
       turtleEnabled: true,
       macroGuardEnabled: true,
@@ -937,16 +959,19 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       usdThb: '34',
       updatedAt: new Date(t2).toISOString(),
     } as any);
-    jest.useRealTimers();
     // Positive control: happy-path ticks advance watermark!
     expect(upsertCalls.length).toBeGreaterThanOrEqual(1);
     expect(upsertCalls[upsertCalls.length - 1].getTime()).toBe(t2);
 
-    // position.findMany throws -> must NOT advance watermark
+    // position.findMany throws -> must NOT advance watermark.
+    // Keep fake time at the tick's own timestamp: with real timers this tick would be
+    // dropped as stale before findMany runs, and the assertion would pass vacuously (reviews#3).
     upsertCalls.length = 0;
-    (svc as any).prisma.position.findMany = jest.fn(async () => {
+    const throwingFindMany = jest.fn(async () => {
       throw new Error('DB blip');
     });
+    (svc as any).prisma.position.findMany = throwingFindMany;
+    jest.setSystemTime(t2 + 40_000);
     await svc.handleLiveTick({
       symbol: 'BTCUSDT',
       price: '95100',
@@ -958,6 +983,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       usdThb: '34',
       updatedAt: new Date(t2 + 40_000).toISOString(),
     } as any);
+    jest.useRealTimers();
+    // Reachability control: the tick was evaluated (not dropped as stale) and hit the failing read.
+    expect(throwingFindMany).toHaveBeenCalled();
     expect(upsertCalls).toHaveLength(0);
 
     // Monotonic watermark: older t1 < storedWatermark (t2) must NOT overwrite
@@ -1037,5 +1065,111 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
         entryNote: 'test',
       }),
     ).rejects.toThrow('stop_events insert failed');
+  });
+
+  it('ratchet: positionStopEvent.create failure rolls back the stop move and rejects; no TRAIL alert (#6)', async () => {
+    const { svc } = makeTradingMock();
+    // Committed state + a tiny tx emulation: writes inside $transaction are staged and only
+    // committed when the callback resolves, like Postgres. A stop event written outside the
+    // tx (or a swallowed create error) would leave the stop moved with no history row.
+    const committed = {
+      id: 'pos-r6',
+      venue: 'PAPER',
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      status: 'OPEN',
+      isSimulated: false,
+      trailLocked: false,
+      entryPrice: { toString: () => '90000' },
+      stopLoss: { toString: () => '88000' } as { toString(): string },
+      initialStopLoss: { toString: () => '88000' },
+      openedAt: new Date(Date.UTC(2026, 11, 8, 9, 0, 0)),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => [{ ...committed }]);
+    const createStopEvent = jest.fn(async () => {
+      throw new Error('stop_events insert failed');
+    });
+    (svc as any).prisma.$transaction = jest.fn(async (fn: any) => {
+      let staged: { toString(): string } | null = null;
+      const tx = {
+        position: {
+          updateMany: jest.fn(async ({ data }: any) => {
+            staged = data.stopLoss;
+            return { count: 1 };
+          }),
+        },
+        positionStopEvent: { create: createStopEvent },
+      };
+      const out = await fn(tx);
+      if (staged) committed.stopLoss = staged;
+      return out;
+    });
+    const alertSpy = jest.spyOn(svc as any, 'dispatchAlert').mockResolvedValue(undefined);
+
+    // Donchian low 10 = 89,000 > current stop 88,000 -> the ratchet wants to move the stop up.
+    await expect(svc.ratchetTrailingStops(96_000, 89_000)).rejects.toThrow('stop_events insert failed');
+
+    expect(createStopEvent).toHaveBeenCalledTimes(1); // reachability: the move was attempted
+    expect(committed.stopLoss.toString()).toBe('88000'); // rolled back with the failed history write
+    expect(alertSpy).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ event: 'TRAIL_LOCKED' }));
+    svc.onModuleDestroy();
+  });
+
+  it('runSerialized warns when an operation held the lock longer than 60s, and not below it (reviews#5)', async () => {
+    const { svc } = makeTradingMock();
+    const warnSpy = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+    jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 8, 10, 0, 0));
+    try {
+      const hold = (ms: number) =>
+        (svc as any).runSerialized(async () => {
+          jest.setSystemTime(Date.now() + ms); // the operation "takes" ms while holding the lock
+          return 'done';
+        });
+
+      await expect(hold(59_000)).resolves.toBe('done');
+      expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('Serialized operation took'));
+
+      await expect(hold(61_000)).resolves.toBe('done');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Serialized operation took 61000ms'));
+    } finally {
+      jest.useRealTimers();
+      svc.onModuleDestroy();
+    }
+  });
+
+  it('PAPER replay with NO stop-event history never falls back to the current (trailed) stop from openedAt (#6)', async () => {
+    const t0 = Date.UTC(2026, 11, 8, 9, 50, 0);
+    const { svc } = makeTradingMock();
+    (svc as any).prisma.runtimeState = {
+      findUnique: jest.fn(async () => ({ key: 'last_processed_tick_at', at: new Date(t0) })),
+      upsert: jest.fn(async () => ({})),
+    };
+    (svc as any).prisma.position.findMany = jest.fn(async () => [
+      {
+        id: 'pos-nohist',
+        venue: 'PAPER',
+        side: 'LONG',
+        status: 'OPEN',
+        isSimulated: false,
+        entryPrice: { toString: () => '90000' },
+        stopLoss: { toString: () => '95000' }, // trailed up from 88,000; history rows missing
+        openedAt: new Date(t0),
+      },
+    ]);
+    const historyRead = jest.fn(async () => []);
+    (svc as any).prisma.positionStopEvent = { findMany: historyRead };
+    // An old bar below the CURRENT stop (95k) but above the initial stop (88k).
+    (svc as any).market.get1mKlinesSince = jest.fn(async () => [
+      { time: Math.floor((t0 + 60_000) / 1000), open: 89900, high: 90000, low: 89500, close: 89800, volume: 1 },
+    ]);
+    const closeSpy = jest.spyOn(svc, 'closePosition').mockResolvedValue(null);
+    const errSpy = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+
+    expect(await svc.reconcileMissedStops()).toBe(0);
+
+    expect(historyRead).toHaveBeenCalled(); // reachability: the replay looked for history
+    expect(closeSpy).not.toHaveBeenCalled(); // no retroactive close at a stop that did not exist then
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('pos-nohist'));
+    svc.onModuleDestroy();
   });
 });

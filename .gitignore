@@ -7,3 +7,5 @@ coverage/
 .DS_Store
 SPEC.md
 research/data/
+.stryker-tmp/
+reports/
