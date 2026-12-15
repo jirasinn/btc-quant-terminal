@@ -215,7 +215,7 @@
     "finding": "reviews#60/#61",
     "description": "exch: apply 1x cap always",
     "file": "src/trading/trading.service.ts",
-    "find": "if (preQty.mul(entry).mul(fx).gt(preBotFree)) {",
+    "find": "if (preQty.mul(worstCaseUnitThb).gt(preBotFree)) {",
     "replace": "if (preQty.gt(0)) {",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -346,8 +346,8 @@
     "finding": "reviews#60/#61",
     "description": "DD >= -> >",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gt(maxDd)",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gt(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
@@ -399,8 +399,8 @@
     "finding": "reviews#60/#61",
     "description": "DD clause removed (wallet<=0 only)",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd) && false",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || (ddPct.gte(maxDd) && false)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -413,8 +413,8 @@
     "finding": "reviews#60/#61",
     "description": "DD requires wallet<=0 AND dd",
     "file": "src/trading/trading.service.ts",
-    "find": "(botFinalFree.lte(0) || ddPct.gte(maxDd))",
-    "replace": "(botFinalFree.lte(0) && ddPct.gte(maxDd))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) && ddPct.gte(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -427,8 +427,8 @@
     "finding": "reviews#60/#61",
     "description": "DD ceiling hard-coded 15",
     "file": "src/trading/trading.service.ts",
-    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());",
-    "replace": "const maxDd = new Decimal(15);",
+    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());\n        const ddUpdate =",
+    "replace": "const maxDd = new Decimal(15);\n        const ddUpdate =",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
@@ -441,8 +441,8 @@
     "finding": "reviews#60/#61",
     "description": "DD compares fraction vs pct",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd.div(100))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gte(maxDd.div(100))",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "does NOT trip below the ceiling (exit 89,700 -> equity ~฿867.5, DD ~13.3%) while wallet stays positive",
