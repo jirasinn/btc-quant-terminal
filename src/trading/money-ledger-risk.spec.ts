@@ -251,6 +251,8 @@ function makeExchange(opts?: { usdtFree?: string; balancesError?: Error; mode?: 
     isExchangeMode: jest.fn(() => true),
     getMode: jest.fn(() => mode),
     setLastReconciliation: jest.fn(),
+    // PR #22 exchangeInfo filter gate: entries need verified venue filters
+    getSpotSymbolFilters: jest.fn(async () => ({ tickSize: '0.01000000', stepSize: '0.00001000', minQty: '0.00001000', minNotional: '5.00000000' })),
     getExchangeBalances: jest.fn(async () => {
       if (opts?.balancesError) throw opts.balancesError;
       return { mode, balances: [{ asset: 'USDT', free: opts?.usdtFree ?? '1000', locked: '0' }] };

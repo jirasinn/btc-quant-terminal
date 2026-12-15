@@ -3205,7 +3205,7 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
 
   it('reviews#69 entry pre-check sizes the INITIAL_SL min notional on the net qty after the BTC fee and step floor', async () => {
     const prisma = makeBatch2Prisma();
-    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00'), isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()) } as unknown as MarketService;
     const execution = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getSpotSymbolFilters: jest.fn().mockResolvedValue(SPOT_FILTERS_OK),
@@ -3262,7 +3262,7 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
 
   it('exchangeInfo read failure refuses entries without tripping the breaker; a check after the recheck interval lets the entry through', async () => {
     const prisma = makeBatch2Prisma();
-    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00'), isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()) } as unknown as MarketService;
     const execution = {
       isExchangeMode: jest.fn().mockReturnValue(true),
       getSpotSymbolFilters: jest
@@ -3270,6 +3270,8 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
         .mockRejectedValueOnce(new BadRequestException('exchangeInfo HTTP 503: down'))
         .mockResolvedValue(SPOT_FILTERS_OK),
       getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      // main's reviews#53 pre-BUY USDT check reads the exchange balance before the BUY
+      getExchangeBalances: jest.fn(async () => ({ mode: 'BINANCE_TESTNET', balances: [{ asset: 'USDT', free: '100000', locked: '0' }] })),
       executeSpotOrder: jest.fn().mockRejectedValue(new ExchangeOrderRejectedError('rejected by test', 400, -2010)),
       placeSpotStopLossOrder: jest.fn(),
     } as unknown as ExecutionAdapterService;
