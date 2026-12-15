@@ -17,7 +17,11 @@ import { runBtcHistoricalReplay } from './replay.util';
  *  - first ratchet every open position with computeRatchetedTrailingStop (2-dp, like the DB), then
  *    evaluate a new entry, which fills at the next bar's open with SL = entry -/+ round2(2 x ATR14);
  *  - intrabar, the stop fills at the stop price, or at the open when the bar gaps through it.
- * It shares no code with replay.util.ts, so a rule that drifts in either engine shows up here.
+ * It re-implements only the bar walk. The indicator math (computeWilderATR / computeEMA inside the
+ * snapshot and macro helpers) and the COST / TURTLE constants are shared with replay.util.ts, so this
+ * catches drift in replay's walk (entry timing, ratchet order, gap fills, close labels, final stop) but
+ * not a bug inside those shared functions; the reference-value specs (indicators.spec, quant.util.spec)
+ * pin those.
  */
 const H4 = 4 * 3600;
 const D1 = 86_400;
@@ -70,6 +74,8 @@ interface OracleTrade {
   side: Side;
   openedAt: number;
   closedAt: number;
+  closeReason: 'STOP_LOSS' | 'TRAILING_EXIT';
+  finalSl: number;
   r: number;
 }
 
@@ -77,7 +83,8 @@ function liveStepOracle(h4: CandleBar[], d1: CandleBar[], startIdx: number, cost
   const allowShort = costModel !== 'BINANCE_SPOT';
   const rate = COST_MODEL_ROUND_TRIP_RATE[costModel];
   const trades: OracleTrade[] = [];
-  let pos: { side: Side; entry: number; sl: number; slDist: number; openedAt: number } | null = null;
+  let pos: { side: Side; entry: number; sl: number; slDist: number; openedAt: number; trailLocked: boolean } | null =
+    null;
   let pending: { side: Side; slDist: number } | null = null;
 
   for (let k = startIdx - 1; k < h4.length; k++) {
@@ -85,7 +92,14 @@ function liveStepOracle(h4: CandleBar[], d1: CandleBar[], startIdx: number, cost
     if (pending) {
       const entry = bar.open;
       const sl = pending.side === 'LONG' ? entry - pending.slDist : entry + pending.slDist;
-      pos = { side: pending.side, entry, sl: Number(sl.toFixed(2)), slDist: pending.slDist, openedAt: bar.time };
+      pos = {
+        side: pending.side,
+        entry,
+        sl: Number(sl.toFixed(2)),
+        slDist: pending.slDist,
+        openedAt: bar.time,
+        trailLocked: false,
+      };
       pending = null;
     }
     if (pos) {
@@ -98,7 +112,15 @@ function liveStepOracle(h4: CandleBar[], d1: CandleBar[], startIdx: number, cost
       if (exit !== null) {
         const gross = pos.side === 'LONG' ? exit - pos.entry : pos.entry - exit;
         const cost = ((pos.entry + exit) / 2) * rate;
-        trades.push({ side: pos.side, openedAt: pos.openedAt, closedAt: bar.time, r: (gross - cost) / pos.slDist });
+        // live closePosition: STOP_LOSS is relabelled TRAILING_EXIT once the ratchet locked profit
+        trades.push({
+          side: pos.side,
+          openedAt: pos.openedAt,
+          closedAt: bar.time,
+          r: (gross - cost) / pos.slDist,
+          closeReason: pos.trailLocked ? 'TRAILING_EXIT' : 'STOP_LOSS',
+          finalSl: pos.sl,
+        });
         pos = null;
       }
     }
@@ -119,6 +141,7 @@ function liveStepOracle(h4: CandleBar[], d1: CandleBar[], startIdx: number, cost
         snap.donchianLow10,
       );
       pos.sl = Number(next.newStopLoss.toFixed(2));
+      pos.trailLocked = pos.trailLocked || next.lockedInProfit; // same update as the live tick ratchet
     }
     if (!pos && snap.signal && snap.atr14 && k + 1 < h4.length) {
       pending = { side: snap.signal, slDist: Number((TURTLE_SL_ATR_MULT * snap.atr14).toFixed(2)) };
@@ -161,6 +184,19 @@ describe.each([
   it('agrees on R per trade within 0.02R (ATR seeding window and 2-dp rounding differ)', () => {
     oracle.forEach((t, i) => {
       expect(Math.abs(replay.trades[i].rMultiple - t.r)).toBeLessThan(0.02);
+    });
+  });
+
+  it('has no systematic R bias: signed mean dR within 0.003R (a hidden ~1 bps stop slip shows here)', () => {
+    const meanDr = oracle.reduce((a, t, i) => a + (replay.trades[i].rMultiple - t.r), 0) / oracle.length;
+    expect(Math.abs(meanDr)).toBeLessThan(0.003);
+  });
+
+  it('agrees on the close label and the final stop of every trade', () => {
+    expect(replay.trades.map((t) => t.closeReason)).toEqual(oracle.map((t) => t.closeReason));
+    oracle.forEach((t, i) => {
+      // ratcheted stops are Donchian values (identical); an unratcheted stop differs only by the ATR seed
+      expect(Math.abs(replay.trades[i].finalSl - t.finalSl) / t.finalSl).toBeLessThan(0.002);
     });
   });
 });

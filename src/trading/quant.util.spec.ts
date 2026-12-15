@@ -18,7 +18,8 @@ describe('computeQuantStats reference vector', () => {
   // equity: 2, 1, 0, 0, -1, 2, 1, 2 -> peak 2, trough -1 -> maxDD 3
   // wins 3 (gross 6), losses 4 (gross 4), one scratch trade
   // sorted desc 3,2,1,0,-1 | -1,-1,-1 -> total without top-5 = -3
-  // streaks: W, L, L(-2), scratch resets, L(-1), W, L, W -> max loss streak 2, current +1
+  // streaks: W, L, L(-2), scratch extends (-3), L(-4), W, L, W -> max loss streak 4, current +1
+  // (a 0R trade is a streak loss, R <= 0, as FORWARD_TEST.md defines it; it is not in losses)
   const r = [2, -1, -1, 0, -1, 3, -1, 1];
 
   it('computes every summary field', () => {
@@ -35,17 +36,19 @@ describe('computeQuantStats reference vector', () => {
       maxDrawdownR: 3,
       currentStreak: 1,
       maxWinStreak: 1,
-      maxLossStreak: 2,
+      maxLossStreak: 4,
       avgCostR: 0.2,
       mtmMaxDrawdownR: 3,
       totalRWithoutTop5: -3,
     });
   });
 
-  it('a 0R scratch trade breaks a running streak', () => {
-    expect(computeQuantStats([-1, -1, 0, -1]).maxLossStreak).toBe(2);
-    expect(computeQuantStats([-1, -1, 0, -1]).currentStreak).toBe(-1);
-    expect(computeQuantStats([1, 0]).currentStreak).toBe(0);
+  it('a 0R scratch trade counts as a streak loss (R <= 0, FORWARD_TEST.md) but not in losses', () => {
+    expect(computeQuantStats([-1, -1, 0, -1]).maxLossStreak).toBe(4);
+    expect(computeQuantStats([-1, -1, 0, -1]).currentStreak).toBe(-4);
+    expect(computeQuantStats([-1, -1, 0, -1]).losses).toBe(3);
+    expect(computeQuantStats([1, 0]).currentStreak).toBe(-1);
+    expect(computeQuantStats([1, 0]).maxWinStreak).toBe(1);
   });
 
   it('profit factor is null without losses; empty input is all zeros', () => {

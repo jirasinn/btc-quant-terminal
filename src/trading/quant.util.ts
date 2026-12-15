@@ -415,8 +415,11 @@ export function computeQuantStats(rMultiples: number[], costRs: number[] = []): 
       currentStreak = currentStreak < 0 ? currentStreak - 1 : -1;
       if (Math.abs(currentStreak) > maxLossStreak) maxLossStreak = Math.abs(currentStreak);
     } else {
-      // A scratch (exactly 0R) trade is neither a win nor a loss and breaks any running streak. reviews#40
-      currentStreak = 0;
+      // A scratch (exactly 0R) trade is not counted in losses or gross loss, but it extends a losing
+      // streak: FORWARD_TEST.md (pre-registered) counts any trade with R <= 0 as a streak loss, and so
+      // does the band in research/forward-test-band.ts. reviews#40
+      currentStreak = currentStreak < 0 ? currentStreak - 1 : -1;
+      if (Math.abs(currentStreak) > maxLossStreak) maxLossStreak = Math.abs(currentStreak);
     }
   }
 
