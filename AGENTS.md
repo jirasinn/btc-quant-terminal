@@ -136,6 +136,8 @@
 
 ## 8. Repo specifics (`btc-quant-terminal`)
 - **Verification commands:**
+  - `npm run verify` (guards + typecheck + lint + build + jest; the same gates CI enforces on `main`)
+  - `npm run check:guards`: no hand-made mutants (`&& false`, `|| true`) in `src/`, no `.only`/`.skip` in specs. Never mutate `src/` by hand to test a test; use a mutation tool.
   - `npx tsc --noEmit`
   - `npx jest`
   - Local integration tests (requires Postgres):

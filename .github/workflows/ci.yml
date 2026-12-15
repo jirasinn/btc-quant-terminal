@@ -50,8 +50,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx prisma generate
+      - run: npm run check:guards
       - run: npx prisma migrate deploy
+      - name: Schema drift (schema.prisma must match the migrations)
+        run: npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code
       - run: npm run typecheck
+      - run: npm run lint
       - run: npm run build
       - run: npx jest --runInBand
 
