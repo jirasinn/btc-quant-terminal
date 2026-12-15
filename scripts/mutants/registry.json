@@ -155,5 +155,41 @@
     "tests": [
       "reviews#51 a passing pre-arm is re-checked after its 10 min TTL"
     ]
+  },
+  {
+    "id": "M01",
+    "finding": "reviews#51",
+    "description": "LIVE pre-arm withdrawal check fails open when apiRestrictions omits enableWithdrawals",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "        if (r.enableWithdrawals !== false) reasons.push(",
+    "replace": "        if (r.enableWithdrawals === true) reasons.push(",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses a LIVE BUY without sending it when apiRestrictions omits enableWithdrawals"
+    ]
+  },
+  {
+    "id": "M23",
+    "finding": "reviews#51",
+    "description": "LIVE BUY USD cap measured at the reference price instead of the LIMIT price sent",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "      const notional = new Decimal(req.quantityBtc).mul(limitPriceUsd ?? req.referenceBookPriceUsd);",
+    "replace": "      const notional = new Decimal(req.quantityBtc).mul(req.referenceBookPriceUsd);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#51 the USD cap is measured at the LIMIT price sent"
+    ]
+  },
+  {
+    "id": "M14",
+    "finding": "reviews#67",
+    "description": "failed ratchet re-protect places a RESTORE_SL beside the single still-live old SL",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (inspection.live.length > 0) {",
+    "replace": "    if (inspection.live.length > 1) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#67 a failed ratchet whose cancel throws keeps the old SL live"
+    ]
   }
 ]

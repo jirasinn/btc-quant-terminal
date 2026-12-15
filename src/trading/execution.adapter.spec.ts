@@ -6763,6 +6763,8 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
 
     it.each([
       ['the key can withdraw', { restrictions: { enableWithdrawals: true, ipRestrict: true } }, {}, /enableWithdrawals/],
+      // fail closed: a reply without the field must not count as "cannot withdraw"
+      ['apiRestrictions omits enableWithdrawals', { restrictions: { enableWithdrawals: undefined, ipRestrict: true } }, {}, /enableWithdrawals/],
       ['the key is not IP-restricted', { restrictions: { enableWithdrawals: false, ipRestrict: false } }, {}, /ipRestrict/],
       ['apiRestrictions cannot be read', { restrictions: 'http_401' as Restr }, {}, /apiRestrictions/],
       ['the clock is 2000 ms off Binance', { skewMs: 2000 }, {}, /ต่างจาก Binance 20\d\d ms/],
@@ -6845,6 +6847,16 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(String((err as Error).message)).toMatch(/enableWithdrawals/);
       expect(f.calls('/sapi/v1/account/apiRestrictions')).toBe(2);
       expect(f.orderPosts()).toHaveLength(2);
+    });
+
+    it('reviews#51 the USD cap is measured at the LIMIT price sent, not the reference price', async () => {
+      const f = routeFetch();
+      const adapter = new ExecutionAdapterService(liveCfg());
+      // 0.00222 BTC: $199.80 at the $90,000 reference (under the $200 cap) but $200.50 at the $90,315 LIMIT IOC price
+      const err = await adapter.executeSpotOrder(order('BUY', '0.00222', 'b51_edge_B')).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ExchangeOrderRejectedError);
+      expect(String((err as Error).message)).toMatch(/\$200\.50 เกินเพดาน LIVE_MAX_ORDER_NOTIONAL_USD/);
+      expect(f.orderPosts()).toHaveLength(0);
     });
 
     it('testnet skips the pre-arm checks with a log line and never calls apiRestrictions', async () => {
@@ -7277,5 +7289,43 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(st.acc.circuitBreakerTripped).toBe(true);
       trading.onModuleDestroy();
     });
+  });
+
+  it('reviews#67 a failed ratchet whose cancel throws keeps the old SL live and places no RESTORE_SL beside it', async () => {
+    const SL = 'sl_pos-m14_S';
+    const book = new Map<string, { status: string }>([[SL, { status: 'NEW' }]]);
+    const prisma = makeB5Prisma({
+      positions: [makeLivePosB5('pos-m14')],
+      exchangeOrders: [{
+        id: 'eo-sl-m14', positionId: 'pos-m14', venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'INITIAL_SL', side: 'SELL',
+        clientOrderId: SL, status: 'NEW', origQty: new Decimal('0.00200'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+        createdAt: new Date('2026-12-10T00:00:01.000Z'),
+      }],
+      stopEvents: [{ id: 'se-m14', positionId: 'pos-m14', stopLoss: new Decimal('95000.00'), stopClientOrderId: SL, effectiveFrom: new Date('2026-12-10T00:00:00.000Z'), createdAt: new Date('2026-12-10T00:00:00.000Z') }],
+    });
+    const market = { getLatest: jest.fn(() => makeTickB5('99000.00', '99001.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const exec = {
+      ...execBase(),
+      queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+        const o = book.get(cid);
+        if (!o) return { kind: 'not_found' };
+        return { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 140, clientOrderId: cid, status: o.status, origQty: '0.00200', executedQty: '0', cummulativeQuoteQty: '0', stopPrice: '95000.00' } };
+      }),
+      cancelOrderByClientId: jest.fn(async () => {
+        throw new BadRequestException('Binance cancel API error (503 / code=non-json): Service Unavailable');
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET', exchangeOrderId: '1401', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '0', status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+    fastPolls(trading);
+    const alertSpy = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await trading.ratchetTrailingStops(100000, 97000);
+    expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+    expect(prisma.__getState().exchangeOrders.filter((eo: any) => eo.role === 'RESTORE_SL')).toHaveLength(0);
+    const texts = alertSpy.mock.calls.map((c: any) => `${c[1]?.title ?? ''} | ${c[1]?.description ?? ''}`);
+    expect(texts.some((t) => t.includes('ยังมี SL บน Binance') && t.includes(`มี SL บน Binance: ${SL}`))).toBe(true);
+    trading.onModuleDestroy();
   });
 });
