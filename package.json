@@ -15,6 +15,7 @@
     "check:guards": "node scripts/check-guards.mjs",
     "check:schema-drift": "prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code",
     "verify": "npm run check:guards && npm run typecheck && npm run lint && npm run build && jest --runInBand",
+    "test:mutation": "stryker run",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
     "prisma:push": "prisma db push"
@@ -41,6 +42,8 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.6",
     "@nestjs/testing": "^11.0.12",
+    "@stryker-mutator/core": "^9.6.1",
+    "@stryker-mutator/jest-runner": "^9.6.1",
     "@types/express": "^5.0.1",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.14.0",
