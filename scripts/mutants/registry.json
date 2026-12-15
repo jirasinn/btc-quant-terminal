@@ -782,5 +782,43 @@
     "tests": [
       "a MANUAL request of 2R (no notional or cash cap binding) is cut to exactly 1R"
     ]
+  },
+  {
+    "id": "M84a",
+    "finding": "reviews#84",
+    "description": "settlePositionInDb ignores the passed fill timestamp and stamps closedAt = new Date()",
+    "file": "src/trading/trading.service.ts",
+    "find": "          closedAt: closedAt && Number.isFinite(closedAt.getTime()) ? closedAt : new Date(),",
+    "replace": "          closedAt: new Date(),",
+    "spec": "src/trading/reconcile-closed-at.spec.ts",
+    "tests": [
+      "PAPER LONG reconcile stamps closedAt = barOpenMs (T0), not sync time (T0 + 3h), and preserves openedAt",
+      "Exchange reconcileMissedStops uses SL updateTime, falls back to transactTime, and falls back to sync time when both absent"
+    ]
+  },
+  {
+    "id": "M84b",
+    "finding": "reviews#84",
+    "description": "PAPER LONG reconcile drops { closedAt: new Date(barOpenMs) } when calling closePosition",
+    "file": "src/trading/trading.service.ts",
+    "find": "                if (pos.side === 'LONG' && bar.low <= sl) {\n                  const fill = bar.open <= sl ? bar.open : sl;\n                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2), { closedAt: new Date(barOpenMs) });",
+    "replace": "                if (pos.side === 'LONG' && bar.low <= sl) {\n                  const fill = bar.open <= sl ? bar.open : sl;\n                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));",
+    "spec": "src/trading/reconcile-closed-at.spec.ts",
+    "tests": [
+      "PAPER LONG reconcile stamps closedAt = barOpenMs (T0), not sync time (T0 + 3h), and preserves openedAt"
+    ]
+  },
+  {
+    "id": "M84c",
+    "finding": "reviews#84",
+    "description": "settleFromExchangeFill drops resolveBinanceOrderFillDate(filledOrder) when settling",
+    "file": "src/trading/trading.service.ts",
+    "find": "      expectedStatus,\n      booked,\n      resolveBinanceOrderFillDate(filledOrder),\n    );",
+    "replace": "      expectedStatus,\n      booked,\n    );",
+    "spec": "src/trading/reconcile-closed-at.spec.ts",
+    "tests": [
+      "Exchange reconcileMissedStops uses SL updateTime, falls back to transactTime, and falls back to sync time when both absent",
+      "Exchange reconcileExchangeState settles filled SL with updateTime (T0), not sync time"
+    ]
   }
 ]

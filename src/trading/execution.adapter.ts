@@ -75,6 +75,7 @@ export interface BinanceSpotOrderRaw {
   orderId: number | string;
   clientOrderId: string;
   transactTime?: number;
+  updateTime?: number;
   price?: string;
   stopPrice?: string;
   origQty: string;
@@ -470,6 +471,22 @@ export function checkMaxSlippage(
 }
 
 /**
+ * Resolves the exchange fill timestamp from Binance order fields (`updateTime` from query-order
+ * or `transactTime` from order-placement response), returning `undefined` when neither is present.
+ */
+export function resolveBinanceOrderFillDate(
+  raw: Pick<BinanceSpotOrderRaw, 'updateTime' | 'transactTime'>,
+): Date | undefined {
+  const ts =
+    typeof raw.updateTime === 'number' && Number.isFinite(raw.updateTime) && raw.updateTime > 0
+      ? raw.updateTime
+      : typeof raw.transactTime === 'number' && Number.isFinite(raw.transactTime) && raw.transactTime > 0
+        ? raw.transactTime
+        : null;
+  return ts !== null ? new Date(ts) : undefined;
+}
+
+/**
  * Parses Binance Spot order response (`newOrderRespType=FULL`), computing weighted average
  * fill price across `fills[]`, USD-equivalent commission, and realized adverse slippage.
  */
@@ -482,9 +499,8 @@ export function parseBinanceSpotOrderResponse(
 ): SpotOrderExecutionResult {
   const executedQty = new Decimal(raw.executedQty || '0');
   const fills = Array.isArray(raw.fills) ? raw.fills : [];
-  const executedAt = raw.transactTime
-    ? new Date(raw.transactTime).toISOString()
-    : new Date().toISOString();
+  const fillDate = resolveBinanceOrderFillDate(raw);
+  const executedAt = (fillDate ?? new Date()).toISOString();
 
   if (executedQty.lte(0)) {
     return {
