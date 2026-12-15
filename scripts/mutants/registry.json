@@ -143,5 +143,17 @@
     "tests": [
       "reviews#69 a bid far from the REST book"
     ]
+  },
+  {
+    "id": "M51a",
+    "finding": "reviews#51",
+    "description": "a passing LIVE pre-arm is cached forever (only failures re-run)",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "    if (ageMs >= (this.livePreArm.ok ? LIVE_PRE_ARM_OK_TTL_MS : LIVE_PRE_ARM_RETRY_MS)) {",
+    "replace": "    if (!this.livePreArm.ok && ageMs >= LIVE_PRE_ARM_RETRY_MS) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#51 a passing pre-arm is re-checked after its 10 min TTL"
+    ]
   }
 ]

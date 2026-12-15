@@ -6829,6 +6829,24 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(f.orderPosts()).toHaveLength(1);
     });
 
+    it('reviews#51 a passing pre-arm is re-checked after its 10 min TTL: a key that can now withdraw refuses the next BUY', async () => {
+      const f = routeFetch();
+      const adapter = new ExecutionAdapterService(liveCfg());
+      let now = Date.parse('2026-12-15T00:00:00Z');
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      expect((await adapter.executeSpotOrder(order('BUY', '0.00100', 'b51_ttl1_B'))).status).toBe('FILLED');
+      f.state.restrictions = { enableWithdrawals: true, ipRestrict: true };
+      now += 9 * 60_000;
+      expect((await adapter.executeSpotOrder(order('BUY', '0.00100', 'b51_ttl2_B'))).status).toBe('FILLED');
+      expect(f.calls('/sapi/v1/account/apiRestrictions')).toBe(1);
+      now += 60_000;
+      const err = await adapter.executeSpotOrder(order('BUY', '0.00100', 'b51_ttl3_B')).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ExchangeOrderRejectedError);
+      expect(String((err as Error).message)).toMatch(/enableWithdrawals/);
+      expect(f.calls('/sapi/v1/account/apiRestrictions')).toBe(2);
+      expect(f.orderPosts()).toHaveLength(2);
+    });
+
     it('testnet skips the pre-arm checks with a log line and never calls apiRestrictions', async () => {
       const f = routeFetch({ restrictions: { enableWithdrawals: true, ipRestrict: false } });
       const adapter = new ExecutionAdapterService(

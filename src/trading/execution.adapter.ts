@@ -30,6 +30,8 @@ export class LiveGuardRefusedError extends ExchangeOrderRejectedError {
 
 export const LIVE_PRE_ARM_MAX_CLOCK_SKEW_MS = 1_000;
 const LIVE_PRE_ARM_RETRY_MS = 60_000;
+/** A passing pre-arm is re-checked after this long: key restrictions and clock skew can change while the bot runs. */
+const LIVE_PRE_ARM_OK_TTL_MS = 10 * 60_000;
 
 export interface LivePreArmResult {
   ok: boolean;
@@ -748,10 +750,15 @@ export class ExecutionAdapterService {
     return json;
   }
 
-  /** LIVE BUY only: refuses (definite, nothing sent) until the pre-arm checks pass; a failed check re-runs at most once a minute. */
+  /**
+   * LIVE BUY only: refuses (definite, nothing sent) until the pre-arm checks pass. A failed check re-runs at most once a
+   * minute; a passing one is re-run after LIVE_PRE_ARM_OK_TTL_MS (and always at LIVE boot), so a key that gains
+   * withdrawal rights or a drifting clock refuses the next BUY.
+   */
   private async assertLivePreArmed(): Promise<void> {
     if (this.getMode() !== 'BINANCE_LIVE') return;
-    if (!this.livePreArm.ok && Date.now() - this.livePreArmCheckedMs >= LIVE_PRE_ARM_RETRY_MS) {
+    const ageMs = Date.now() - this.livePreArmCheckedMs;
+    if (ageMs >= (this.livePreArm.ok ? LIVE_PRE_ARM_OK_TTL_MS : LIVE_PRE_ARM_RETRY_MS)) {
       await this.runLivePreArmChecks();
     }
     if (!this.livePreArm.ok) {
