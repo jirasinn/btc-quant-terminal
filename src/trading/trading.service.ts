@@ -8,9 +8,11 @@ import {
   OnModuleDestroy,
   OnModuleInit,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import {
+  CircuitBreakerKind,
   CloseReason,
   CostModel,
   ExchangeOrderRole,
@@ -56,12 +58,15 @@ import {
   checkSpotStopLossMinNotional,
   computeLimitIocPrice,
   computeStopLossLimitPrice,
+  conservativeNetBuyQty,
   DEFAULT_EXIT_LADDER_RETRY_BPS,
   DEFAULT_MAX_SLIPPAGE_BPS,
   diffSpotSymbolFilters,
   evaluateReconciliationDrift,
+  evaluateUsdtCashDrift,
   ExchangeOrderRejectedError,
   ExecutionAdapterService,
+  fillsFromMyTrades,
   isInsufficientBalanceRejection,
   isPercentPriceFilterRejection,
   isProtectiveOrder,
@@ -69,8 +74,10 @@ import {
   QueryOrderResult,
   ReconciliationReport,
   SL_LIMIT_BUFFER_FALLBACK_BPS,
+  SPOT_TAKER_FEE_RATE,
   SpotOrderExecutionResult,
   StopLossOrderResult,
+  UsdtCashDrift,
 } from './execution.adapter';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
@@ -124,6 +131,239 @@ export class IncompleteCloseError extends ConflictException {
   ) {
     super(message);
   }
+}
+
+/** New non-SIM entries are refused when the USD/THB rate is older than this (reviews#70). */
+export const DEFAULT_FX_MAX_STALE_HOURS = 48;
+
+const STABLE_QUOTE_ASSETS = new Set(['USDT', 'USDC', 'FDUSD', 'BUSD']);
+
+/**
+ * Risk budget (THB) for a new entry (reviews#62). 1R = equity × riskPerTradePct / 100.
+ * MANUAL may ask for less than 1R but never more: a larger explicit value is capped to 1R.
+ * There is no 1 THB floor any more: a budget too small for the exchange minimum is skipped by
+ * applyVenueOrderFilters instead of being silently raised above riskPerTradePct.
+ */
+export function computeEntryRiskThb(params: {
+  equityThb: Decimal;
+  riskPerTradePct: Decimal;
+  rule: StrategyRule;
+  explicitRiskThb?: string | null;
+}): { riskThb: Decimal; cappedFromThb: Decimal | null } {
+  const oneR = Decimal.max(0, params.equityThb).mul(params.riskPerTradePct).div(100);
+  if (!params.explicitRiskThb) return { riskThb: oneR, cappedFromThb: null };
+  const explicit = new Decimal(params.explicitRiskThb);
+  if (params.rule === 'MANUAL' && explicit.gt(oneR)) {
+    return { riskThb: oneR, cappedFromThb: explicit };
+  }
+  return { riskThb: explicit, cappedFromThb: null };
+}
+
+export interface ExchangeEntryBooking {
+  netQtyBtc: Decimal;
+  entryFeeUsd: Decimal;
+  dustBtc: Decimal;
+  spentThb: Decimal;
+  marginThb: Decimal;
+  feeThb: Decimal;
+  dustThb: Decimal;
+}
+
+/**
+ * Books an exchange BUY from what actually filled (reviews#52):
+ * - spent    = cummulativeQuoteQty (+ commission when it was charged in the quote asset): the USDT that left the account
+ * - margin   = net BTC received (after a BTC commission, floored to the step) × average fill
+ * - fee      = BTC commission × average fill (+ quote-asset commission)
+ * - dust     = executed − BTC commission − net: BTC the account holds but cannot sell or protect
+ *              (below one step). It is an asset kept in the BTC_DUST bucket, not a loss.
+ * spent = margin + fee + dust; the margin leg absorbs the 0.0001 THB rounding so the journal sums to 0.
+ * Commission paid in BNB is stored on exchange_orders but has no USD value here (no BNB price feed).
+ */
+export function computeExchangeEntryBooking(
+  execRes: SpotOrderExecutionResult,
+  fxThb: Decimal,
+): ExchangeEntryBooking {
+  const executed = new Decimal(execRes.executedQtyBtc || '0');
+  const net = new Decimal(execRes.netReceivedQtyBtc || '0');
+  const cumQuote =
+    execRes.cumQuoteUsd && new Decimal(execRes.cumQuoteUsd).gt(0)
+      ? new Decimal(execRes.cumQuoteUsd)
+      : executed.mul(execRes.avgFillPriceUsd || '0');
+  const avg = executed.gt(0) ? cumQuote.div(executed) : new Decimal(execRes.avgFillPriceUsd || '0');
+  const asset = (execRes.commissionAsset || '').toUpperCase();
+  const commission = new Decimal(execRes.commission || '0');
+  const btcFee = execRes.commissionBtc !== undefined
+    ? new Decimal(execRes.commissionBtc)
+    : asset === 'BTC'
+      ? commission
+      : new Decimal(0);
+  const quoteFee = STABLE_QUOTE_ASSETS.has(asset) ? commission : new Decimal(0);
+  const dustBtc = Decimal.max(0, executed.minus(btcFee).minus(net));
+  const entryFeeUsd = btcFee.mul(avg).plus(quoteFee);
+  const spentThb = cumQuote.plus(quoteFee).mul(fxThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+  const feeThb = entryFeeUsd.mul(fxThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+  const dustThb = dustBtc.mul(avg).mul(fxThb).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+  return {
+    netQtyBtc: net,
+    entryFeeUsd,
+    dustBtc,
+    spentThb,
+    marginThb: spentThb.minus(feeThb).minus(dustThb),
+    feeThb,
+    dustThb,
+  };
+}
+
+/**
+ * FX basis of a position's close (reviews#70): every THB amount of one trade (margin at open, P&L and
+ * cost at close) is converted at the FX of its entry, so THB R == USD R and FX moves never leak
+ * into trade P&L. USDT capital itself is NOT revalued: the ledger is THB at historical FX, and
+ * the USDT reconcile (evaluateUsdtCashDrift) shows the gap to the exchange instead.
+ * Falls back to the current rate only for rows without an entry rate.
+ */
+export function bookingFxForPosition(
+  pos: { fxRateAtEntry?: Prisma.Decimal | Decimal | string | null },
+  currentFx: Decimal,
+): Decimal {
+  const raw = pos.fxRateAtEntry;
+  if (raw === null || raw === undefined) return currentFx;
+  const fx = new Decimal(raw.toString());
+  return fx.gt(0) ? fx : currentFx;
+}
+
+/** Owner-facing cause of a circuit-breaker trip (reviews#63); the UI shows this instead of assuming a loss. */
+export const CIRCUIT_BREAKER_KIND_TH: Record<CircuitBreakerKind, string> = {
+  DRAWDOWN: 'ขาดทุนสะสมถึงเพดาน Drawdown',
+  OPERATIONAL: 'ปัญหาทางระบบ/คำสั่งซื้อขาย (ไม่ใช่การขาดทุน)',
+  USER_KILL: 'เจ้าของสั่งหยุดฉุกเฉิน (Kill Switch)',
+  RECONCILE_MISMATCH: 'ยอดบน Exchange ไม่ตรงกับระบบ',
+};
+
+export interface LedgerInvariant {
+  key: 'JOURNAL_SUM_ZERO' | 'BOT_FREE_MATCHES_ACCOUNT' | 'VAULT_MATCHES_ACCOUNT' | 'BOT_MARGIN_MATCHES_OPEN_POSITIONS';
+  labelTh: string;
+  ledgerThb: string;
+  expectedThb: string;
+  ok: boolean;
+}
+
+/**
+ * Ledger badge invariants (reviews#71): the ledger must agree with the balances the bot trades from.
+ * - all rows sum to 0 (double entry)
+ * - Σ BOT_FREE rows == paper_accounts.bot_balance_thb
+ * - Σ VAULT rows == paper_accounts.vault_balance_thb
+ * - Σ BOT_MARGIN rows == Σ margin_used_thb of open / closing live positions
+ */
+export function evaluateLedgerInvariants(params: {
+  walletSums: Array<{ wallet: string; sumThb: string }>;
+  ledgerNetSumThb: string;
+  botBalanceThb: string;
+  vaultBalanceThb: string;
+  openMarginThb: string;
+}): LedgerInvariant[] {
+  const sumOf = (wallet: string) =>
+    params.walletSums
+      .filter((w) => w.wallet === wallet)
+      .reduce((acc, w) => acc.plus(w.sumThb || '0'), new Decimal(0));
+  const row = (key: LedgerInvariant['key'], labelTh: string, ledger: Decimal, expected: Decimal): LedgerInvariant => ({
+    key,
+    labelTh,
+    ledgerThb: ledger.toFixed(4),
+    expectedThb: expected.toFixed(4),
+    ok: ledger.toFixed(4) === expected.toFixed(4),
+  });
+  return [
+    row('JOURNAL_SUM_ZERO', 'ผลรวมสมุดบัญชีไม่เป็นศูนย์', new Decimal(params.ledgerNetSumThb), new Decimal(0)),
+    row('BOT_FREE_MATCHES_ACCOUNT', 'เงินว่างบอทในสมุดบัญชีไม่ตรงกับยอดบัญชี', sumOf('BOT_FREE'), new Decimal(params.botBalanceThb)),
+    row('VAULT_MATCHES_ACCOUNT', 'ตู้เซฟในสมุดบัญชีไม่ตรงกับยอดบัญชี', sumOf('VAULT'), new Decimal(params.vaultBalanceThb)),
+    row('BOT_MARGIN_MATCHES_OPEN_POSITIONS', 'Margin ในสมุดบัญชีไม่ตรงกับไม้ที่เปิดอยู่', sumOf('BOT_MARGIN'), new Decimal(params.openMarginThb)),
+  ];
+}
+
+/** Cumulative R drawdown over every closed live trade since the forward test started (reviews#63). */
+export function computeSinceStartDrawdownR(rMultiples: number[]) {
+  let eq = 0;
+  let peak = 0;
+  let maxDd = 0;
+  for (const r of rMultiples) {
+    eq += r;
+    if (eq > peak) peak = eq;
+    if (peak - eq > maxDd) maxDd = peak - eq;
+  }
+  return {
+    closedLiveTrades: rMultiples.length,
+    totalR: Number(eq.toFixed(2)),
+    maxDrawdownR: Number(maxDd.toFixed(2)),
+    currentDrawdownR: Number((peak - eq).toFixed(2)),
+  };
+}
+
+/** Every drawdown trip reason starts with this; it also marks a drawdown note already appended. */
+const DRAWDOWN_REASON_PREFIX = 'Drawdown แตะ';
+
+/**
+ * Account fields to write for a drawdown breach (reviews#63), or null when nothing changes.
+ * - not tripped          -> trip as DRAWDOWN with the drawdown reason
+ * - tripped as DRAWDOWN  -> nothing (already a drawdown trip)
+ * - tripped for another cause (OPERATIONAL, RECONCILE_MISMATCH, USER_KILL) -> keep that kind and
+ *   reason: it is the owner's cue (e.g. "SL placement failed", an unresolved ENTRY_BUY) and must
+ *   not be replaced by "Drawdown…". The drawdown figure is appended once (idempotent: the
+ *   mark-to-market check runs every minute). The drawdown is not lost: resetCircuitBreaker
+ *   re-checks it against the kept peak and turns the trip into DRAWDOWN at reset time.
+ */
+export function drawdownTripUpdate(
+  acc: Pick<PaperAccount, 'circuitBreakerTripped' | 'circuitBreakerKind' | 'circuitBreakerReason'>,
+  drawdownReason: string,
+): { circuitBreakerReason: string; circuitBreakerKind?: CircuitBreakerKind } | null {
+  if (!acc.circuitBreakerTripped) return { circuitBreakerReason: drawdownReason, circuitBreakerKind: 'DRAWDOWN' };
+  if (acc.circuitBreakerKind === 'DRAWDOWN') return null;
+  const prior = acc.circuitBreakerReason ?? '';
+  if (prior.includes(DRAWDOWN_REASON_PREFIX)) return null;
+  return { circuitBreakerReason: prior ? `${prior} · ${drawdownReason}` : drawdownReason };
+}
+
+export interface PreBuyUsdtCheck {
+  verdict: 'OK' | 'FEE_BAND' | 'SHORTFALL';
+  /** qty × IOC limit: the most USDT the BUY itself can take. */
+  maxSpendUsdt: Decimal;
+  /** maxSpendUsdt plus a taker fee, in case the commission were charged in USDT. */
+  withFeeUsdt: Decimal;
+}
+
+/**
+ * Pre-BUY USDT check on the exchange (reviews#53). Before the fill nobody knows which asset the
+ * commission is taken in: Binance takes a Spot BUY's fee from the asset received (BTC) or from BNB
+ * when the BNB discount is on; a USDT fee is the unusual case. So the taker fee must not decide
+ * whether the ledger and the exchange disagree:
+ * - free < qty × limit                                 -> SHORTFALL: a real mismatch, trip RECONCILE_MISMATCH
+ * - qty × limit <= free < qty × limit × (1 + taker fee) -> FEE_BAND: refuse this size (retry later), no trip
+ * - otherwise                                          -> OK
+ * The sizing cap already reserves the taker fee on the ledger side (worst-case spend <= ledger free
+ * even with a USDT fee), so the fee band is only reached when the exchange holds a hair less USDT
+ * than the ledger (FX drift, rounding): too small to call a mismatch, too tight to spend in full.
+ */
+export function evaluatePreBuyUsdt(qtyBtc: Decimal, limitPriceUsd: Decimal, freeUsdt: Decimal): PreBuyUsdtCheck {
+  const maxSpendUsdt = qtyBtc.mul(limitPriceUsd);
+  const withFeeUsdt = maxSpendUsdt.mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));
+  const verdict = freeUsdt.lt(maxSpendUsdt) ? 'SHORTFALL' : freeUsdt.lt(withFeeUsdt) ? 'FEE_BAND' : 'OK';
+  return { verdict, maxSpendUsdt, withFeeUsdt };
+}
+
+/**
+ * reviews#52: a BUY whose real commission could not be fetched (query response without fills and
+ * myTrades unavailable). Book the conservative net (taker fee deducted, rounded down to the lot
+ * step) and a modelled BTC fee, so the position and its SL never claim BTC the account lacks.
+ */
+export function applyEstimatedBuyFee(execRes: SpotOrderExecutionResult): SpotOrderExecutionResult {
+  const exec = new Decimal(execRes.executedQtyBtc || '0');
+  if (exec.lte(0)) return execRes;
+  const feeBtc = exec.mul(SPOT_TAKER_FEE_RATE);
+  return {
+    ...execRes,
+    netReceivedQtyBtc: conservativeNetBuyQty(exec),
+    commissionBtc: feeBtc.toFixed(8),
+    commissionUsd: feeBtc.mul(execRes.avgFillPriceUsd || '0').toFixed(6),
+  };
 }
 
 /** Bot-side context for the LINE daily summary (TradingService cannot see the D1 regime). */
@@ -193,6 +433,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly alertedStuckClosingIds = new Set<string>();
   private readonly alertedCrossVenueIds = new Set<string>();
   private lastReconcileFailKey: string | null = null;
+  private usdtDeficitAlerted = false;
   private crossVenueLocked = false;
   /** Exchange mode only: new entries stay refused until exchangeInfo confirms the hardcoded Spot filters. */
   private venueFilterCheck: { state: 'UNVERIFIED' | 'OK' | 'MISMATCH'; reasons: string[]; checkedMs: number } = {
@@ -234,6 +475,39 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private getConfiguredMaxSlippageBps(): number {
     const raw = Number(process.env.MAX_SLIPPAGE_BPS ?? DEFAULT_MAX_SLIPPAGE_BPS);
     return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_SLIPPAGE_BPS;
+  }
+
+  private getFxMaxStaleMs(): number {
+    const raw = Number(process.env.FX_MAX_STALE_HOURS ?? DEFAULT_FX_MAX_STALE_HOURS);
+    const hours = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_FX_MAX_STALE_HOURS;
+    return hours * 3600_000;
+  }
+
+  /** True when USD/THB was never fetched or is older than FX_MAX_STALE_HOURS (reviews#70). */
+  private isFxTooStaleForEntry(): boolean {
+    return this.market.isFxStale(this.getFxMaxStaleMs());
+  }
+
+  /**
+   * Shared entry gate for every non-SIM open (reviews#62), used by both the PAPER transaction and the
+   * exchange pre-check. A tripped Circuit Breaker (drawdown, operational, or Kill Switch) blocks
+   * every rule, MANUAL included; a paused bot only blocks automated rules.
+   * Returns false for automated rules (silent skip, as before); throws for MANUAL so the caller sees why.
+   */
+  private isEntryAllowed(
+    acc: Pick<PaperAccount, 'botEnabled' | 'turtleEnabled' | 'circuitBreakerTripped' | 'circuitBreakerReason'>,
+    rule: StrategyRule,
+  ): boolean {
+    if (acc.circuitBreakerTripped) {
+      if (rule === 'MANUAL') {
+        throw new ConflictException(
+          `Circuit Breaker / Kill Switch ทำงานอยู่ — ปฏิเสธการเปิดไม้ใหม่ทุกประเภท รวมไม้ MANUAL (${acc.circuitBreakerReason ?? 'ไม่ระบุเหตุผล'})`,
+        );
+      }
+      return false;
+    }
+    if (rule !== 'MANUAL' && (!acc.botEnabled || !acc.turtleEnabled)) return false;
+    return true;
   }
 
   private getConfiguredBaselineBtc(): Decimal {
@@ -538,7 +812,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const unrealizedUsd = latest
         ? computePositionPnl(p.side, p.entryPrice.toString(), markPrice, p.quantity.toString())
         : new Decimal(0);
-      const unrealizedThb = unrealizedUsd.mul(fx);
+      // Same FX basis as the margin and the eventual close (reviews#70): the trade's entry rate.
+      const unrealizedThb = unrealizedUsd.mul(bookingFxForPosition(p, fx));
 
       if (countsTowardBalances) {
         totalUnrealizedPnlUsd = totalUnrealizedPnlUsd.plus(unrealizedUsd);
@@ -593,6 +868,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         id: account.id,
         usdThb: fx.toFixed(2),
         fxStale: typeof this.market.isFxStale === 'function' ? this.market.isFxStale() : false,
+        fxUpdatedAt: typeof this.market.getFxUpdatedAt === 'function' ? this.market.getFxUpdatedAt() : null,
+        fxBlocksNewEntries: typeof this.market.isFxStale === 'function' ? this.isFxTooStaleForEntry() : false,
+        fxBasisNote: 'Ledger THB = USDT at the FX of each trade entry; USDT capital is not revalued',
         vaultBalanceThb: vaultThb.toFixed(2),
         vaultBalanceUsd: fx.gt(0) ? vaultThb.div(fx).toFixed(2) : '0.00',
         botFreeBalanceThb: botFreeThb.toFixed(2),
@@ -626,6 +904,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         strategyTimeframe: account.strategyTimeframe === '1h' ? '1h' : '4h',
         circuitBreakerTripped: account.circuitBreakerTripped,
         circuitBreakerReason: account.circuitBreakerReason,
+        circuitBreakerKind: account.circuitBreakerKind ?? null,
+        circuitBreakerKindTh: account.circuitBreakerKind ? CIRCUIT_BREAKER_KIND_TH[account.circuitBreakerKind] : null,
+        drawdownBasisNote: 'CB checks realized equity at every close and mark-to-market equity every minute, both against the realized peak',
         notifyChannel: account.notifyChannel,
         notifyWebhookUrl: maskWebhookUrl(account.notifyWebhookUrl),
         lineBridgeUrl: resolveLineBridgeUrl(),
@@ -837,16 +1118,47 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       );
       const liveBotEquity = new Decimal(account.botBalanceThb.toString()).plus(lockedMargin);
 
+      // reviews#63: only a DRAWDOWN trip re-anchors the peak (the owner acknowledges the loss). Resetting an
+      // OPERATIONAL / USER_KILL / RECONCILE_MISMATCH trip (or a reset while not tripped) keeps the
+      // peak, so the drawdown history cannot be wiped by an unrelated reset. If the kept peak is
+      // already past the drawdown limit the trip is re-labelled DRAWDOWN and stays tripped.
+      const reanchorPeak = account.circuitBreakerTripped && account.circuitBreakerKind === 'DRAWDOWN';
+      const keptPeak = Decimal.max(new Decimal(account.botPeakEquityThb.toString()), liveBotEquity);
+      if (!reanchorPeak) {
+        const maxDd = new Decimal(account.maxDrawdownPct.toString());
+        const ddPct = keptPeak.gt(0) ? keptPeak.minus(liveBotEquity).div(keptPeak).mul(100) : new Decimal(0);
+        if (ddPct.gte(maxDd)) {
+          const reason = `Drawdown แตะ ${ddPct.toFixed(2)}% (เกินเพดาน ${maxDd.toFixed(1)}%)`;
+          await tx.paperAccount.update({
+            where: { id: PERSONAL_ACCOUNT_ID },
+            data: {
+              botEnabled: false,
+              circuitBreakerTripped: true,
+              circuitBreakerReason: reason,
+              circuitBreakerKind: 'DRAWDOWN',
+            },
+          });
+          return { drawdownBlocked: reason };
+        }
+      }
+
       return tx.paperAccount.update({
         where: { id: PERSONAL_ACCOUNT_ID },
         data: {
           circuitBreakerTripped: false,
           circuitBreakerReason: null,
+          circuitBreakerKind: null,
           botEnabled: enableBot,
-          botPeakEquityThb: new Prisma.Decimal(liveBotEquity.toFixed(4)),
+          botPeakEquityThb: new Prisma.Decimal((reanchorPeak ? liveBotEquity : keptPeak).toFixed(4)),
         },
       });
     }, MONEY_TX_OPTIONS);
+
+    if ('drawdownBlocked' in updatedAcc) {
+      throw new ConflictException(
+        `ไม่สามารถปลดล็อก Circuit Breaker ได้: ${updatedAcc.drawdownBlocked} — เปลี่ยนเป็น Circuit Breaker ประเภท Drawdown แล้ว กดปลดล็อกอีกครั้งเพื่อยอมรับขาดทุนและตั้งจุดสูงสุดใหม่`,
+      );
+    }
 
     this.crossVenueLocked = false;
     this.lastReconcileFailKey = null;
@@ -863,6 +1175,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   async transferWallet(dto: TransferWalletDto) {
+    // reviews#53: in exchange mode this would only move numbers in the DB (no Binance transfer exists) and resize real orders.
+    this.assertSimulatedFundsMode('โอนเงินระหว่างตู้เซฟกับพอร์ตบอท');
     await this.ensureAccount();
     const amount = new Decimal(dto.amountThb).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     if (amount.lte(0)) throw new BadRequestException('จำนวนเงินต้องมากกว่า 0 บาท');
@@ -934,6 +1248,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   async depositFunds(dto: DepositVaultDto) {
+    // reviews#53: a simulated deposit in exchange mode inflates botFree and the 1R size of real orders.
+    this.assertSimulatedFundsMode('เติมเงินจำลอง');
     await this.ensureAccount();
     const amount = new Decimal(dto.amountThb).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
     if (amount.lte(0)) throw new BadRequestException('จำนวนเงินฝากต้องมากกว่า 0 บาท');
@@ -972,6 +1288,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }, MONEY_TX_OPTIONS);
 
     return this.getAccountState();
+  }
+
+  private assertSimulatedFundsMode(actionTh: string): void {
+    if (this.execution?.isExchangeMode()) {
+      throw new BadRequestException(
+        `ห้าม${actionTh}ในโหมด ${this.execution.getMode()}: ยอดเงินต้องมาจาก Binance เท่านั้น (ฝาก/ถอน USDT บน Binance แล้วกด Reconcile)`,
+      );
+    }
   }
 
   private isFreshQuote(latest: BtcTick | null): latest is BtcTick {
@@ -1023,6 +1347,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     if (!isSimulated && this.execution?.isExchangeMode()) {
       await this.assertVenueFiltersVerified();
     }
+    if (!isSimulated && this.isFxTooStaleForEntry()) {
+      // reviews#70: sizing and the THB ledger depend on USD/THB; a stale/fallback rate must not size a new trade.
+      // Retryable (503, never 409): the bot keeps its once-per-bar claim only on a ConflictException, so a
+      // 409 here would drop the bar's signal for good. Exits never pass through this gate.
+      throw new ServiceUnavailableException(
+        `อัตราแลกเปลี่ยน USD/THB ไม่อัปเดตเกิน ${this.getFxMaxStaleMs() / 3600_000} ชม. (อัปเดตล่าสุด ${this.market.getFxUpdatedAt() ?? 'ไม่เคย'}) — ปฏิเสธการเปิดไม้ใหม่ชั่วคราว ลองใหม่เมื่อ FX อัปเดต`,
+      );
+    }
     const fx = new Decimal(this.market.getUsdThb());
     let entry = new Decimal(params.entryPrice);
     const slDist = new Decimal(params.slDistanceUsd);
@@ -1055,10 +1387,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
           const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
 
-          if (!preExecuted && !isSimulated && params.rule !== 'MANUAL') {
-            if (!acc.botEnabled || !acc.turtleEnabled || acc.circuitBreakerTripped) {
-              return null;
-            }
+          if (!preExecuted && !isSimulated && !this.isEntryAllowed(acc, params.rule)) {
+            return null;
           }
 
           if (!preExecuted && !isSimulated && params.liveGuards) {
@@ -1087,14 +1417,25 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           const botFree = new Decimal(acc.botBalanceThb.toString());
           const botEquityBase = botFree.plus(marginInUse);
           const riskPct = new Decimal(acc.riskPerTradePct.toString());
-          const defaultRiskThb = Decimal.max(new Decimal('1'), botEquityBase.mul(riskPct).div(100));
-          let riskThb = params.explicitRiskThb
-            ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
-            : defaultRiskThb;
+          const riskBudget = computeEntryRiskThb({
+            equityThb: botEquityBase,
+            riskPerTradePct: riskPct,
+            rule: params.rule,
+            explicitRiskThb: params.explicitRiskThb,
+          });
+          // A zero budget (no equity) is refused by the bot-wallet checks / venue filters below.
+          // SIM trades move no money: keep their old 1 THB floor so they never size to 0 BTC.
+          let riskThb = isSimulated ? Decimal.max(new Decimal('1'), riskBudget.riskThb) : riskBudget.riskThb;
+          if (!preExecuted && !isSimulated && riskBudget.cappedFromThb) {
+            this.logger.warn(
+              `MANUAL riskThb ${riskBudget.cappedFromThb.toFixed(2)} capped to 1R = ${riskThb.toFixed(2)} THB (${riskPct.toFixed(2)}% of equity)`,
+            );
+          }
           let riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');
           let quantityBtc = riskUsd.div(slDist);
           let notionalThb = quantityBtc.mul(finalEntry).mul(fx);
           let marginNeeded = new Decimal(0);
+          const booking = preExecuted ? computeExchangeEntryBooking(preExecuted, fx) : null;
 
           if (!isSimulated) {
             if (acc.costModel === 'BINANCE_SPOT' && params.side === 'SHORT') {
@@ -1126,7 +1467,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             riskUsd = quantityBtc.mul(slDist);
             riskThb = riskUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
 
-            if (acc.costModel === 'BINANCE_SPOT') {
+            if (booking) {
+              // reviews#52: margin is what the BTC position actually cost, not net qty × price clamped to botFree.
+              marginNeeded = booking.marginThb;
+            } else if (acc.costModel === 'BINANCE_SPOT') {
               marginNeeded = Decimal.min(Decimal.max(0, botFree), notionalThb).toDecimalPlaces(4, Decimal.ROUND_DOWN);
             } else {
               marginNeeded = Decimal.max(riskThb.mul(2), notionalThb.div(5)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
@@ -1152,6 +1496,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               initialRiskUsd: new Prisma.Decimal(riskUsd.toFixed(6)),
               initialRiskThb: new Prisma.Decimal(riskThb.toFixed(4)),
               fxRateAtEntry: new Prisma.Decimal(fx.toFixed(4)),
+              ...(booking ? { entryFeeUsd: new Prisma.Decimal(booking.entryFeeUsd.toFixed(6)) } : {}),
               initialStopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
               stopLoss: new Prisma.Decimal(slPrice.toFixed(2)),
               takeProfit: tpPrice ? new Prisma.Decimal(tpPrice.toFixed(2)) : null,
@@ -1184,7 +1529,47 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             });
           }
 
-          if (!isSimulated && marginNeeded.gt(0)) {
+          if (!isSimulated && booking && booking.spentThb.gt(0)) {
+            // reviews#52: BOT_FREE pays the USDT that actually left the exchange account.
+            const nextBotFree = botFree.minus(booking.spentThb);
+            if (nextBotFree.lt(0)) {
+              this.logger.error(
+                `Exchange BUY spent ฿${booking.spentThb.toFixed(4)} > ledger botFree ฿${botFree.toFixed(4)} — booking reality (botFree ${nextBotFree.toFixed(4)})`,
+              );
+            }
+            // Dust leaves tradeable equity without being a loss: move peak/HWM down by the same amount
+            // (same treatment as a profit skim) so it never shows up as drawdown.
+            const peakAfter = new Decimal(acc.botPeakEquityThb.toString()).minus(booking.dustThb);
+            const hwmAfter = new Decimal(acc.botHighWaterMarkThb.toString()).minus(booking.dustThb);
+            await tx.paperAccount.update({
+              where: { id: PERSONAL_ACCOUNT_ID },
+              data: {
+                botBalanceThb: new Prisma.Decimal(nextBotFree.toFixed(4)),
+                ...(booking.dustThb.gt(0)
+                  ? {
+                      botPeakEquityThb: new Prisma.Decimal(Decimal.max(0, peakAfter).toFixed(4)),
+                      botHighWaterMarkThb: new Prisma.Decimal(Decimal.max(0, hwmAfter).toFixed(4)),
+                    }
+                  : {}),
+              },
+            });
+            await tx.ledgerEntry.createMany({
+              data: buildBalancedJournalRows(
+                PERSONAL_ACCOUNT_ID,
+                [
+                  { wallet: 'BOT_FREE', type: 'MARGIN_LOCK', amountThb: booking.spentThb.neg(), balanceAfter: nextBotFree, memo: `จ่าย USDT จริงซื้อ ${preExecuted!.executedQtyBtc} BTC (${params.rule}) orderId=${preExecuted!.exchangeOrderId}` },
+                  { wallet: 'BOT_MARGIN', type: 'MARGIN_LOCK', amountThb: marginNeeded, memo: `Margin ไม้ ${params.side} ${booking.netQtyBtc.toFixed(5)} BTC @ $${finalEntry.toFixed(2)}` },
+                  ...(booking.feeThb.gt(0)
+                    ? [{ wallet: 'FEES' as const, type: 'EXECUTION_FEE' as const, amountThb: booking.feeThb, memo: `ค่าธรรมเนียมซื้อจริง ${preExecuted!.commission ?? '0'} ${preExecuted!.commissionAsset ?? ''}`.trim() }]
+                    : []),
+                  ...(booking.dustThb.gt(0)
+                    ? [{ wallet: 'BTC_DUST' as const, type: 'MARGIN_LOCK' as const, amountThb: booking.dustThb, memo: `BTC dust ${booking.dustBtc.toFixed(8)} BTC (ต่ำกว่า 1 step ขาย/วาง SL ไม่ได้ — เป็นทรัพย์สิน ไม่ใช่ขาดทุน)` }]
+                    : []),
+                ],
+                pos.id,
+              ),
+            });
+          } else if (!isSimulated && marginNeeded.gt(0)) {
             const nextBotFree = botFree.minus(marginNeeded);
             await tx.paperAccount.update({
               where: { id: PERSONAL_ACCOUNT_ID },
@@ -1245,6 +1630,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 botEnabled: false,
                 circuitBreakerTripped: true,
                 circuitBreakerReason: `Orphan Fill: Binance orderId=${preExecuted.exchangeOrderId} สำเร็จแต่บันทึก DB ไม่สำเร็จ`,
+                circuitBreakerKind: 'OPERATIONAL',
               },
             });
           } catch {
@@ -1307,7 +1693,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         const preAcc = await this.prisma.paperAccount.findUniqueOrThrow({
           where: { id: PERSONAL_ACCOUNT_ID },
         });
-        if (params.rule !== 'MANUAL' && (!preAcc.botEnabled || !preAcc.turtleEnabled || preAcc.circuitBreakerTripped)) {
+        if (!this.isEntryAllowed(preAcc, params.rule)) {
           return null;
         }
         if (preAcc.costModel !== 'BINANCE_SPOT') {
@@ -1367,14 +1753,36 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         }
         const preEquity = preBotFree.plus(preMarginInUse);
         const preRiskPct = new Decimal(preAcc.riskPerTradePct.toString());
-        const preDefaultRisk = Decimal.max(new Decimal('1'), preEquity.mul(preRiskPct).div(100));
-        const preRiskThb = params.explicitRiskThb
-          ? Decimal.max(new Decimal('1'), new Decimal(params.explicitRiskThb))
-          : preDefaultRisk;
+        const preBudget = computeEntryRiskThb({
+          equityThb: preEquity,
+          riskPerTradePct: preRiskPct,
+          rule: params.rule,
+          explicitRiskThb: params.explicitRiskThb,
+        });
+        const preRiskThb = preBudget.riskThb;
+        if (preBudget.cappedFromThb) {
+          this.logger.warn(
+            `MANUAL riskThb ${preBudget.cappedFromThb.toFixed(2)} capped to 1R = ${preRiskThb.toFixed(2)} THB (${preRiskPct.toFixed(2)}% of equity)`,
+          );
+        }
+        if (preRiskThb.lte(0)) {
+          if (params.rule === 'MANUAL') {
+            throw new BadRequestException('ความเสี่ยงต่อไม้ (riskThb) ต้องมากกว่า 0 บาท');
+          }
+          this.logger.warn('Risk budget is 0 THB — skipping entry');
+          return null;
+        }
         const preRiskUsd = fx.gt(0) ? preRiskThb.div(fx) : new Decimal('0.3');
+        const maxSlipBps = this.getConfiguredMaxSlippageBps();
+        const buyLimitPrice = new Decimal(computeLimitIocPrice('BUY', params.entryPrice, maxSlipBps));
+        // Worst-case USDT for the IOC BUY: every unit at the limit price plus a taker fee in USDT. The fee
+        // stays in the cap on purpose (spend <= ledger free whatever asset the fee is taken in); the
+        // exchange-side check below trips only on the fee-less spend (evaluatePreBuyUsdt).
+        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));
         let preQty = preRiskUsd.div(slDist);
-        if (preQty.mul(entry).mul(fx).gt(preBotFree)) {
-          preQty = preBotFree.div(entry.mul(fx));
+        if (preQty.mul(worstCaseUnitThb).gt(preBotFree)) {
+          // reviews#52: cap so the real spend (booked as margin) can never exceed the ledger's free cash.
+          preQty = preBotFree.div(worstCaseUnitThb);
         }
         const preFiltered = applyVenueOrderFilters(preQty, entry, preAcc.costModel);
         if (!preFiltered.executable) {
@@ -1400,12 +1808,45 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           return null;
         }
 
+        // reviews#53: the exchange must hold the USDT the ledger thinks the bot has. A shortfall means the
+        // ledger and Binance disagree: refuse, alert and lock (never trade around it). See evaluatePreBuyUsdt
+        // for why only the fee-less spend trips the breaker.
+        let exchangeFreeUsdt: Decimal;
+        try {
+          const { balances } = await this.execution!.getExchangeBalances();
+          exchangeFreeUsdt = new Decimal(balances.find((b) => b.asset.toUpperCase() === 'USDT')?.free ?? '0');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(`Pre-BUY USDT balance check failed: ${msg}`);
+          throw new ServiceUnavailableException(`อ่านยอด USDT จาก Binance ไม่สำเร็จก่อนส่งคำสั่งซื้อ — ยกเลิกรอบนี้ (${msg})`);
+        }
+        const usdtCheck = evaluatePreBuyUsdt(preFiltered.qty, buyLimitPrice, exchangeFreeUsdt);
+        if (usdtCheck.verdict === 'SHORTFALL') {
+          const detail = `ต้องใช้ ~$${usdtCheck.maxSpendUsdt.toFixed(2)} แต่ USDT ว่างบน Binance มี $${exchangeFreeUsdt.toFixed(2)} (สมุดบัญชีบอทมี ฿${preBotFree.toFixed(2)})`;
+          await this.tripUnprotectedStopBreaker(
+            preAcc,
+            '🚨 USDT บน Binance ไม่พอสำหรับคำสั่งซื้อ — ล็อกบอท',
+            `ปฏิเสธ BUY ${preFiltered.qty.toFixed(5)} BTC: ${detail}`,
+            `Pre-BUY USDT shortfall: need ${usdtCheck.maxSpendUsdt.toFixed(2)} USDT, free ${exchangeFreeUsdt.toFixed(2)} USDT`,
+            undefined,
+            'RECONCILE_MISMATCH',
+          );
+          throw new ConflictException(`USDT บน Binance ไม่พอ: ${detail}`);
+        }
+        if (usdtCheck.verdict === 'FEE_BAND') {
+          this.logger.warn(
+            `Pre-BUY USDT inside the fee band: max spend ${usdtCheck.maxSpendUsdt.toFixed(2)}, with fee ${usdtCheck.withFeeUsdt.toFixed(2)}, free ${exchangeFreeUsdt.toFixed(2)} USDT — refusing this size, no trip`,
+          );
+          throw new ServiceUnavailableException(
+            `USDT ว่างบน Binance ($${exchangeFreeUsdt.toFixed(2)}) พอสำหรับราคา Limit ($${usdtCheck.maxSpendUsdt.toFixed(2)}) แต่ไม่พอเผื่อค่าธรรมเนียม ($${usdtCheck.withFeeUsdt.toFixed(2)}) — ไม่ส่งคำสั่งรอบนี้ ไม่ล็อกบอท`,
+          );
+        }
+
         const latestQuote = this.market.getLatest();
         const quoteAgeMs =
           latestQuote?.updatedAt && Number.isFinite(Date.parse(latestQuote.updatedAt))
             ? Math.max(0, Date.now() - Date.parse(latestQuote.updatedAt))
             : null;
-        const maxSlipBps = this.getConfiguredMaxSlippageBps();
         const intent = await this.createOrderIntent({
           positionId: null,
           venue: targetVenue,
@@ -1413,7 +1854,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           side: 'BUY',
           prefix: 'eb',
           origQty: preFiltered.qty.toFixed(5),
-          requestedLimit: computeLimitIocPrice('BUY', params.entryPrice, maxSlipBps),
+          requestedLimit: buyLimitPrice.toFixed(2),
           refPriceAtSend: params.entryPrice,
           quoteAgeMs,
         });
@@ -2477,16 +2918,23 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           avgPartialExit,
           totalSoldNow.toString(),
         );
-        const activeCostUsd = computeBtcTradeCostsUsd(
-          lockedPos.entryPrice.toString(),
-          avgPartialExit,
-          totalSoldNow.toString(),
-          acc.costModel,
-        );
+        // reviews#52: when the real entry commission was journaled at open, this close books only the exit
+        // side; the remaining entry fee shrinks with the remaining quantity (see update below).
+        const bookedEntryFeeUsd = lockedPos.entryFeeUsd != null ? new Decimal(lockedPos.entryFeeUsd.toString()) : null;
+        const activeCostUsd = bookedEntryFeeUsd
+          ? new Decimal(avgPartialExit).mul(totalSoldNow).mul(SPOT_TAKER_FEE_RATE)
+          : computeBtcTradeCostsUsd(
+              lockedPos.entryPrice.toString(),
+              avgPartialExit,
+              totalSoldNow.toString(),
+              acc.costModel,
+            );
         const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
-        const costThb = activeCostUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        const grossPnlThb = grossPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-        const netPnlThb = netPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        // reviews#70: same entry-FX basis as settlePositionInDb.
+        const fxBook = bookingFxForPosition(lockedPos, fx);
+        const costThb = activeCostUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        const grossPnlThb = grossPnlUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+        const netPnlThb = netPnlUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
 
         const botFree = new Decimal(acc.botBalanceThb.toString());
         const botAfterRelease = botFree.plus(releasedMargin);
@@ -2513,6 +2961,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             marginUsedThb: new Prisma.Decimal(remainingMargin.toFixed(4)),
             initialRiskUsd: new Prisma.Decimal(remRiskUsd.toFixed(6)),
             initialRiskThb: new Prisma.Decimal(remRiskThb.toFixed(4)),
+            ...(bookedEntryFeeUsd
+              ? { entryFeeUsd: new Prisma.Decimal(bookedEntryFeeUsd.mul(remainingFraction).toFixed(6)) }
+              : {}),
             stopLoss: slRestored ? new Prisma.Decimal(restoreStopPrice) : lockedPos.stopLoss,
             status: nextStatus,
           },
@@ -2525,6 +2976,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             botEnabled: false,
             circuitBreakerTripped: true,
             circuitBreakerReason: cbReason,
+            circuitBreakerKind: 'OPERATIONAL',
           },
         });
         for (const item of markBookedOrders) {
@@ -2577,6 +3029,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           botEnabled: false,
           circuitBreakerTripped: true,
           circuitBreakerReason: cbReason,
+          circuitBreakerKind: 'OPERATIONAL',
         },
       });
       if (slRestored) {
@@ -2683,7 +3136,18 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const grossPnlUsd = computePositionPnl(pos.side, pos.entryPrice.toString(), exitStr, pos.quantity.toString());
       const costPerpUsd = computeBtcTradeCostsUsd(pos.entryPrice.toString(), exitStr, pos.quantity.toString(), 'BINANCE_PERP');
       const costSpotUsd = computeBtcTradeCostsUsd(pos.entryPrice.toString(), exitStr, pos.quantity.toString(), 'BINANCE_SPOT');
-      const activeCostUsd = acc.costModel === 'BINANCE_SPOT' ? costSpotUsd : costPerpUsd;
+      // reviews#52: exchange positions booked their real entry commission at open (FEES leg). The close then
+      // books only the exit side (modelled taker fee — the real SELL commission is not threaded through
+      // the close paths yet; the USDT reconcile shows any residual). Legacy rows (entryFeeUsd NULL)
+      // keep the modelled round-trip cost.
+      const bookedEntryFeeUsd = pos.entryFeeUsd != null ? new Decimal(pos.entryFeeUsd.toString()) : null;
+      const exitFeeUsd = exitPrice.mul(pos.quantity.toString()).mul(SPOT_TAKER_FEE_RATE);
+      const activeCostUsd = bookedEntryFeeUsd
+        ? bookedEntryFeeUsd.plus(exitFeeUsd)
+        : acc.costModel === 'BINANCE_SPOT'
+          ? costSpotUsd
+          : costPerpUsd;
+      const closeLegCostUsd = bookedEntryFeeUsd ? exitFeeUsd : activeCostUsd;
 
       const netPnlUsd = grossPnlUsd.minus(activeCostUsd);
       const initRiskUsd = new Decimal(pos.initialRiskUsd.toString());
@@ -2691,9 +3155,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const altPerpR = initRiskUsd.gt(0) ? grossPnlUsd.minus(costPerpUsd).div(initRiskUsd) : new Decimal(0);
       const altSpotR = initRiskUsd.gt(0) ? grossPnlUsd.minus(costSpotUsd).div(initRiskUsd) : new Decimal(0);
 
-      const costThb = activeCostUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-      const netPnlThb = netPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-      const grossPnlThb = grossPnlUsd.mul(fx).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      // reviews#70: the whole trade is booked at its entry FX (see bookingFxForPosition).
+      const fxBook = bookingFxForPosition(pos, fx);
+      const costThb = activeCostUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const netPnlThb = netPnlUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const grossPnlThb = grossPnlUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      // Amounts of THIS close journal (the entry fee, if any, was already journaled at open).
+      const closeCostThb = closeLegCostUsd.mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const closeNetPnlThb = grossPnlUsd.minus(closeLegCostUsd).mul(fxBook).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
 
       const finalReason: CloseReason =
         reason === 'STOP_LOSS' && pos.trailLocked ? 'TRAILING_EXIT' : reason;
@@ -2748,14 +3217,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         const margin = new Decimal(pos.marginUsedThb.toString());
         const botFree = new Decimal(acc.botBalanceThb.toString());
         const botAfterRelease = botFree.plus(margin);
-        let botFinalFree = botAfterRelease.plus(netPnlThb);
+        let botFinalFree = botAfterRelease.plus(closeNetPnlThb);
         let vaultFinal = new Decimal(acc.vaultBalanceThb.toString());
 
         const closeLegs = buildPositionCloseLegs({
           marginThb: margin,
           grossPnlThb,
-          costThb,
-          netPnlThb,
+          costThb: closeCostThb,
+          netPnlThb: closeNetPnlThb,
           botAfterRelease,
           botFinalFree,
           releaseMemo: `คืน Margin ปิดไม้ ${pos.side} BTC (${finalReason})`,
@@ -2805,11 +3274,18 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           });
         }
 
+        // Drawdown basis (reviews#63): realized bot equity (free + locked margin) at every close, against the
+        // realized peak. evaluateMarkToMarketDrawdown() checks the same peak with unrealized P&L every
+        // minute. A breach while already tripped for another cause keeps that cause's kind and reason
+        // and only appends the drawdown figure (drawdownTripUpdate); the reset still re-checks the
+        // drawdown against the kept peak, so the trip cannot be cleared as if it were operational.
         const ddPct = nextPeak.gt(0) ? nextPeak.minus(botEquity).div(nextPeak).mul(100) : new Decimal(0);
         const maxDd = new Decimal(acc.maxDrawdownPct.toString());
-        if (!acc.circuitBreakerTripped && (botFinalFree.lte(0) || ddPct.gte(maxDd))) {
-          trippedNow = true;
-        }
+        const ddUpdate =
+          botFinalFree.lte(0) || ddPct.gte(maxDd)
+            ? drawdownTripUpdate(acc, `${DRAWDOWN_REASON_PREFIX} ${ddPct.toFixed(2)}% (เกินเพดาน ${maxDd.toFixed(1)}%)`)
+            : null;
+        trippedNow = ddUpdate !== null;
 
         await tx.paperAccount.update({
           where: { id: PERSONAL_ACCOUNT_ID },
@@ -2818,13 +3294,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             botBalanceThb: new Prisma.Decimal(botFinalFree.toFixed(4)),
             botHighWaterMarkThb: new Prisma.Decimal(nextHwm.toFixed(4)),
             botPeakEquityThb: new Prisma.Decimal(nextPeak.toFixed(4)),
-            ...(trippedNow
-              ? {
-                  botEnabled: false,
-                  circuitBreakerTripped: true,
-                  circuitBreakerReason: `Drawdown แตะ ${ddPct.toFixed(2)}% (เกินเพดาน ${maxDd.toFixed(1)}%)`,
-                }
-              : {}),
+            ...(ddUpdate ? { botEnabled: false, circuitBreakerTripped: true, ...ddUpdate } : {}),
           },
         });
       }
@@ -2856,7 +3326,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       void this.dispatchAlert(result.acc, {
         event: 'CIRCUIT_BREAKER',
         title: 'Circuit Breaker ทำงาน — หยุดบอท BTC อัตโนมัติ',
-        description: `พอร์ตบอท Drawdown เกินเพดาน ${Number(result.acc.maxDrawdownPct).toFixed(1)}% ระบบหยุดเปิดไม้ใหม่เพื่อปกป้องเงินทุนแล้ว`,
+        description: result.acc.circuitBreakerTripped
+          ? `พอร์ตบอท Drawdown เกินเพดาน ${Number(result.acc.maxDrawdownPct).toFixed(1)}% ระหว่างที่ Circuit Breaker ล็อกอยู่แล้ว — สาเหตุเดิมยังอยู่: ${result.acc.circuitBreakerReason ?? 'ไม่ระบุ'}`
+          : `พอร์ตบอท Drawdown เกินเพดาน ${Number(result.acc.maxDrawdownPct).toFixed(1)}% ระบบหยุดเปิดไม้ใหม่เพื่อปกป้องเงินทุนแล้ว`,
         color: 'bad',
       });
     }
@@ -2961,6 +3433,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      // reviews#71: ledger_entries refuse DELETE unless this transaction opts in (transaction-local setting).
+      await tx.$queryRaw`SELECT set_config('app.allow_ledger_reset', 'on', true)`;
       await tx.shadowTrade.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID } });
       await tx.exchangeOrder.deleteMany({ where: { venue: 'PAPER' } });
       await tx.position.deleteMany({ where: { accountId: PERSONAL_ACCOUNT_ID, venue: 'PAPER' } });
@@ -2978,6 +3452,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           ...(dto.skimMode ? { skimMode: dto.skimMode } : {}),
           circuitBreakerTripped: false,
           circuitBreakerReason: null,
+          circuitBreakerKind: null,
           botEnabled: true,
         },
       });
@@ -2999,7 +3474,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const account = await this.ensureAccount();
     const isSimulatedFilter = mode === 'live' ? false : mode === 'sim' ? true : undefined;
 
-    const [closedPositions, shadowTrades, ledgerEntries, ledgerSumRow] = await Promise.all([
+    const [closedPositions, shadowTrades, ledgerEntries, ledgerSumRow, walletSums, openMarginAgg, liveRs] = await Promise.all([
       this.prisma.position.findMany({
         where: {
           accountId: PERSONAL_ACCOUNT_ID,
@@ -3028,6 +3503,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         _sum: { amountThb: true },
         _count: { id: true },
       }),
+      this.prisma.ledgerEntry.groupBy({
+        by: ['wallet'],
+        where: { accountId: PERSONAL_ACCOUNT_ID },
+        _sum: { amountThb: true },
+      }),
+      this.prisma.position.aggregate({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
+        _sum: { marginUsedThb: true },
+      }),
+      // reviews#63: every closed live trade since the forward test started (not capped at 200).
+      this.prisma.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED', isSimulated: false },
+        orderBy: { closedAt: 'asc' },
+        select: { rMultiple: true },
+      }),
     ]);
 
     const chronological = [...closedPositions].reverse();
@@ -3047,6 +3537,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     );
 
     const ledgerNetSum = new Decimal(ledgerSumRow._sum.amountThb?.toString() ?? '0').toFixed(4);
+    const invariants = evaluateLedgerInvariants({
+      walletSums: walletSums.map((w) => ({ wallet: w.wallet, sumThb: w._sum.amountThb?.toString() ?? '0' })),
+      ledgerNetSumThb: ledgerNetSum,
+      botBalanceThb: account.botBalanceThb.toString(),
+      vaultBalanceThb: account.vaultBalanceThb.toString(),
+      openMarginThb: openMarginAgg._sum.marginUsedThb?.toString() ?? '0',
+    });
+    const sinceStart = computeSinceStartDrawdownR(liveRs.map((p) => Number(p.rMultiple ?? 0)));
     const activeVenue = getVenueLabel(this.getActiveVenue());
 
     return {
@@ -3059,6 +3557,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         liveClosedTrades: await this.countForwardTestTrades(),
         venue: activeVenue.mode,
         venueLabelTh: activeVenue.labelTh,
+        // Never reset by the circuit breaker; only resetAccount (PAPER) deletes positions.
+        sinceStart,
       },
       botQuant,
       botExpectancyCi,
@@ -3066,7 +3566,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       ledgerAudit: {
         totalRows: ledgerSumRow._count.id,
         sumThb: ledgerNetSum,
-        balanced: ledgerNetSum === '0.0000',
+        // reviews#71: balanced = every invariant holds, not only the journal sum.
+        balanced: invariants.every((i) => i.ok),
+        sumBalanced: ledgerNetSum === '0.0000',
+        invariants,
+        ...(invariants.some((i) => !i.ok)
+          ? { reasonTh: invariants.filter((i) => !i.ok).map((i) => i.labelTh).join(' · ') }
+          : {}),
       },
       closedPositions: closedPositions.map((p) => ({
         ...p,
@@ -3137,7 +3643,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               });
               continue;
             }
-            const parsed = await this.syncOrderIntentFromRaw(eo.id, lookup.order, eo.side as 'BUY' | 'SELL', activeMode);
+            const sweptSide = eo.side as 'BUY' | 'SELL';
+            const { raw: sweptOrder, feeEstimated } = await this.resolveQueriedBuyFills(eo.symbol, lookup.order, sweptSide);
+            let parsed = await this.syncOrderIntentFromRaw(eo.id, sweptOrder, sweptSide, activeMode);
+            if (feeEstimated) parsed = applyEstimatedBuyFee(parsed);
             if (eo.role === 'ENTRY_BUY' && !eo.positionId && new Decimal(parsed.netReceivedQtyBtc).gt(0)) {
               const latestQuote = this.market.getLatest();
               const parsedAvg = new Decimal(parsed.avgFillPriceUsd || '0');
@@ -3169,6 +3678,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                     botEnabled: false,
                     circuitBreakerTripped: true,
                     circuitBreakerReason: `Boot sweep found orphan ENTRY_BUY ${eo.clientOrderId} (${parsed.netReceivedQtyBtc} BTC)`,
+                    circuitBreakerKind: 'OPERATIONAL',
                   },
                 });
               } catch {
@@ -3679,12 +4189,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const combinedOk = evalRes.ok && crossVenueLongs.length === 0 && unlinkedEntryIds.length === 0;
     const combinedReason = [evalRes.reasonTh, crossVenueSuffix, unlinkedSuffix].filter(Boolean).join(' · ') || undefined;
 
+    const usdt = await this.checkUsdtCash(activeMode, usdtBal);
     const report: ReconciliationReport = {
       mode,
       checkedAt,
       ...evalRes,
       ok: combinedOk,
       ...(combinedReason ? { reasonTh: combinedReason } : {}),
+      usdt,
     };
     this.execution.setLastReconciliation(report);
 
@@ -3704,6 +4216,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           botEnabled: false,
           circuitBreakerTripped: true,
           circuitBreakerReason: reason,
+          circuitBreakerKind: 'RECONCILE_MISMATCH',
         },
       });
     } catch {
@@ -3731,6 +4244,68 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * USDT side of the reconcile (reviews#53): exchange USDT (free + locked) must cover the bot's free cash
+   * in the ledger. Alert-only by design: it never trips the circuit breaker, never changes `ok` and
+   * never trades, because the ledger is THB at historical FX (an FX move alone opens a gap; the
+   * tolerance band absorbs ordinary moves). A surplus (e.g. skimmed profit still on Binance, testnet
+   * faucet funds) is not a finding. Alerts once per deficit episode; on by default only in
+   * BINANCE_LIVE (`USDT_RECONCILE_ALERT=true|false` overrides) because testnet balances are unrelated
+   * to the ledger.
+   */
+  private async checkUsdtCash(
+    activeMode: ExecutionVenue,
+    usdtBal: { free?: string; locked?: string } | undefined,
+  ): Promise<UsdtCashDrift> {
+    let acc: PaperAccount | null = null;
+    try {
+      acc = await this.prisma.paperAccount.findUnique({ where: { id: PERSONAL_ACCOUNT_ID } });
+    } catch (err) {
+      this.logger.warn(`USDT reconcile: account read failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const fx = new Decimal(this.market.getLatest()?.usdThb ?? this.market.getUsdThb());
+    if (!acc || !fx.gt(0)) {
+      return {
+        checked: false,
+        exchangeTotalUsdt: new Decimal(usdtBal?.free ?? '0').plus(usdtBal?.locked ?? '0').toFixed(2),
+        ledgerBotFreeUsdt: '0.00',
+        driftUsdt: '0.00',
+        toleranceUsdt: '0.00',
+        deficit: false,
+      };
+    }
+    const drift = evaluateUsdtCashDrift({
+      exchangeFreeUsdt: new Decimal(usdtBal?.free ?? '0'),
+      exchangeLockedUsdt: new Decimal(usdtBal?.locked ?? '0'),
+      ledgerBotFreeThb: new Decimal(acc.botBalanceThb.toString()),
+      usdThb: fx,
+    });
+    if (!drift.deficit) {
+      this.usdtDeficitAlerted = false;
+      return drift;
+    }
+    this.logger.warn(`USDT reconcile drift: ${drift.reasonTh}`);
+    const envFlag = (process.env.USDT_RECONCILE_ALERT || '').trim().toLowerCase();
+    const alertOn = envFlag ? envFlag === 'true' : activeMode === 'BINANCE_LIVE';
+    if (alertOn && !this.usdtDeficitAlerted) {
+      this.usdtDeficitAlerted = true;
+      await this.dispatchAlert(acc, {
+        event: 'CIRCUIT_BREAKER',
+        title: '⚠️ USDT บน Binance น้อยกว่าสมุดบัญชี (แจ้งเตือนเท่านั้น)',
+        description: `${drift.reasonTh} — ระบบไม่ได้ล็อกบอทหรือเทรดอัตโนมัติ กรุณาตรวจสอบ`,
+        color: 'bad',
+        fields: [
+          { name: 'Binance USDT', value: drift.exchangeTotalUsdt },
+          { name: 'Ledger BOT_FREE (USDT)', value: drift.ledgerBotFreeUsdt },
+          { name: 'Tolerance', value: drift.toleranceUsdt },
+        ],
+      }).catch((alertErr) =>
+        this.logger.warn(`USDT drift alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
+      );
+    }
+    return drift;
+  }
+
+  /**
    * Emergency Kill Switch (P0-4 / #32):
    * - Always disables bot + trips CB.
    * - Cancels ONLY non-protective (entry) orders so position SLs (`sl_`/`tsl_`/`rsl_`) and `osl_` stay intact.
@@ -3745,6 +4320,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         botEnabled: false,
         circuitBreakerTripped: true,
         circuitBreakerReason: reason,
+        circuitBreakerKind: 'USER_KILL',
       },
     });
 
@@ -4351,6 +4927,70 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     this.reconcileRetryTimer.unref?.();
   }
 
+  /**
+   * Mark-to-market drawdown check (reviews#63), run by the bot loop every minute. Bot equity = free cash +
+   * locked margin + unrealized P&L of open live positions (entry-FX basis, like the close), against
+   * the realized peak. A breach trips the circuit breaker with kind DRAWDOWN (re-labelling a trip of
+   * another kind). The peak itself stays realized-only (moved at closes), so an open profit that
+   * gives back never counts as drawdown below the last realized high. Skipped on a stale quote.
+   */
+  async evaluateMarkToMarketDrawdown(): Promise<{ checked: boolean; tripped: boolean; ddPct?: string }> {
+    const latest = this.market.getLatest();
+    if (!this.isFreshQuote(latest)) return { checked: false, tripped: false };
+    const fx = new Decimal(latest.usdThb ?? this.market.getUsdThb());
+    const price = latest.price;
+
+    const res = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+      const open = await tx.position.findMany({
+        where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },
+        select: { side: true, entryPrice: true, quantity: true, marginUsedThb: true, fxRateAtEntry: true },
+      });
+      if (open.length === 0) return { checked: true, tripped: false, acc: null, reason: null };
+      let equity = new Decimal(acc.botBalanceThb.toString());
+      for (const p of open) {
+        const pnlUsd = computePositionPnl(p.side, p.entryPrice.toString(), price, p.quantity.toString());
+        equity = equity.plus(p.marginUsedThb.toString()).plus(pnlUsd.mul(bookingFxForPosition(p, fx)));
+      }
+      const peak = new Decimal(acc.botPeakEquityThb.toString());
+      const maxDd = new Decimal(acc.maxDrawdownPct.toString());
+      const ddPct = peak.gt(0) ? Decimal.max(0, peak.minus(equity).div(peak).mul(100)) : new Decimal(0);
+      if (!ddPct.gte(maxDd)) {
+        return { checked: true, tripped: false, ddPct: ddPct.toFixed(2), acc: null, reason: null };
+      }
+      const reason = `${DRAWDOWN_REASON_PREFIX} ${ddPct.toFixed(2)}% รวมกำไร/ขาดทุนที่ยังไม่ปิด (เกินเพดาน ${maxDd.toFixed(1)}%)`;
+      // Already a DRAWDOWN trip, or the drawdown note is already on another cause's trip: nothing to write.
+      const update = drawdownTripUpdate(acc, reason);
+      if (!update) {
+        return { checked: true, tripped: false, ddPct: ddPct.toFixed(2), acc: null, reason: null };
+      }
+      const updated = await tx.paperAccount.update({
+        where: { id: PERSONAL_ACCOUNT_ID },
+        data: { botEnabled: false, circuitBreakerTripped: true, ...update },
+      });
+      // tripped = this check tripped the breaker; false when it only noted the drawdown on an existing trip.
+      return { checked: true, tripped: !acc.circuitBreakerTripped, ddPct: ddPct.toFixed(2), acc: updated, reason };
+    }, MONEY_TX_OPTIONS);
+
+    if (res.acc && res.reason) {
+      this.logger.error(
+        res.tripped
+          ? `Mark-to-market drawdown breach — circuit breaker tripped: ${res.reason}`
+          : `Mark-to-market drawdown breach while already tripped (${res.acc.circuitBreakerKind ?? 'unknown kind'}): ${res.reason}`,
+      );
+      await this.dispatchAlert(res.acc, {
+        event: 'CIRCUIT_BREAKER',
+        title: '🚨 Drawdown (รวมไม้ที่ยังเปิด) ถึงเพดาน — หยุดเปิดไม้ใหม่',
+        description: res.tripped
+          ? `${res.reason} · ไม้ที่เปิดอยู่ยังมี SL ตามเดิม ระบบไม่ได้ปิดไม้ให้อัตโนมัติ`
+          : `${res.reason} · Circuit Breaker ล็อกอยู่แล้ว (${res.acc.circuitBreakerKind ? CIRCUIT_BREAKER_KIND_TH[res.acc.circuitBreakerKind] : 'ไม่ระบุประเภท'}) — สาเหตุเดิมยังอยู่ ตรวจสาเหตุนั้นก่อนปลดล็อก`,
+        color: 'bad',
+      }).catch(() => undefined);
+    }
+    return { checked: res.checked, tripped: res.tripped, ...(res.ddPct ? { ddPct: res.ddPct } : {}) };
+  }
+
   private async tripUnprotectedStopBreaker(
     acc: PaperAccount | null,
     title: string,
@@ -4358,6 +4998,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     reason: string,
     /** Venue(s) of the positions the alert is about; defaults to the active mode in dispatchAlert. */
     venue?: string | readonly string[],
+    kind: CircuitBreakerKind = 'OPERATIONAL',
   ): Promise<void> {
     try {
       const updatedAcc = await this.prisma.paperAccount.update({
@@ -4366,6 +5007,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           botEnabled: false,
           circuitBreakerTripped: true,
           circuitBreakerReason: reason,
+          circuitBreakerKind: kind,
         },
       });
       void this.dispatchAlert(updatedAcc ?? acc, {
@@ -4468,6 +5110,40 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return parsed;
   }
 
+  /**
+   * reviews#52: GET /api/v3/order carries no `fills`, so a BUY learned through a query has no commission and
+   * would be booked gross (more BTC than the account holds, oversizing its SL). Fetch the order's
+   * trades (GET /api/v3/myTrades) for the real commission; when they are unavailable or do not add
+   * up to executedQty yet, report `feeEstimated` so the caller books applyEstimatedBuyFee().
+   */
+  private async resolveQueriedBuyFills(
+    symbol: string,
+    raw: BinanceSpotOrderRaw,
+    side: 'BUY' | 'SELL',
+  ): Promise<{ raw: BinanceSpotOrderRaw; feeEstimated: boolean }> {
+    const executed = new Decimal(raw.executedQty || '0');
+    if (side !== 'BUY' || executed.lte(0) || (Array.isArray(raw.fills) && raw.fills.length > 0)) {
+      return { raw, feeEstimated: false };
+    }
+    try {
+      const trades = (await this.execution!.getMyTrades(symbol, raw.orderId)).filter(
+        (t) => String(t.orderId) === String(raw.orderId),
+      );
+      const tradedQty = trades.reduce((sum, t) => sum.plus(t.qty), new Decimal(0));
+      if (trades.length > 0 && tradedQty.eq(executed)) {
+        return { raw: { ...raw, fills: fillsFromMyTrades(trades) }, feeEstimated: false };
+      }
+      this.logger.warn(
+        `myTrades for ${raw.clientOrderId} cover ${tradedQty.toFixed(8)}/${executed.toFixed(8)} BTC — booking estimated fee`,
+      );
+    } catch (err) {
+      this.logger.warn(
+        `myTrades for ${raw.clientOrderId} failed — booking estimated fee: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return { raw, feeEstimated: true };
+  }
+
   private async pollUnknownOrder(
     symbol: string,
     clientOrderId: string,
@@ -4493,9 +5169,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             stillNewOnLast = attempt === this.unknownOrderPollDelaysMs.length - 1;
             continue;
           }
-          const execRes = parseBinanceSpotOrderResponse(lookup.order, signalPriceUsd, side, 0, mode);
-          await this.syncOrderIntentFromRaw(intentId, lookup.order, side, mode);
-          return { outcome: 'found', raw: lookup.order, execRes };
+          const { raw: order, feeEstimated } = await this.resolveQueriedBuyFills(symbol, lookup.order, side);
+          let execRes = parseBinanceSpotOrderResponse(order, signalPriceUsd, side, 0, mode);
+          if (feeEstimated) execRes = applyEstimatedBuyFee(execRes);
+          await this.syncOrderIntentFromRaw(intentId, order, side, mode);
+          return { outcome: 'found', raw: order, execRes };
         }
         stillNewOnLast = false;
       } catch (qErr) {

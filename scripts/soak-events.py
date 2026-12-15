@@ -261,8 +261,19 @@ def e6(r):
     check_closed_clean(f"E2 manual close (after E6) r{r}", pid)
 
 
-def e7(r, label, enable_bot):
+def reset_cb(enable_bot):
+    """Reset the CB, retrying once on the expected drawdown 409: a non-drawdown trip whose kept
+    peak is past maxDrawdownPct is refused once and re-labelled DRAWDOWN; the second reset accepts
+    the drawdown and re-anchors the peak."""
     status, resp = api("POST", "/trading/execution/reset-circuit-breaker", {"enableBot": enable_bot})
+    if status == 409 and "Drawdown" in json.dumps(resp, ensure_ascii=False):
+        log(f"reset CB: 409 drawdown re-label ({str(resp)[:160]}); resetting again to accept it")
+        status, resp = api("POST", "/trading/execution/reset-circuit-breaker", {"enableBot": enable_bot})
+    return status, resp
+
+
+def e7(r, label, enable_bot):
+    status, resp = reset_cb(enable_bot)
     acc = account()
     ok = status in (200, 201) and not acc["cbTripped"] and acc["botEnabled"] == enable_bot
     record(f"E7 reset CB ({label}) r{r}", ok, f"http={status} cb={acc['cbTripped']} botEnabled={acc['botEnabled']} resp={str(resp)[:200]}")
@@ -388,15 +399,18 @@ def preflight():
     if ENV.get("BTC_IMAGE_TAG", "") not in image:
         raise Fail(f"running image {image} != .env.prod BTC_IMAGE_TAG {ENV.get('BTC_IMAGE_TAG')}")
     reconcile_ok("preflight")
+    if acc["cbTripped"]:
+        # MANUAL opens are refused (409) while the CB is tripped, so every event would fail at open_long.
+        # Keep the bot's current enablement: the reset must not switch the bot on.
+        log(f"preflight: CB tripped ({acc['cbReason'][:120]!r}); resetting it so the MANUAL soak opens are allowed "
+            f"(reconcile is ok, botEnabled stays {acc['botEnabled']})")
+        e7(0, "pre-existing trip", acc["botEnabled"])
     return acc
 
 
 def rounds(n):
     acc = preflight()
     bot_was_enabled = acc["botEnabled"]
-    if acc["cbTripped"]:
-        log("CB tripped before start; resetting it first (reconcile is ok)")
-        e7(0, "pre-existing trip", bot_was_enabled)
     for r in range(1, n + 1):
         e2(r)
         e6(r)

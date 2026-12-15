@@ -63,6 +63,8 @@ jobs:
       - name: Regression mutants (PRs that change src/ or the registry)
         if: github.event_name == 'pull_request'
         run: |
+          # Full registry on purpose: a change in one file can weaken the test guarding another
+          # file's mutant, and a red nightly blocks nothing.
           if git diff --name-only HEAD^1 HEAD | grep -qE '^(src/|scripts/mutants/)'; then
             node scripts/mutants/run.mjs
           else

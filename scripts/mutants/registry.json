@@ -60,6 +60,730 @@
     ]
   },
   {
+    "id": "R13P1",
+    "finding": "reviews#60/#61",
+    "description": "paper: equity = free only (drop open margin)",
+    "file": "src/trading/trading.service.ts",
+    "find": "const botEquityBase = botFree.plus(marginInUse);",
+    "replace": "const botEquityBase = botFree.plus(marginInUse.mul(0));",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes from bot EQUITY = free + open margin, not free balance alone",
+      "caps SPOT notional at the FREE bot balance (1x), not at equity, then floors"
+    ]
+  },
+  {
+    "id": "R13P2",
+    "finding": "reviews#60/#61",
+    "description": "paper: skip venue step floor",
+    "file": "src/trading/trading.service.ts",
+    "find": "quantityBtc = filtered.qty;",
+    "replace": "quantityBtc = filtered.executable ? quantityBtc : filtered.qty;",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "R13P3",
+    "finding": "reviews#60/#61",
+    "description": "shared: floor -> ROUND_UP",
+    "file": "src/trading/quant.util.ts",
+    "find": "toDecimalPlaces(0, Decimal.ROUND_DOWN).mul(step)",
+    "replace": "toDecimalPlaces(0, Decimal.ROUND_UP).mul(step)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "R13P4",
+    "finding": "reviews#60/#61",
+    "description": "shared: floor -> ROUND_HALF_UP",
+    "file": "src/trading/quant.util.ts",
+    "find": "toDecimalPlaces(0, Decimal.ROUND_DOWN).mul(step)",
+    "replace": "toDecimalPlaces(0, Decimal.ROUND_HALF_UP).mul(step)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)",
+      "sizes from bot EQUITY = free + open margin, not free balance alone"
+    ]
+  },
+  {
+    "id": "R13P5",
+    "finding": "reviews#60/#61",
+    "description": "paper: apply SPOT 1x cap always",
+    "file": "src/trading/trading.service.ts",
+    "find": "if (acc.costModel === 'BINANCE_SPOT' && notionalThb.gt(botFree)) {",
+    "replace": "if (acc.costModel === 'BINANCE_SPOT') {",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "R13P6",
+    "finding": "reviews#60/#61",
+    "description": "paper: skip THB->USD conversion",
+    "file": "src/trading/trading.service.ts",
+    "find": "let riskUsd = fx.gt(0) ? riskThb.div(fx) : new Decimal('0.3');",
+    "replace": "let riskUsd = fx.gt(0) ? riskThb : new Decimal('0.3');",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "R13P7",
+    "finding": "reviews#60/#61",
+    "description": "paper: equity includes vault",
+    "file": "src/trading/trading.service.ts",
+    "find": "const botEquityBase = botFree.plus(marginInUse);",
+    "replace": "const botEquityBase = botFree.plus(marginInUse).plus(acc.vaultBalanceThb.toString());",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "sizes from bot EQUITY = free + open margin, not free balance alone",
+      "floors (never rounds to nearest) when the sixth decimal is >= 5"
+    ]
+  },
+  {
+    "id": "R13P8",
+    "finding": "reviews#60/#61",
+    "description": "paper: equity = peak equity",
+    "file": "src/trading/trading.service.ts",
+    "find": "const botEquityBase = botFree.plus(marginInUse);",
+    "replace": "const botEquityBase = new Decimal(acc.botPeakEquityThb.toString()).plus(marginInUse.mul(0)).plus(botFree.mul(0));",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "R13E1",
+    "finding": "reviews#60/#61",
+    "description": "exch: equity = free only (drop open margin)",
+    "file": "src/trading/trading.service.ts",
+    "find": "const preEquity = preBotFree.plus(preMarginInUse);",
+    "replace": "const preEquity = preBotFree.plus(preMarginInUse.mul(0));",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,000, SPOT 1x-capped at FREE balance, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "R13E2",
+    "finding": "reviews#60/#61",
+    "description": "exch: skip venue floor (send raw qty toFixed(5))",
+    "file": "src/trading/trading.service.ts",
+    "find": "quantityBtc: preFiltered.qty.toFixed(5),",
+    "replace": "quantityBtc: preQty.toFixed(5),",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,000, SPOT 1x-capped at FREE balance, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "R13E3",
+    "finding": "reviews#60/#61",
+    "description": "exch: hard-code risk 1%",
+    "file": "src/trading/trading.service.ts",
+    "find": "const preRiskPct = new Decimal(preAcc.riskPerTradePct.toString());",
+    "replace": "const preRiskPct = new Decimal(1);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "R13E4",
+    "finding": "reviews#60/#61",
+    "description": "exch: apply 1x cap always",
+    "file": "src/trading/trading.service.ts",
+    "find": "if (preQty.mul(worstCaseUnitThb).gt(preBotFree)) {",
+    "replace": "if (preQty.gt(0)) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "#27: critical section covers BUY + DB position.create + INITIAL_SL so concurrent reconcile waits and never orphans a normal entry"
+    ]
+  },
+  {
+    "id": "R13E5",
+    "finding": "reviews#60/#61",
+    "description": "exch: skip THB->USD conversion",
+    "file": "src/trading/trading.service.ts",
+    "find": "const preRiskUsd = fx.gt(0) ? preRiskThb.div(fx) : new Decimal('0.3');",
+    "replace": "const preRiskUsd = fx.gt(0) ? preRiskThb : new Decimal('0.3');",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "#27: critical section covers BUY + DB position.create + INITIAL_SL so concurrent reconcile waits and never orphans a normal entry"
+    ]
+  },
+  {
+    "id": "R13E6",
+    "finding": "reviews#60/#61",
+    "description": "exch: equity = initialBotThb",
+    "file": "src/trading/trading.service.ts",
+    "find": "const preEquity = preBotFree.plus(preMarginInUse);",
+    "replace": "const preEquity = new Decimal(preAcc.initialBotThb.toString()).plus(preMarginInUse.mul(0));",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,000, SPOT 1x-capped at FREE balance, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "R13E7",
+    "finding": "reviews#60/#61",
+    "description": "exch: equity = peak equity",
+    "file": "src/trading/trading.service.ts",
+    "find": "const preEquity = preBotFree.plus(preMarginInUse);",
+    "replace": "const preEquity = new Decimal(preAcc.botPeakEquityThb.toString()).plus(preMarginInUse.mul(0));",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "R13A1",
+    "finding": "reviews#60/#61",
+    "description": "stop = 1.5 x ATR",
+    "file": "src/trading/quant.util.ts",
+    "find": "export const TURTLE_SL_ATR_MULT = 2.0;",
+    "replace": "export const TURTLE_SL_ATR_MULT = 1.5;",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13A2",
+    "finding": "reviews#60/#61",
+    "description": "ATR period 20",
+    "file": "src/trading/quant.util.ts",
+    "find": "const atrSeries = computeWilderATR(closed, 14);",
+    "replace": "const atrSeries = computeWilderATR(closed, 20);",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13A3",
+    "finding": "reviews#60/#61",
+    "description": "ATR uses previous bar value",
+    "file": "src/trading/quant.util.ts",
+    "find": "const atr14 = atrSeries.length > 0 ? atrSeries[atrSeries.length - 1].value : null;",
+    "replace": "const atr14 = atrSeries.length > 1 ? atrSeries[atrSeries.length - 2].value : null;",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13A4",
+    "finding": "reviews#60/#61",
+    "description": "Wilder -> SMA(14) smoothing",
+    "file": "src/market/indicators.ts",
+    "find": "atr = (atr * (period - 1) + trueRanges[i]) / period;",
+    "replace": "atr = trueRanges.slice(i - period + 1, i + 1).reduce((a, b) => a + b, 0) / period;",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13A5",
+    "finding": "reviews#60/#61",
+    "description": "Wilder -> EMA alpha 2/(n+1)",
+    "file": "src/market/indicators.ts",
+    "find": "atr = (atr * (period - 1) + trueRanges[i]) / period;",
+    "replace": "atr = atr + (2 / (period + 1)) * (trueRanges[i] - atr);",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13A6",
+    "finding": "reviews#60/#61",
+    "description": "ATR on unclosed bars (drop closed filter)",
+    "file": "src/trading/quant.util.ts",
+    "find": "const closed = filterClosedBars(bars, intervalSeconds, nowMs);",
+    "replace": "const closed = filterClosedBars(bars, intervalSeconds, nowMs * 0 + 8.64e15);",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "R13D1",
+    "finding": "reviews#60/#61",
+    "description": "DD >= -> >",
+    "file": "src/trading/trading.service.ts",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gt(maxDd)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
+    ]
+  },
+  {
+    "id": "R13D2",
+    "finding": "reviews#60/#61",
+    "description": "DD peak basis = HWM",
+    "file": "src/trading/trading.service.ts",
+    "find": "let nextPeak = Decimal.max(new Decimal(acc.botPeakEquityThb.toString()), botEquity);",
+    "replace": "let nextPeak = Decimal.max(new Decimal(acc.botHighWaterMarkThb.toString()), botEquity);",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "R13D3",
+    "finding": "reviews#60/#61",
+    "description": "DD equity = free only (drop remaining margin)",
+    "file": "src/trading/trading.service.ts",
+    "find": "const ddPct = nextPeak.gt(0) ? nextPeak.minus(botEquity).div(nextPeak).mul(100) : new Decimal(0);",
+    "replace": "const ddPct = nextPeak.gt(0) ? nextPeak.minus(botFinalFree).div(nextPeak).mul(100) : new Decimal(0);",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)",
+      "measures drawdown on equity incl. remaining open margin with the skim NOT firing (HWM ฿1,100)"
+    ]
+  },
+  {
+    "id": "R13D4",
+    "finding": "reviews#60/#61",
+    "description": "DD denominator = equity",
+    "file": "src/trading/trading.service.ts",
+    "find": "const ddPct = nextPeak.gt(0) ? nextPeak.minus(botEquity).div(nextPeak).mul(100) : new Decimal(0);",
+    "replace": "const ddPct = nextPeak.gt(0) ? nextPeak.minus(botEquity).div(botEquity).mul(100) : new Decimal(0);",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "does NOT trip below the ceiling (exit 89,700 -> equity ~฿867.5, DD ~13.3%) while wallet stays positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "R13D5",
+    "finding": "reviews#60/#61",
+    "description": "DD clause removed (wallet<=0 only)",
+    "file": "src/trading/trading.service.ts",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || (ddPct.gte(maxDd) && false)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "R13D6",
+    "finding": "reviews#60/#61",
+    "description": "DD requires wallet<=0 AND dd",
+    "file": "src/trading/trading.service.ts",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) && ddPct.gte(maxDd)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "R13D7",
+    "finding": "reviews#60/#61",
+    "description": "DD ceiling hard-coded 15",
+    "file": "src/trading/trading.service.ts",
+    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());\n        const ddUpdate =",
+    "replace": "const maxDd = new Decimal(15);\n        const ddUpdate =",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "R13D8",
+    "finding": "reviews#60/#61",
+    "description": "DD compares fraction vs pct",
+    "file": "src/trading/trading.service.ts",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gte(maxDd.div(100))",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "does NOT trip below the ceiling (exit 89,700 -> equity ~฿867.5, DD ~13.3%) while wallet stays positive",
+      "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
+    ]
+  },
+  {
+    "id": "V13P7",
+    "finding": "reviews#60/#61",
+    "description": "paper realised risk = pre-floor budget",
+    "file": "src/trading/trading.service.ts",
+    "find": "riskUsd = quantityBtc.mul(slDist);",
+    "replace": "riskUsd = riskThb.div(fx);",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "caps SPOT notional at the FREE bot balance (1x), not at equity, then floors"
+    ]
+  },
+  {
+    "id": "V13P10",
+    "finding": "reviews#60/#61",
+    "description": "paper SPOT 1x cap measured vs equity not free",
+    "file": "src/trading/trading.service.ts",
+    "find": "notionalThb.gt(botFree)",
+    "replace": "notionalThb.gt(botEquityBase)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "caps SPOT notional at the FREE bot balance (1x), not at equity, then floors"
+    ]
+  },
+  {
+    "id": "V13Q3",
+    "finding": "reviews#60/#61",
+    "description": "SPOT step 0.0001 instead of 0.00001",
+    "file": "src/trading/quant.util.ts",
+    "find": "stepSize: 0.00001,",
+    "replace": "stepSize: 0.0001,",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "V13E8",
+    "finding": "reviews#60/#61",
+    "description": "exchange fx off by one (35 not 34)",
+    "file": "src/trading/trading.service.ts",
+    "find": "preRiskThb.div(fx)",
+    "replace": "preRiskThb.div(fx.plus(1))",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)",
+      "#27: critical section covers BUY + DB position.create + INITIAL_SL so concurrent reconcile waits and never orphans a normal entry"
+    ]
+  },
+  {
+    "id": "V13A5",
+    "finding": "reviews#60/#61",
+    "description": "TR = high-low only",
+    "file": "src/market/indicators.ts",
+    "find": "Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose))",
+    "replace": "high - low + 0 * prevClose",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A6",
+    "finding": "reviews#60/#61",
+    "description": "seed window shifted by one bar",
+    "file": "src/market/indicators.ts",
+    "find": "atr += trueRanges[i];",
+    "replace": "atr += trueRanges[i + 1];",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A8",
+    "finding": "reviews#60/#61",
+    "description": "closed-bar filter keeps forming bar",
+    "file": "src/trading/quant.util.ts",
+    "find": "b.time + intervalSeconds <= nowSec",
+    "replace": "b.time <= nowSec",
+    "spec": "src/trading/replay.parity.spec.ts",
+    "tests": [
+      "takes the same trades (side, entry bar, exit bar)",
+      "agrees on R per trade within 0.02R (ATR seeding window and 2-dp rounding differ)",
+      "has no systematic R bias: signed mean dR within 0.003R (a hidden ~1 bps stop slip shows here)"
+    ]
+  },
+  {
+    "id": "V13A9",
+    "finding": "reviews#60/#61",
+    "description": "closed-bar filter boundary <= -> <",
+    "file": "src/trading/quant.util.ts",
+    "find": "<= nowSec",
+    "replace": "< nowSec",
+    "spec": "src/trading/replay.parity.spec.ts",
+    "tests": [
+      "takes the same trades (side, entry bar, exit bar)",
+      "agrees on R per trade within 0.02R (ATR seeding window and 2-dp rounding differ)",
+      "has no systematic R bias: signed mean dR within 0.003R (a hidden ~1 bps stop slip shows here)"
+    ]
+  },
+  {
+    "id": "V13A12",
+    "finding": "reviews#60/#61",
+    "description": "seed divided by 13",
+    "file": "src/market/indicators.ts",
+    "find": "atr /= period;",
+    "replace": "atr /= period - 1;",
+    "spec": "src/trading/replay.util.spec.ts",
+    "tests": [
+      "ratchets at the entry bar close like live, so the next bar is stopped at the Donchian-10 level",
+      "honours a gap-open through the stop (fills at the open)",
+      "labels TRAILING_EXIT only once the stop reached the entry (live trailLocked rule)"
+    ]
+  },
+  {
+    "id": "V13D5",
+    "finding": "reviews#60/#61",
+    "description": "peak never ratchets up to new equity",
+    "file": "src/trading/trading.service.ts",
+    "find": ", botEquity);",
+    "replace": ", botEquity.mul(0));",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "ratchets the saved drawdown peak up to a new equity high on a winning close (skim not firing)"
+    ]
+  },
+  {
+    "id": "V13D7",
+    "finding": "reviews#60/#61",
+    "description": "DD evaluated on pre-skim equity/peak",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(botEquity).div(nextPeak)",
+    "replace": "nextPeak.plus(skimmedThb).minus(botEquity.plus(skimmedThb)).div(nextPeak.plus(skimmedThb))",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D9",
+    "finding": "reviews#60/#61",
+    "description": "peak not reduced by skim",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(skimmedThb)",
+    "replace": "nextPeak",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D11",
+    "finding": "reviews#60/#61",
+    "description": "DD sign flipped",
+    "file": "src/trading/trading.service.ts",
+    "find": "nextPeak.minus(botEquity)",
+    "replace": "botEquity.minus(nextPeak)",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13P8",
+    "finding": "reviews#60/#61",
+    "description": "paper open-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes a production-like SPOT trade at exactly 1% of bot equity (cap not engaged)",
+      "scales quantity linearly with riskPerTradePct (2% -> ~2x the 1% size)",
+      "halves quantity when the stop distance doubles (risk stays constant in THB)"
+    ]
+  },
+  {
+    "id": "V13P9",
+    "finding": "reviews#60/#61",
+    "description": "paper open-margin query ignores CLOSING",
+    "file": "src/trading/trading.service.ts",
+    "find": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "          const openLiveMarginRows = await tx.position.findMany({\n            where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN'] }, isSimulated: false },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "sizes from bot EQUITY = free + open margin, not free balance alone"
+    ]
+  },
+  {
+    "id": "V13E5",
+    "finding": "reviews#60/#61",
+    "description": "exchange open-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const preOpenMarginRows = await this.prisma.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "        const preOpenMarginRows = await this.prisma.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#60: exchange-mode ENTRY_BUY = 1% of equity, stop $1,900, floored (equity = free + live open margin)",
+      "reviews#60: exchange-mode ENTRY_BUY = 2% of equity, stop $2,850, floored (equity = free + live open margin)"
+    ]
+  },
+  {
+    "id": "V13A10",
+    "finding": "reviews#60/#61",
+    "description": "TR uses current close not prev close",
+    "file": "src/market/indicators.ts",
+    "find": "    const prevClose = bars[i - 1].close;",
+    "replace": "    const prevClose = bars[i].close;",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A11",
+    "finding": "reviews#60/#61",
+    "description": "SL distance floored to whole $",
+    "file": "src/trading/bot.service.ts",
+    "find": "      this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;\n    const slDist = Number((TURTLE_SL_ATR_MULT * atr).toFixed(2));",
+    "replace": "      this.snapshot.closedBarClose !== null ? fmtUsd(this.snapshot.closedBarClose) : entryPrice;\n    const slDist = Math.floor(TURTLE_SL_ATR_MULT * atr);",
+    "spec": "src/trading/bot.service.spec.ts",
+    "tests": [
+      "opens a LIVE LONG using bestAsk, 2xATR SL, and dedupes via Redis once-key",
+      "reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)"
+    ]
+  },
+  {
+    "id": "V13A13",
+    "finding": "reviews#60/#61",
+    "description": "Wilder divisor off-by-one",
+    "file": "src/market/indicators.ts",
+    "find": "    atr = (atr * (period - 1) + trueRanges[i]) / period;",
+    "replace": "    atr = (atr * (period - 1) + trueRanges[i]) / (period + 1);",
+    "spec": "src/trading/replay.util.spec.ts",
+    "tests": [
+      "ratchets at the entry bar close like live, so the next bar is stopped at the Donchian-10 level",
+      "honours a gap-open through the stop (fills at the open)",
+      "labels TRAILING_EXIT only once the stop reached the entry (live trailLocked rule)"
+    ]
+  },
+  {
+    "id": "V13D8",
+    "finding": "reviews#60/#61",
+    "description": "equity not recomputed after skim",
+    "file": "src/trading/trading.service.ts",
+    "find": "          botEquity = botFinalFree.plus(remMargin);",
+    "replace": "          botEquity = botEquity;",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "V13D10",
+    "finding": "reviews#60/#61",
+    "description": "remaining-margin query counts simulated positions",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const remOpen = await tx.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false },",
+    "replace": "        const remOpen = await tx.position.findMany({\n          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] } },",
+    "spec": "src/trading/risk-regression.spec.ts",
+    "tests": [
+      "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
+      "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
+      "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "M52c",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap drops the taker fee: a worst-case fill (limit price + USDT fee) spends more than ledger free cash",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = buyLimitPrice.mul(fx);",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52d",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap measured at the entry price instead of the IOC limit",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = entry.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52e",
+    "finding": "reviews#52",
+    "description": "myTrades accepted with partial coverage of executedQty: the BUY is booked gross and its SL can oversell",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (trades.length > 0 && tradedQty.eq(executed)) {",
+    "replace": "      if (trades.length > 0) {",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "myTrades covering only part of executedQty are not trusted"
+    ]
+  },
+  {
+    "id": "M62a",
+    "finding": "reviews#62",
+    "description": "MANUAL blocked while the bot is merely paused (paused treated like a CB / Kill Switch)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (rule !== 'MANUAL' && (!acc.botEnabled || !acc.turtleEnabled)) return false;",
+    "replace": "    if (!acc.botEnabled || !acc.turtleEnabled) return false;",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a merely PAUSED bot (CB clear) still lets a MANUAL exchange open through"
+    ]
+  },
+  {
+    "id": "M62b",
+    "finding": "reviews#62",
+    "description": "MANUAL risk capped at 3R instead of 1R",
+    "file": "src/trading/trading.service.ts",
+    "find": "  if (params.rule === 'MANUAL' && explicit.gt(oneR)) {\n    return { riskThb: oneR, cappedFromThb: explicit };",
+    "replace": "  if (params.rule === 'MANUAL' && explicit.gt(oneR.mul(3))) {\n    return { riskThb: oneR.mul(3), cappedFromThb: explicit };",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a MANUAL request of 2R (no notional or cash cap binding) is cut to exactly 1R"
+    ]
+  },
+  {
     "id": "M50a",
     "finding": "reviews#50",
     "description": "every exchange_orders row of a CLOSING position is re-queried on each pass (REJECTED restore rows add Binance weight per pass)",

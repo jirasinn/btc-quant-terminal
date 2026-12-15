@@ -603,6 +603,7 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
   it('refuses botEnabled=true while Circuit Breaker is tripped and resets botPeakEquityThb via resetCircuitBreaker()', async () => {
     const { svc, accountUpdateCalls } = makeTradingMock({
       circuitBreakerTripped: true,
+      circuitBreakerKind: 'DRAWDOWN',
       botEnabled: false,
       botBalanceThb: { toString: () => '1800' },
       botPeakEquityThb: { toString: () => '3000' },
