@@ -6543,6 +6543,8 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         })),
         getExchangeBalances: dustBalances,
         getOpenOrders: jest.fn(async () => []),
+        // round 2: the dust decision checks the bid against the REST book (0.00005 x $96,162 limit = $4.81: not sellable)
+        getRestBookTicker: jest.fn(async () => ({ bidPrice: '96500.00', askPrice: '96501.00' })),
       } as unknown as ExecutionAdapterService;
       const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
       fastPolls(trading);
@@ -6583,6 +6585,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         cancelOrderByClientId: fb.cancel,
         placeSpotStopLossOrder: jest.fn(),
         executeSpotOrder: jest.fn(),
+        getRestBookTicker: jest.fn(async () => ({ bidPrice: '96500.00', askPrice: '96501.00' })),
       } as unknown as ExecutionAdapterService;
       const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
       fastPolls(trading);
@@ -7171,6 +7174,89 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
       expect(prisma.__getState().positions[0].status).toBe('CLOSING');
       expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+  });
+
+  describe('reviews#69 a remainder too small for an SL but sellable at the bid is sold, not written off (round 2)', () => {
+    const posFields = { quantity: new Decimal('0.00006'), stopLoss: new Decimal('84000.00'), entryPrice: new Decimal('86000.00'), marginUsedThb: new Decimal('175.4400') };
+    const fill = (req: any, status: string, qty: string) => ({
+      mode: 'BINANCE_TESTNET', exchangeOrderId: '6990', clientOrderId: req.clientOrderId, status,
+      executedQtyBtc: qty, netReceivedQtyBtc: qty, avgFillPriceUsd: qty === '0.00000' ? '0.00' : '85000.00',
+      cumQuoteUsd: new Decimal(qty).mul('85000').toFixed(2), commissionUsd: '0', signalPriceUsd: req.signalPriceUsd,
+      slippageBps: '0.00', latencyMs: 5, rawFillsCount: qty === '0.00000' ? 0 : 1, executedAt: new Date().toISOString(),
+    });
+    function setup(position: Record<string, unknown>, orders: Array<Record<string, unknown>>, opts: { restBid?: string; sells: string[] }) {
+      const prisma = makeB5Prisma({ positions: [position], exchangeOrders: orders });
+      const market = { getLatest: jest.fn(() => makeTickB5('85000.00', '85001.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+      const book = new Map<string, string>(orders.filter((o: any) => o.role === 'INITIAL_SL').map((o: any) => [o.clientOrderId, o.status]));
+      let sellN = 0;
+      const exec = {
+        ...execBase(),
+        queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+          const status = book.get(cid);
+          return status
+            ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 699, clientOrderId: cid, status, origQty: '0.00006', executedQty: '0', cummulativeQuoteQty: '0' } }
+            : { kind: 'not_found' };
+        }),
+        cancelOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+          book.set(cid, 'CANCELED');
+          return { canceled: true };
+        }),
+        placeSpotStopLossOrder: jest.fn(),
+        executeSpotOrder: jest.fn(async (req: any) => {
+          const st = opts.sells[sellN++] ?? 'EXPIRED';
+          return fill(req, st, st === 'FILLED' ? req.quantityBtc : '0.00000');
+        }),
+        getRestBookTicker: jest.fn(async () => ({ bidPrice: opts.restBid ?? '85000.00', askPrice: '85001.00' })),
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      fastPolls(trading);
+      const alertSpy = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const texts = () => alertSpy.mock.calls.map((c: any) => `${c[1]?.title ?? ''} | ${c[1]?.description ?? ''}`);
+      return { prisma, exec, trading, texts };
+    }
+    const slRow = (posId: string, status: string) => ({
+      id: `eo-sl-${posId}`, positionId: posId, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'INITIAL_SL', side: 'SELL',
+      clientOrderId: `sl_${posId}_S`, status, origQty: new Decimal('0.00006'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+      createdAt: new Date('2026-12-10T00:00:01.000Z'),
+    });
+
+    it('reviews#69 closePosition: 0.00006 BTC at bid 85000 (SL notional < $5, sale notional > $5) is sold to close with an alert', async () => {
+      const posId = 'pos-r2-d1';
+      const { prisma, exec, trading, texts } = setup(makeLivePosB5(posId, posFields), [slRow(posId, 'NEW')], { sells: ['EXPIRED', 'EXPIRED', 'FILLED'] });
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(exec.executeSpotOrder).toHaveBeenCalledTimes(3);
+      expect((exec.executeSpotOrder as jest.Mock).mock.calls[2][0]).toMatchObject({ side: 'SELL', quantityBtc: '0.00006' });
+      const st = prisma.__getState();
+      expect(new Decimal(st.positions[0].quantity.toString()).toFixed(5)).toBe('0.00006');
+      expect(String(st.positions[0].entryNote)).not.toContain('DUST_WRITE_OFF');
+      expect(new Decimal(st.positions[0].exitPrice.toString()).toFixed(2)).toBe('85000.00');
+      expect(texts().some((t) => t.includes('ขายเศษ BTC'))).toBe(true);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#69 recovery: a CLOSING 0.00006 BTC remainder is sold at the bid instead of written off', async () => {
+      const posId = 'pos-r2-d2';
+      const { prisma, exec, trading } = setup(makeLivePosB5(posId, { ...posFields, status: 'CLOSING' }), [slRow(posId, 'CANCELED')], { sells: ['FILLED'] });
+      await trading.reconcileMissedStops();
+      const st = prisma.__getState();
+      expect(st.positions[0].status).toBe('CLOSED');
+      expect(exec.executeSpotOrder).toHaveBeenCalledTimes(1);
+      expect(String(st.positions[0].entryNote)).not.toContain('DUST_WRITE_OFF');
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#69 a bid far from the REST book (untrusted tick) neither sells nor writes off: the position stays CLOSING behind the CB', async () => {
+      const posId = 'pos-r2-d3';
+      const { prisma, exec, trading } = setup(makeLivePosB5(posId, { ...posFields, status: 'CLOSING' }), [slRow(posId, 'CANCELED')], { restBid: '70000.00', sells: ['FILLED'] });
+      await trading.reconcileMissedStops();
+      const st = prisma.__getState();
+      expect(st.positions[0].status).toBe('CLOSING');
+      expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+      expect(String(st.positions[0].entryNote ?? '')).not.toContain('DUST_WRITE_OFF');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
       trading.onModuleDestroy();
     });
   });

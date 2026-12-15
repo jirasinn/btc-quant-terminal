@@ -80,6 +80,7 @@ import {
   computeRatchetedTrailingStop,
   COST_MODEL_ROUND_TRIP_RATE,
   evaluateProfitSkim,
+  VENUE_ORDER_FILTERS,
 } from './quant.util';
 import {
   buildLineBridgeBody,
@@ -142,6 +143,9 @@ export interface DailySummaryBotContext {
 export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPLICABLE' | 'UNWATCHED';
 
 const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'];
+
+/** A dust sell or write-off is decided only when the WS bid and the REST book agree within this many bps (reviews#69). */
+const DUST_PRICE_MAX_DEVIATION_BPS = 200;
 
 /** Order statuses Binance reports as final: the order can no longer fill. */
 const TERMINAL_ORDER_STATUSES: ReadonlySet<ExchangeOrderStatus> = new Set(['REJECTED', 'CANCELED', 'FILLED', 'EXPIRED']);
@@ -2081,18 +2085,49 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 : Decimal.max('0.01', new Decimal(lastPriceRef).mul('0.995')).toFixed(2);
 
             if (btcStillHeld.gt(0) && !checkSpotStopLossMinNotional(btcStillHeld, restoreStopPrice).ok) {
-              // Remainder below min notional: cannot be protected or sold -> close in DB without trading
-              stage = 'dust_write_off';
-              const writtenOff = await this.writeOffDustRemainder({
-                positionId: pos.id,
-                soldQty: totalSoldNow,
-                avgExit: totalSoldNow.gt(0) ? avgPartialExit : pos.entryPrice.toString(),
-                reason,
-                fx,
-                markBookedOrders,
-              });
-              breakerAlreadyTripped = true;
-              return writtenOff;
+              // No SL fits the remainder: sell it when the sale clears min notional at a trusted bid, write off the rest
+              const freshDust = getEffectiveLatest();
+              const dust = await this.assessDustRemainder(
+                pos.symbol,
+                btcStillHeld,
+                this.isFreshQuote(freshDust) ? freshDust.bestBid : refExit,
+              );
+              if (dust.kind !== 'untrusted') {
+                let soldQty = totalSoldNow;
+                let soldQuote = totalQuoteNow;
+                if (dust.kind === 'sell') {
+                  stage = 'dust_sell';
+                  const sold = await this.sellDustRemainder(pos, activeMode, btcStillHeld, dust.bid, markBookedOrders);
+                  soldQty = soldQty.plus(sold.qty);
+                  soldQuote = soldQuote.plus(sold.quote);
+                  if (Decimal.max(0, origQty.minus(soldQty)).toDecimalPlaces(5, Decimal.ROUND_DOWN).lte(0)) {
+                    stage = 'settle_sell';
+                    return await this.settlePositionInDb(
+                      positionId,
+                      reason,
+                      soldQuote.div(soldQty).toFixed(2),
+                      fx,
+                      latest,
+                      'CLOSING',
+                      markBookedOrders,
+                    );
+                  }
+                }
+                // Close in DB without another order: what is left could not be protected or sold
+                stage = 'dust_write_off';
+                const writtenOff = await this.writeOffDustRemainder({
+                  positionId: pos.id,
+                  soldQty,
+                  avgExit: soldQty.gt(0) ? soldQuote.div(soldQty).toFixed(2) : pos.entryPrice.toString(),
+                  reason,
+                  fx,
+                  markBookedOrders,
+                });
+                breakerAlreadyTripped = true;
+                return writtenOff;
+              }
+              // Untrusted price: neither sell nor write off; booked below as CLOSING without an SL (CB + alert, retried)
+              this.logger.warn(`Dust decision for ${pos.id} refused: ${dust.reason}`);
             }
 
             let slRestored = false;
@@ -2248,6 +2283,78 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Decides what to do with a remainder whose STOP_LOSS_LIMIT would be below min notional (reviews#69, round 2).
+   * Binance checks NOTIONAL at the limit price, so a sale counts as possible when qty x the LIMIT IOC price at the bid
+   * clears minNotional. The bid comes from the REST book (an independent source) and must agree with the WS bid
+   * within DUST_PRICE_MAX_DEVIATION_BPS: a bad tick must never turn a real position into a write-off.
+   */
+  private async assessDustRemainder(
+    symbol: string,
+    qty: Decimal,
+    wsBid: string,
+  ): Promise<{ kind: 'sell'; bid: string } | { kind: 'dust' } | { kind: 'untrusted'; reason: string }> {
+    let restBid: Decimal;
+    try {
+      const book = await this.execution!.getRestBookTicker(symbol);
+      restBid = new Decimal(book.bidPrice);
+    } catch (err) {
+      return { kind: 'untrusted', reason: `REST bookTicker ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const ws = new Decimal(wsBid || '0');
+    if (restBid.lte(0) || ws.lte(0) || restBid.minus(ws).abs().div(restBid).mul(10_000).gt(DUST_PRICE_MAX_DEVIATION_BPS)) {
+      return { kind: 'untrusted', reason: `bid WS ${ws.toFixed(2)} ต่างจาก REST ${restBid.toFixed(2)} เกิน ${DUST_PRICE_MAX_DEVIATION_BPS / 100}%` };
+    }
+    const f = VENUE_ORDER_FILTERS.BINANCE_SPOT;
+    const sellQty = qty.toDecimalPlaces(5, Decimal.ROUND_DOWN);
+    const limit = computeLimitIocPrice('SELL', restBid.toFixed(2), DEFAULT_MAX_SLIPPAGE_BPS);
+    if (sellQty.gte(f.minQty) && sellQty.mul(limit).gte(f.minNotionalUsd)) return { kind: 'sell', bid: restBid.toFixed(2) };
+    return { kind: 'dust' };
+  }
+
+  /** Sell-to-close of the system's own dust remainder at the bid (approved recovery, reviews#69) with a LINE alert. */
+  private async sellDustRemainder(
+    pos: { id: string; symbol: string },
+    venue: ExecutionVenue,
+    qty: Decimal,
+    bid: string,
+    markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>,
+  ): Promise<{ qty: Decimal; quote: Decimal }> {
+    const sell = await this.executeTrackedSpotSell({
+      positionId: pos.id,
+      venue,
+      symbol: pos.symbol,
+      quantityBtc: qty.toFixed(5),
+      signalPriceUsd: bid,
+      referenceBookPriceUsd: bid,
+      maxSlippageBps: DEFAULT_MAX_SLIPPAGE_BPS,
+    });
+    const ex = new Decimal(sell.execRes.executedQtyBtc || '0');
+    const quote = ex.gt(0)
+      ? sell.execRes.cumQuoteUsd && new Decimal(sell.execRes.cumQuoteUsd).gt(0)
+        ? new Decimal(sell.execRes.cumQuoteUsd)
+        : ex.mul(sell.execRes.avgFillPriceUsd || '0')
+      : new Decimal(0);
+    if (ex.gt(0)) {
+      markBookedOrders.push({
+        clientOrderId: sell.clientOrderId,
+        executedQty: ex.toFixed(8),
+        role: 'EXIT_SELL',
+        status: this.mapExchangeOrderStatus(sell.execRes.status),
+      });
+    }
+    const acc = await this.ensureAccount().catch(() => null);
+    void this.dispatchAlert(acc, {
+      event: 'POSITION_CLOSED',
+      title: ex.gt(0) ? '⚠️ ขายเศษ BTC ปิดไม้ (วาง SL ไม่ได้ ต่ำกว่า min notional)' : '⚠️ ขายเศษ BTC ไม่ได้ — จะ write-off',
+      description: `Position ${pos.id}: ขาย ${qty.toFixed(5)} BTC ที่ Bid ${bid} → fill ${ex.toFixed(5)} BTC (${sell.execRes.status})`,
+      color: 'gold',
+    }).catch((alertErr) =>
+      this.logger.warn(`Dust sell alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
+    );
+    return { qty: ex, quote };
+  }
+
+  /**
    * Closes a CLOSING position whose remainder is below the SL min notional (cannot be protected or sold) without
    * sending any order: the position keeps only the sold qty, the remainder stays on Binance as known dust (the
    * ENTRY_BUY bookedQty drops by it), then the sold part settles normally. Trips the CB and alerts.
@@ -2262,6 +2369,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
   }) {
     const soldQty = Decimal.max(0, params.soldQty).toDecimalPlaces(8, Decimal.ROUND_DOWN);
+    // TODO(reviews#52): BTC_DUST bucket. The written-off BTC stays on Binance but its margin goes back to BOT_FREE at cost.
     const dustQty = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM positions WHERE id = ${params.positionId} FOR UPDATE`;
@@ -5112,11 +5220,27 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (remainingQty.gt(0)) {
-      // Remainder below min notional: write it off as dust instead of leaving the position CLOSING forever
+      // No SL fits the remainder: sell it when the sale clears min notional at a trusted bid, write off the rest
+      const dust = await this.assessDustRemainder(pos.symbol, remainingQty, latestQuote.bestBid);
+      if (dust.kind === 'untrusted') {
+        return { resolved: false, closed: false, needsRetry: true, tripBreaker: true, reason: `dust_price_untrusted: ${dust.reason}` };
+      }
+      let soldQty = unbookedQty;
+      let soldQuote = unbookedQuote;
+      if (dust.kind === 'sell') {
+        const sold = await this.sellDustRemainder(pos, activeMode, remainingQty, dust.bid, markBookedOrders);
+        soldQty = soldQty.plus(sold.qty);
+        soldQuote = soldQuote.plus(sold.quote);
+        if (Decimal.max(0, origQty.minus(soldQty)).toDecimalPlaces(5, Decimal.ROUND_DOWN).lte(0)) {
+          await this.settlePositionInDb(pos.id, 'STOP_LOSS', soldQuote.div(soldQty).toFixed(2), fx, null, 'CLOSING', markBookedOrders);
+          return { resolved: true, closed: true, needsRetry: false, tripBreaker: false };
+        }
+      }
+      // Remainder that could not be protected or sold: write it off as dust instead of leaving the position CLOSING forever
       const writtenOff = await this.writeOffDustRemainder({
         positionId: pos.id,
-        soldQty: unbookedQty,
-        avgExit: unbookedQty.gt(0) ? unbookedQuote.div(unbookedQty).toFixed(2) : pos.entryPrice.toString(),
+        soldQty,
+        avgExit: soldQty.gt(0) ? soldQuote.div(soldQty).toFixed(2) : pos.entryPrice.toString(),
         reason: 'STOP_LOSS',
         fx,
         markBookedOrders,

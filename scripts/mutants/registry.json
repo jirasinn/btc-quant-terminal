@@ -118,5 +118,30 @@
     "tests": [
       "reviews#50 closePosition: a SELL that ends still_unknown"
     ]
+  },
+  {
+    "id": "M69a",
+    "finding": "reviews#69",
+    "description": "a remainder too small for an SL is written off even when it sells above min notional at the bid",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (sellQty.gte(f.minQty) && sellQty.mul(limit).gte(f.minNotionalUsd)) return { kind: 'sell', bid: restBid.toFixed(2) };",
+    "replace": "    if (sellQty.gte(f.minQty) && sellQty.mul(limit).gte(1e9)) return { kind: 'sell', bid: restBid.toFixed(2) };",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#69 closePosition: 0.00006 BTC at bid 85000",
+      "reviews#69 recovery: a CLOSING 0.00006 BTC remainder"
+    ]
+  },
+  {
+    "id": "M69b",
+    "finding": "reviews#69",
+    "description": "dust decision trusts a WS bid far from the REST book (a bad tick can turn a real position into a write-off)",
+    "file": "src/trading/trading.service.ts",
+    "find": "restBid.minus(ws).abs().div(restBid).mul(10_000).gt(DUST_PRICE_MAX_DEVIATION_BPS)",
+    "replace": "restBid.minus(ws).abs().div(restBid).mul(10_000).gt(1e9)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#69 a bid far from the REST book"
+    ]
   }
 ]
