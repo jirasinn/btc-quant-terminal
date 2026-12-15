@@ -9,7 +9,7 @@
 // Usage:
 //   node scripts/mutants/run.mjs                 # all entries
 //   node scripts/mutants/run.mjs reviews#3 M6a   # only entries whose id or finding matches
-//   node scripts/mutants/run.mjs --files=src/a.ts,src/a.spec.ts   # only entries whose file or spec changed (CI on PRs)
+//   node scripts/mutants/run.mjs --files=src/a.ts,src/a.spec.ts   # quick local check: only entries whose file or spec is listed (not a gate)
 //
 // Exit 1 when any mutant SURVIVES, is STALE (its `find` text no longer occurs exactly once,
 // so it must be re-anchored), or is INVALID (does not compile, or the clean baseline fails).
@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const registry = JSON.parse(readFileSync(join(ROOT, 'scripts/mutants/registry.json'), 'utf8'));
 const args = process.argv.slice(2);
-// --files=a.ts,b.spec.ts: only entries whose mutated file or guarding spec is in the list (CI on PRs).
+// --files=a.ts,b.spec.ts: only entries whose mutated file or guarding spec is in the list (local quick check).
 const filesArg = args.find((a) => a.startsWith('--files='));
 const changed = filesArg ? new Set(filesArg.slice('--files='.length).split(',').filter(Boolean)) : null;
 const filters = args.filter((a) => !a.startsWith('--files='));
