@@ -182,11 +182,40 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
     expect(call.isSimulated).toBe(false);
     expect(call.side).toBe('LONG');
     expect(call.entryPrice).toBe('91100.50');
+    // reviews#60: 2.0 x Wilder ATR(14), hand-computed (no production helper in the oracle):
+    // 28 flat bars TR=200, breakout bar TR=1300 -> ATR=(200*13+1300)/14=278.5714 -> 278.57 -> SL 557.14
+    expect(call.slDistanceUsd).toBe(557.14);
+    expect(call.slDistanceUsd).toBeGreaterThan(0);
     expect(call.liveGuards).toEqual({ maxOpenSameRule: 1, forbidOppositeBotSide: true });
     expect(h.trading.ratchetTrailingStops).toHaveBeenCalledTimes(1);
 
     await h.bot.tryExecuteTurtleEntry('4h', tfBars[tfBars.length - 1].time);
     expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+  });
+
+  it('reviews#60: SL = 2.0 x Wilder ATR(14) of CLOSED bars only (varying TR, forming bar ignored)', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const endSec = nowSec - 120;
+    const step = 4 * 3600;
+    const { d1Bars } = freshBreakoutBars(nowSec);
+    const closed = makeClosedBars(30, endSec, step, (i) => 90_000 + (i % 4) * 40).map((b, i) => ({
+      ...b,
+      high: b.close + 60 + (i % 5) * 30,
+      low: b.close - 50 - (i % 3) * 25,
+    }));
+    closed[29] = { ...closed[29], open: 90_100, high: 91_400, low: 90_050, close: 91_250 };
+    // still-forming bar with a huge range: closes 4h from now, must not enter the ATR
+    const forming: CandleBar = { time: endSec, open: 91_250, high: 99_000, low: 80_000, close: 95_000, volume: 1 };
+    const h = createHarness({ h4Bars: [...closed, forming], d1Bars });
+
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    const call = (h.trading.openBotPosition as jest.Mock).mock.calls[0][0];
+    // Independent oracle (Python, hand-checked): TRs of the 29 closed-to-closed pairs =
+    // 165,220,200,255,160,140,195,250,230,135,190,170,225,280 | 110,195,220,200,255,220,140,195,250,230,135,190,170,225,1400
+    // seed = mean(first 14) ; then atr = (atr*13 + tr)/14 -> 283.8194 -> 283.82 -> SL 567.64
+    // mutants: forming bar included -> 3241.38 ; period 20 -> 516.12 ; SMA(last 14) -> 575.00 ; mult 2.5 -> 709.55
+    expect(call.slDistanceUsd).toBe(567.64);
   });
 
   it('blocks live entry when order book (hasBook) is missing', async () => {
@@ -424,5 +453,81 @@ describe('BotService (BTC Turtle 1H/4H + D1 Macro Safety Guards)', () => {
       callOrder.indexOf('reconcileExchangeState'),
     );
     h.bot.onModuleDestroy();
+  });
+});
+
+describe('#38 bot status copy: what the bot WILL do (Spot + D1 BEAR is idle by design)', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  /** Price inside the Donchian 20 range on 4h, D1 closes falling well below EMA50 (BEAR). */
+  function bearInRange(account: Record<string, unknown>) {
+    const endSec = Math.floor(Date.now() / 1000) - 120;
+    const tfBars = makeClosedBars(30, endSec, 4 * 3600, () => 90_000);
+    const bearD1 = makeClosedBars(65, endSec, 86_400, (i) => 110_000 - i * 350);
+    return createHarness({ account, h4Bars: tfBars, d1Bars: bearD1, tick: makeTick({ price: '90000.00' }) });
+  }
+
+  it('SPOT + BEAR + macro guard -> IDLE_SPOT_BEAR, no SHORT wording, EMA50 level shown, no SHORT distance', async () => {
+    const h = bearInRange({ costModel: 'BINANCE_SPOT' });
+    await h.bot.refreshAndEvaluate();
+    const s = await h.bot.getBotStatus();
+
+    expect(s.macro.regime).toBe('BEAR');
+    expect(s.turtle.state).toBe('IDLE_SPOT_BEAR');
+    expect(s.r1.state).toBe('IDLE_SPOT_BEAR');
+    expect(s.canShort).toBe(false);
+    expect(s.plainStatusTh).not.toMatch(/SHORT|เน้นขาย|หลุด/);
+    const emaTxt = `$${s.macro.ema50!.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    expect(s.plainStatusTh).toContain(emaTxt);
+    expect(s.plainStatusTh).toContain('พักรอขาขึ้น');
+    expect(s.turtle.idleReasonTh).toContain(emaTxt);
+    expect(s.turtle.distToShortPct).toBeNull();
+    expect(s.turtle.distToEma50Pct).toBeGreaterThan(0);
+    // The formula's "waiting for a breakout" note must not be shown while no entry is possible.
+    expect(s.turtle.reasonTh).not.toContain('รอปิดแท่ง');
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+  });
+
+  it('PERP + BEAR keeps the SHORT / lo20 wording and WATCHING state (no regress)', async () => {
+    const h = bearInRange({ costModel: 'BINANCE_PERP' });
+    await h.bot.refreshAndEvaluate();
+    const s = await h.bot.getBotStatus();
+
+    expect(s.turtle.state).toBe('WATCHING');
+    expect(s.canShort).toBe(true);
+    expect(s.plainStatusTh).toContain('เน้นขาย SHORT');
+    expect(s.plainStatusTh).toContain(`$${s.turtle.donchianLow20!.toLocaleString('en-US')}`);
+    expect(s.turtle.distToShortPct).not.toBeNull();
+    expect(s.turtle.idleReasonTh).toBeNull();
+  });
+
+  it('SPOT + BEAR with macro guard OFF is not idle (a LONG breakout can still open) and never mentions SHORT', async () => {
+    const h = bearInRange({ costModel: 'BINANCE_SPOT', macroGuardEnabled: false });
+    await h.bot.refreshAndEvaluate();
+    const s = await h.bot.getBotStatus();
+
+    expect(s.turtle.state).toBe('WATCHING');
+    expect(s.plainStatusTh).not.toMatch(/SHORT|เน้นขาย/);
+    expect(s.plainStatusTh).toContain(`$${s.turtle.donchianHigh20!.toLocaleString('en-US')}`);
+  });
+
+  it('CB still wins over idle, and the daily summary gets the same state + D1 line as /bot/status', async () => {
+    const hCb = bearInRange({ costModel: 'BINANCE_SPOT', circuitBreakerTripped: true });
+    await hCb.bot.refreshAndEvaluate();
+    expect((await hCb.bot.getBotStatus()).turtle.state).toBe('CIRCUIT_BREAKER');
+
+    // 2026-12-04 14:30 UTC === 21:30 Bangkok -> daily summary is due
+    jest.useFakeTimers().setSystemTime(Date.UTC(2026, 11, 4, 14, 30, 0));
+    const h = bearInRange({ costModel: 'BINANCE_SPOT' });
+    await h.bot.refreshAndEvaluate();
+    expect(h.trading.sendDailySummary).toHaveBeenCalledTimes(1);
+    const [force, ctx] = (h.trading.sendDailySummary as jest.Mock).mock.calls[0];
+    expect(force).toBe(false);
+    expect(ctx.state).toBe('IDLE_SPOT_BEAR');
+    expect(ctx.plainStatusTh).toContain('พักรอขาขึ้น');
+    expect(ctx.d1RegimeLineTh).toContain('ขาลง');
   });
 });

@@ -3236,6 +3236,101 @@ describe('Batch 2 — P0-3 Order Intent, Exit Ladder, Bidirectional Reconcile & 
     trading.onModuleDestroy();
   });
 
+  it.each([
+    // equity = ฿10,000 free + ฿2,000 live margin (OPEN ฿1,200 + CLOSING ฿800) = ฿12,000 (initial/peak/HWM deliberately different);
+    // the simulated OPEN ฿50,000 and live CLOSED ฿50,000 rows must be excluded (counted -> 1x cap -> 0.00309)
+    // 1%: ฿120 -> $3.529412 / $1,900 = 0.00185758 -> floor 0.00185 (nearest 0.00186; free-only 0.00154; CLOSING ignored 0.00173)
+    ['1% of equity, stop $1,900, floored', '1', 1900, 0.00185],
+    // 2%: ฿240 -> $7.058824 / $2,850 = 0.00247678 -> floor 0.00247 (nearest 0.00248); notional ~฿7,978 < 1x cap
+    ['2% of equity, stop $2,850, floored', '2', 2850, 0.00247],
+    // 1%: ฿120 -> $3.529412 / $1,000 = 0.00352941 BTC -> notional 0.00352941 x 95,001 x 34 = ฿11,400.12:
+    // above free ฿10,000, below equity ฿12,000 -> SPOT 1x cap: 10,000 / (95,001 x 34 = 3,230,034) = 0.00309594
+    // -> floor 0.00309 (cap removed or measured vs equity -> 0.00352)
+    ['1% of equity, stop $1,000, SPOT 1x-capped at FREE balance, floored', '1', 1000, 0.00309],
+  ])('reviews#60: exchange-mode ENTRY_BUY = %s (equity = free + live open margin)', async (_label, riskPct, slDist, expectedQty) => {
+    const other = (id: string, status: string, isSimulated: boolean, marginThb: string) => ({
+      id,
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      rule: 'MANUAL',
+      isSimulated,
+      side: 'LONG',
+      status,
+      venue: isSimulated ? 'PAPER' : 'BINANCE_TESTNET',
+      entryPrice: new Decimal('95000'),
+      quantity: new Decimal('0.0006'),
+      marginUsedThb: new Decimal(marginThb),
+      initialRiskUsd: new Decimal('1'),
+      initialRiskThb: new Decimal('34'),
+      stopLoss: new Decimal('93000'),
+      trailLocked: false,
+    });
+    const prisma = makeBatch2Prisma({
+      positions: [
+        other('pos-open-other', 'OPEN', false, '1200'),
+        other('pos-closing-other', 'CLOSING', false, '800'),
+        other('pos-sim-decoy', 'OPEN', true, '50000'),
+        other('pos-closed-decoy', 'CLOSED', false, '50000'),
+      ],
+    });
+    await (prisma as any).paperAccount.update({
+      where: { id: 'personal' },
+      data: {
+        riskPerTradePct: new Decimal(riskPct),
+        initialBotThb: new Decimal('7000'),
+        botPeakEquityThb: new Decimal('15000'),
+        botHighWaterMarkThb: new Decimal('13000'),
+      },
+    });
+    const market = { getLatest: jest.fn(() => makeTick()), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+    const sentQty: string[] = [];
+    const execution = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      executeSpotOrder: jest.fn(async (req: any) => {
+        sentQty.push(String(req.quantityBtc));
+        return {
+          mode: 'BINANCE_TESTNET',
+          exchangeOrderId: '9101',
+          clientOrderId: req.clientOrderId,
+          status: 'FILLED',
+          executedQtyBtc: req.quantityBtc,
+          netReceivedQtyBtc: req.quantityBtc,
+          avgFillPriceUsd: '95001.00',
+          cumQuoteUsd: '176.00',
+          commissionUsd: '0',
+          commission: '0',
+          commissionAsset: 'USDT',
+          slippageBps: '0.00',
+          latencyMs: 10,
+          rawFillsCount: 1,
+          executedAt: new Date().toISOString(),
+        };
+      }),
+      placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '9102',
+        clientOrderId: req.clientOrderId,
+        stopPriceUsd: req.stopPriceUsd,
+        limitPriceUsd: '92535.00',
+        status: 'NEW',
+      })),
+    } as unknown as ExecutionAdapterService;
+    const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), execution);
+    const pos = await trading.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '95001.00',
+      slDistanceUsd: slDist as number,
+      setupTag: 'Sizing Test',
+      entryNote: 'exchange-mode sizing regression',
+    });
+    expect(pos).not.toBeNull();
+    expect(sentQty).toHaveLength(1);
+    expect(Number(sentQty[0])).toBe(expectedQty);
+    trading.onModuleDestroy();
+  });
+
   it('P0-3 (2): timeout on ENTRY_BUY -> spaced query finds FILLED -> adopts fill without duplicate BUY; unresolved UNKNOWN blocks retry', async () => {
     jest.useFakeTimers();
     try {

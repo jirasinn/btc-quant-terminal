@@ -114,6 +114,8 @@ export interface BtcReplayResult {
     cost: string;
     slippageBps: { entry: number; stop: number };
     knownLimitations: string[];
+    /** Same list in plain Thai for the owner-facing replay page (keep in sync with knownLimitations). */
+    knownLimitationsTh: string[];
   };
   equityCurve: ReplayEquityPoint[];
   trades: ReplayTrade[];
@@ -233,6 +235,11 @@ export function runBtcHistoricalReplay(
         slippageLimitation,
         'No partial fills or API latency modelled',
         'Past performance does not guarantee future live results',
+      ],
+      knownLimitationsTh: [
+        'ไม่ได้คิดค่า funding 8 ชม. (Futures)',
+        'ไม่ได้จำลองการจับคู่บางส่วนหรือความหน่วงของ API',
+        'ผลในอดีตไม่รับประกันผลจริงในอนาคต',
       ],
     },
     equityCurve: [],
@@ -705,6 +712,11 @@ export function runBtcHistoricalReplay(
         'A position still open when the window ends is left out of trades and stats; null-model samples that never exit are marked at the last close',
         'Top-5 trades typically contribute more than total net R (tail concentration)',
         'Use pre-registered forward-testing (FORWARD_TEST.md, >=50-100 live trades) rather than short 14-day snapshots',
+      ],
+      knownLimitationsTh: [
+        'เป็นการจำลองบนข้อมูลชุดเดียวกับที่ใช้เลือกสูตร (in-sample) และยังไม่รวมค่า funding 8 ชม. (Futures), ราคาไหลตอนโดน SL และขั้นต่ำ lot/min-notional',
+        'กำไรส่วนใหญ่มักมาจากไม่กี่ไม้ใหญ่ (Top-5 มักมากกว่ากำไรรวมทั้งหมด)',
+        'ใช้ผล forward test ตามแผน (FORWARD_TEST.md, ≥ 50–100 ไม้จริง) ตัดสินสูตร ไม่ใช่ภาพสั้นๆ 14 วัน',
       ],
     },
     equityCurve,
