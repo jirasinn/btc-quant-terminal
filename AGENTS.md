@@ -116,6 +116,7 @@
   - risks that remain
 - Label every statement Verified, Inferred or Unverified.
 - No "fixed", "hardened" or "validated" in commits, README or CV without a test or script that proves it.
+- **Every fixed review finding gets a regression mutant** in `scripts/mutants/registry.json`: the smallest edit that re-introduces the bug, plus the test that must catch it. Run `node scripts/mutants/run.mjs <id>` and paste `KILLED`. A test that does not fail on its mutant does not guard the fix (see `scripts/mutants/README.md`).
 - Commit messages say what changed, without adjectives.
 
 ## 6. Process
@@ -136,6 +137,8 @@
 
 ## 8. Repo specifics (`btc-quant-terminal`)
 - **Verification commands:**
+  - `npm run verify` (guards + typecheck + lint + build + jest; the same gates CI enforces on `main`)
+  - `npm run check:guards`: no hand-made mutants (`&& false`, `|| true`) in `src/`, no `.only`/`.skip` in specs. Never mutate `src/` by hand to test a test; use a mutation tool.
   - `npx tsc --noEmit`
   - `npx jest`
   - Local integration tests (requires Postgres):
