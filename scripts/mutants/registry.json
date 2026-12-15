@@ -106,5 +106,17 @@
     "tests": [
       "reviews#50 a failed restore schedules the next attempt at its due time"
     ]
+  },
+  {
+    "id": "M50e",
+    "finding": "reviews#50",
+    "description": "an UNKNOWN EXIT_SELL that Binance does not show yet is treated as never executed: full-qty RESTORE_SL within seconds",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (unresolvedExitCid) {",
+    "replace": "    if (unresolvedExitCid && Date.now() < 0) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 closePosition: a SELL that ends still_unknown"
+    ]
   }
 ]

@@ -7080,4 +7080,98 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
   });
+
+  describe('reviews#50 an EXIT_SELL still UNKNOWN blocks the RESTORE_SL until it is resolved (round 2)', () => {
+    const T0 = Date.parse('2026-12-15T00:00:00.000Z');
+    let now = T0;
+    beforeEach(() => {
+      now = T0;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+    const placedSl = async (req: any) => ({
+      mode: 'BINANCE_TESTNET', exchangeOrderId: '5160', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '92625.00', status: 'NEW',
+    });
+    function setup(positions: Array<Record<string, unknown>>, exchangeOrders: Array<Record<string, unknown>>, execOver: Record<string, unknown>) {
+      const prisma = makeB5Prisma({ positions, exchangeOrders });
+      const market = {
+        getLatest: jest.fn(() => ({ ...makeTickB5('95500.00', '95501.00'), updatedAt: new Date(now).toISOString() })),
+        getUsdThb: jest.fn().mockReturnValue('34.00'),
+      } as unknown as MarketService;
+      const exec = {
+        ...execBase(),
+        queryOrderByClientId: jest.fn(async () => ({ kind: 'not_found' })),
+        cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+        executeSpotOrder: jest.fn(),
+        placeSpotStopLossOrder: jest.fn(placedSl),
+        ...execOver,
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      fastPolls(trading);
+      jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      return { prisma, exec, trading };
+    }
+
+    it('reviews#50 recovery leaves a young UNKNOWN EXIT_SELL that Binance does not show yet unresolved (no sweep EXPIRED, no RESTORE_SL), and restores once it is older than the settle window', async () => {
+      const posId = 'pos-r2-u1';
+      const exitRow = {
+        id: 'eo-u1-exit', positionId: posId, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'EXIT_SELL', side: 'SELL',
+        clientOrderId: `cls_${posId}_S`, status: 'UNKNOWN', origQty: new Decimal('0.00200'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+        createdAt: new Date(T0 - 5_000),
+      };
+      const { prisma, exec, trading } = setup([makeLivePosB5(posId, { status: 'CLOSING' })], [exitRow], {});
+      await trading.reconcileMissedStops();
+      expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+      expect(prisma.__getState().exchangeOrders.find((eo: any) => eo.id === 'eo-u1-exit').status).toBe('UNKNOWN');
+      expect(prisma.__getState().positions[0].status).toBe('CLOSING');
+      trading.onModuleDestroy();
+
+      now += 61_000;
+      await trading.reconcileMissedStops();
+      expect(prisma.__getState().exchangeOrders.find((eo: any) => eo.id === 'eo-u1-exit').status).toBe('EXPIRED');
+      expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
+      expect(prisma.__getState().positions[0].status).toBe('OPEN');
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#50 closePosition: a SELL that ends still_unknown is not followed by a full-qty RESTORE_SL from the inline recovery', async () => {
+      const posId = 'pos-r2-u2';
+      const slCid = `sl_${posId}_S`;
+      const book = new Map<string, string>([[slCid, 'NEW']]);
+      const { prisma, exec, trading } = setup(
+        [makeLivePosB5(posId)],
+        [{
+          id: 'eo-u2-sl', positionId: posId, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'INITIAL_SL', side: 'SELL',
+          clientOrderId: slCid, status: 'NEW', origQty: new Decimal('0.00200'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+          createdAt: new Date(T0 - 3_600_000),
+        }],
+        {
+          queryOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+            if (cid.startsWith('cls_')) {
+              // spaced polls fail (state unknown); the inline recovery query right after sees no order yet
+              const n = ((exec as any).__clsQueries = ((exec as any).__clsQueries ?? 0) + 1);
+              if (n <= 3) throw new BadRequestException('Binance 503 on order query');
+              return { kind: 'not_found' };
+            }
+            const status = book.get(cid);
+            return status
+              ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 516, clientOrderId: cid, status, origQty: '0.00200', executedQty: '0', cummulativeQuoteQty: '0' } }
+              : { kind: 'not_found' };
+          }),
+          cancelOrderByClientId: jest.fn(async (_s: string, cid: string) => {
+            book.set(cid, 'CANCELED');
+            return { canceled: true };
+          }),
+          executeSpotOrder: jest.fn().mockRejectedValue(new BadRequestException('Binance Spot API error (504 / code=non-json): Gateway Timeout')),
+        },
+      );
+      await expect(trading.closePosition(posId, 'STOP_LOSS')).rejects.toThrow();
+      expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+      expect(prisma.__getState().positions[0].status).toBe('CLOSING');
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+  });
 });

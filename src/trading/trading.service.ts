@@ -207,6 +207,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly restoreRetry = new Map<string, RestoreRetryState>();
   private restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private restoreRetryDueMs: number | null = null;
+  /**
+   * An EXIT_SELL whose outcome is UNKNOWN counts as never executed only when Binance still does not show it this long
+   * after it was sent: the POST times out after 8 s and Binance refuses requests older than recvWindow (5 s), so 60 s
+   * leaves a wide margin for a late match before a full-qty RESTORE_SL is sent for BTC that may be sold.
+   */
+  private unknownExitSettleMs = 60_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -3012,6 +3018,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           try {
             const lookup = await this.execution!.queryOrderByClientId(eo.symbol, eo.clientOrderId);
             if (lookup.kind === 'not_found') {
+              if (this.isYoungUnknownExit(eo)) {
+                // Not concluded yet: resolveClosingPosition keeps the restore blocked until the settle window passes
+                closingRetry = true;
+                continue;
+              }
               await this.prisma.exchangeOrder.update({
                 where: { id: eo.id },
                 data: { status: 'EXPIRED', rejectReason: 'not_found_on_boot_sweep' },
@@ -4831,6 +4842,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return new Decimal(row.executedQty?.toString() ?? '0').lte(row.bookedQty?.toString() ?? '0');
   }
 
+  /** An UNKNOWN/PENDING EXIT_SELL sent less than unknownExitSettleMs ago: a not_found does not prove it never executed. */
+  private isYoungUnknownExit(row: { role: ExchangeOrderRole; status: ExchangeOrderStatus; createdAt: Date }): boolean {
+    return (
+      row.role === 'EXIT_SELL' &&
+      (row.status === 'UNKNOWN' || row.status === 'PENDING') &&
+      Date.now() - new Date(row.createdAt).getTime() < this.unknownExitSettleMs
+    );
+  }
+
   /** Returns why a CLOSING position must not try a RESTORE_SL now (parked, or before its due time), else null. */
   private restoreRetryWait(positionId: string): string | null {
     const st = this.restoreRetry.get(positionId);
@@ -4935,12 +4955,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       role: string;
       bookedQty: Decimal;
       settled?: boolean;
+      row?: (typeof orders)[number];
     }> = orders.map((o) => ({
       id: o.id,
       clientOrderId: o.clientOrderId,
       role: o.role,
       bookedQty: new Decimal(o.bookedQty?.toString() ?? '0'),
       settled: this.isSettledOrderRow(o),
+      row: o,
     }));
     for (const cid of legacySlIds) {
       if (!seenCids.has(cid)) {
@@ -4958,11 +4980,25 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let liveSlClientId = '';
     let hasLiveExit = false;
     const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
+    let unresolvedExitCid: string | null = null;
 
     for (const item of allOrderChecks) {
       if (item.role === 'ENTRY_BUY' || item.settled) continue;
       const lookup = await this.execution!.queryOrderByClientId(pos.symbol, item.clientOrderId);
-      if (lookup.kind !== 'found') continue;
+      if (lookup.kind !== 'found') {
+        const r = item.row;
+        if (r && r.role === 'EXIT_SELL' && (r.status === 'UNKNOWN' || r.status === 'PENDING')) {
+          if (this.isYoungUnknownExit(r)) {
+            unresolvedExitCid = item.clientOrderId;
+          } else {
+            await this.prisma.exchangeOrder.update({
+              where: { id: r.id },
+              data: { status: 'EXPIRED', rejectReason: 'not_found_after_settle_window' },
+            });
+          }
+        }
+        continue;
+      }
       const ord = lookup.order;
       if (item.id) {
         await this.syncOrderIntentFromRaw(item.id, ord, 'SELL', activeMode);
@@ -4998,6 +5034,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       const avgExit = unbookedQuote.div(unbookedQty).toFixed(2);
       await this.settlePositionInDb(pos.id, 'STOP_LOSS', avgExit, fx, null, 'CLOSING', markBookedOrders);
       return { resolved: true, closed: true, needsRetry: false, tripBreaker: false };
+    }
+
+    if (unresolvedExitCid) {
+      // The SELL may still execute: restoring (or reopening) for the full qty could cover BTC that is already sold
+      return { resolved: false, closed: false, needsRetry: true, tripBreaker: true, reason: `exit_sell_unknown (${unresolvedExitCid})` };
     }
 
     if (hasLiveSl) {
