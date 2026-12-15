@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/commo
 import { ConfigService } from '@nestjs/config';
 import { createHmac, randomUUID } from 'crypto';
 import Decimal from 'decimal.js';
+import { VENUE_ORDER_FILTERS } from './quant.util';
 
 export type ExecutionMode = 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE';
 export type SpotOrderType = 'LIMIT_IOC' | 'MARKET';
@@ -20,12 +21,50 @@ export class ExchangeOrderRejectedError extends BadRequestException {
   }
 }
 
+/** Refused locally by a BINANCE_LIVE guard: no request was sent, so callers treat it as a definite rejection. */
+export class LiveGuardRefusedError extends ExchangeOrderRejectedError {
+  constructor(message: string) {
+    super(message, 0);
+  }
+}
+
+export const LIVE_PRE_ARM_MAX_CLOCK_SKEW_MS = 1_000;
+const LIVE_PRE_ARM_RETRY_MS = 60_000;
+
+export interface LivePreArmResult {
+  ok: boolean;
+  skipped?: boolean;
+  checkedAt: string | null;
+  reasons: string[];
+  clockSkewMs: number | null;
+}
+
 export const DEFAULT_TESTNET_BASE_URL = 'https://testnet.binance.vision';
 export const DEFAULT_LIVE_BASE_URL = 'https://api.binance.com';
 export const DEFAULT_MAX_SLIPPAGE_BPS = 35; // 0.35%
+/** BTCUSDT Spot PRICE_FILTER tickSize assumed by price rounding; verified against exchangeInfo at boot. */
+export const BINANCE_SPOT_TICK_SIZE_USD = '0.01';
 export const DEFAULT_EXIT_LADDER_RETRY_BPS = 75; // 0.75% SL-anchored fallback cap
-export const DEFAULT_SL_LIMIT_BUFFER_BPS = 50; // 0.50% below stopPrice for STOP_LOSS_LIMIT
+export const DEFAULT_SL_LIMIT_BUFFER_BPS = 250; // 2.50% below stopPrice for STOP_LOSS_LIMIT (env SL_LIMIT_BUFFER_BPS)
+export const SL_LIMIT_BUFFER_FALLBACK_BPS = 50; // 0.50% retry buffer after a PERCENT_PRICE_BY_SIDE rejection
+const MAX_SL_LIMIT_BUFFER_BPS = 1_000;
 const MAX_RECENT_EXECUTIONS = 25;
+
+/**
+ * STOP_LOSS_LIMIT limit-price buffer in bps below stopPrice. Reads SL_LIMIT_BUFFER_BPS;
+ * a missing, non-numeric, non-positive or > 1000 bps value falls back to DEFAULT_SL_LIMIT_BUFFER_BPS.
+ */
+export function resolveSlLimitBufferBps(raw: string | undefined = process.env.SL_LIMIT_BUFFER_BPS): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return DEFAULT_SL_LIMIT_BUFFER_BPS;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 && n <= MAX_SL_LIMIT_BUFFER_BPS ? n : DEFAULT_SL_LIMIT_BUFFER_BPS;
+}
+
+/** True when Binance rejected an order on the PERCENT_PRICE_BY_SIDE (or legacy PERCENT_PRICE) filter. */
+export function isPercentPriceFilterRejection(err: unknown): boolean {
+  return err instanceof ExchangeOrderRejectedError && /PERCENT_PRICE/i.test(err.message);
+}
 const BINANCE_UNKNOWN_EXECUTION_CODES = new Set([-1006, -1007]);
 
 export interface PlaceSpotOrderRequest {
@@ -38,6 +77,8 @@ export interface PlaceSpotOrderRequest {
   maxSlippageBps?: number;
   orderType?: SpotOrderType;
   limitPriceOverrideUsd?: string;
+  /** LIMIT time in force; default IOC. FOK (entries) fills the whole qty or expires with nothing. */
+  timeInForce?: 'IOC' | 'FOK';
 }
 
 export interface SpotOrderExecutionResult {
@@ -98,6 +139,40 @@ export interface PlaceStopLossRequest {
   limitBufferBps?: number;
 }
 
+/** BTCUSDT Spot filters as published by GET /api/v3/exchangeInfo. */
+export interface SpotSymbolFilters {
+  tickSize: string;
+  stepSize: string;
+  minQty: string;
+  minNotional: string;
+}
+
+/**
+ * Compares exchangeInfo filters with the hardcoded values used for price rounding (tickSize),
+ * qty flooring (VENUE_ORDER_FILTERS.BINANCE_SPOT) and the minNotional checks. Returns one line per mismatch.
+ */
+export function diffSpotSymbolFilters(live: SpotSymbolFilters): string[] {
+  const expected = VENUE_ORDER_FILTERS.BINANCE_SPOT;
+  const checks: Array<[string, string, string | number]> = [
+    ['tickSize', live.tickSize, BINANCE_SPOT_TICK_SIZE_USD],
+    ['stepSize', live.stepSize, expected.stepSize],
+    ['minQty', live.minQty, expected.minQty],
+    ['minNotional', live.minNotional, expected.minNotionalUsd],
+  ];
+  const out: string[] = [];
+  for (const [name, actual, want] of checks) {
+    let live: Decimal;
+    try {
+      live = new Decimal(actual);
+    } catch (err) {
+      out.push(`${name}: อ่านค่า '${actual}' ไม่ได้ (${err instanceof Error ? err.message : String(err)})`);
+      continue;
+    }
+    if (!live.eq(want)) out.push(`${name}: exchange=${live.toString()} ระบบ=${new Decimal(want).toString()}`);
+  }
+  return out;
+}
+
 export interface StopLossOrderResult {
   mode: ExecutionMode;
   exchangeOrderId: string | null;
@@ -149,6 +224,7 @@ export interface ExecutionAdapterStatus {
   orderType: SpotOrderType;
   recentExecutions: SpotOrderExecutionResult[];
   lastReconciliation: ReconciliationReport | null;
+  livePreArm: LivePreArmResult;
 }
 
 /**
@@ -201,7 +277,7 @@ export function computeLimitIocPrice(
   side: 'BUY' | 'SELL',
   referencePriceUsd: string,
   maxSlippageBps: number,
-  tickSize = '0.01',
+  tickSize = BINANCE_SPOT_TICK_SIZE_USD,
 ): string {
   const ref = new Decimal(referencePriceUsd);
   const tick = new Decimal(tickSize);
@@ -218,13 +294,13 @@ export function computeLimitIocPrice(
 }
 
 /**
- * Computes limit price for a Spot STOP_LOSS_LIMIT SELL slightly below stopPrice
- * so fast market drops still fill immediately on the exchange.
+ * Computes limit price for a Spot STOP_LOSS_LIMIT SELL at limitBufferBps (default resolveSlLimitBufferBps) below stopPrice
+ * so a marketable trigger can still fill through a fast drop; a gap below the limit leaves the order resting unfilled.
  */
 export function computeStopLossLimitPrice(
   stopPriceUsd: string,
-  limitBufferBps = DEFAULT_SL_LIMIT_BUFFER_BPS,
-  tickSize = '0.01',
+  limitBufferBps = resolveSlLimitBufferBps(),
+  tickSize = BINANCE_SPOT_TICK_SIZE_USD,
 ): string {
   const stop = new Decimal(stopPriceUsd);
   const tick = new Decimal(tickSize);
@@ -242,7 +318,7 @@ export function checkSpotStopLossMinNotional(
   quantityBtc: Decimal | string,
   stopPriceUsd: Decimal | string,
   minNotionalUsd = 5,
-  limitBufferBps = DEFAULT_SL_LIMIT_BUFFER_BPS,
+  limitBufferBps = resolveSlLimitBufferBps(),
 ): { ok: boolean; slLimitPriceUsd: string; slNotionalUsd: string; reasonTh?: string } {
   const qty = new Decimal(quantityBtc);
   const stopStr = new Decimal(stopPriceUsd).toFixed(2);
@@ -493,6 +569,10 @@ export class ExecutionAdapterService {
   private readonly logger = new Logger(ExecutionAdapterService.name);
   private readonly recentExecutions: SpotOrderExecutionResult[] = [];
   private lastReconciliation: ReconciliationReport | null = null;
+  private livePreArm: LivePreArmResult = { ok: false, checkedAt: null, reasons: ['ยังไม่ได้ตรวจ pre-arm'], clockSkewMs: null };
+  private livePreArmCheckedMs = 0;
+  private livePreArmInFlight: Promise<LivePreArmResult> | null = null;
+  private livePreArmSkipLogged = false;
 
   constructor(@Optional() private readonly config?: ConfigService) {}
 
@@ -554,7 +634,122 @@ export class ExecutionAdapterService {
       orderType: this.getDefaultOrderType(),
       recentExecutions: [...this.recentExecutions],
       lastReconciliation: this.lastReconciliation,
+      livePreArm:
+        this.getMode() === 'BINANCE_LIVE'
+          ? { ...this.livePreArm, reasons: [...this.livePreArm.reasons] }
+          : { ok: true, skipped: true, checkedAt: null, reasons: [], clockSkewMs: null },
     };
+  }
+
+  private getLiveMaxOrderNotionalUsd(): Decimal | null {
+    const raw = (this.config?.get<string>('LIVE_MAX_ORDER_NOTIONAL_USD') ?? process.env.LIVE_MAX_ORDER_NOTIONAL_USD ?? '').trim();
+    const n = Number(raw);
+    return raw && Number.isFinite(n) && n > 0 ? new Decimal(raw) : null;
+  }
+
+  /**
+   * BINANCE_LIVE pre-arm checks (key cannot withdraw and is IP-restricted, clock within ±1000 ms of Binance,
+   * LIVE_MAX_ORDER_NOTIONAL_USD set). Other modes skip with a log line. Never throws; the result is cached
+   * and gates every LIVE BUY (assertLivePreArmed); SELL/SL orders are not gated so protection is never refused.
+   */
+  async runLivePreArmChecks(): Promise<LivePreArmResult> {
+    const mode = this.getMode();
+    if (mode !== 'BINANCE_LIVE') {
+      if (!this.livePreArmSkipLogged) {
+        this.livePreArmSkipLogged = true;
+        this.logger.log(`LIVE pre-arm checks skipped (mode=${mode})`);
+      }
+      return { ok: true, skipped: true, checkedAt: new Date().toISOString(), reasons: [], clockSkewMs: null };
+    }
+    if (!this.livePreArmInFlight) {
+      this.livePreArmInFlight = this.performLivePreArmChecks().finally(() => {
+        this.livePreArmInFlight = null;
+      });
+    }
+    return this.livePreArmInFlight;
+  }
+
+  private async performLivePreArmChecks(): Promise<LivePreArmResult> {
+    const reasons: string[] = [];
+    let clockSkewMs: number | null = null;
+    let ready: ReturnType<ExecutionAdapterService['assertExchangeReady']> | null = null;
+    try {
+      ready = this.assertExchangeReady();
+    } catch (err) {
+      reasons.push(err instanceof Error ? err.message : String(err));
+    }
+    if (!this.getLiveMaxOrderNotionalUsd()) {
+      reasons.push('ยังไม่ได้ตั้ง LIVE_MAX_ORDER_NOTIONAL_USD (ตัวเลข USD > 0)');
+    }
+    if (ready) {
+      try {
+        clockSkewMs = await this.measureClockSkewMs(ready.baseUrl);
+        if (Math.abs(clockSkewMs) > LIVE_PRE_ARM_MAX_CLOCK_SKEW_MS) {
+          reasons.push(`นาฬิกาเครื่องต่างจาก Binance ${clockSkewMs} ms (เกิน ±${LIVE_PRE_ARM_MAX_CLOCK_SKEW_MS} ms)`);
+        }
+      } catch (err) {
+        reasons.push(`ตรวจเวลา Binance (/api/v3/time) ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        const r = await this.fetchApiKeyRestrictions(ready);
+        if (r.enableWithdrawals !== false) reasons.push('API key ยังเปิดสิทธิ์ถอนเงิน (enableWithdrawals)');
+        if (r.ipRestrict !== true) reasons.push('API key ยังไม่ได้ล็อก IP (ipRestrict)');
+      } catch (err) {
+        reasons.push(`ตรวจสิทธิ์ API key (/sapi/v1/account/apiRestrictions) ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const result: LivePreArmResult = { ok: reasons.length === 0, checkedAt: new Date().toISOString(), reasons, clockSkewMs };
+    this.livePreArm = result;
+    this.livePreArmCheckedMs = Date.now();
+    if (result.ok) {
+      this.logger.log(`LIVE pre-arm checks passed (clock skew ${clockSkewMs} ms)`);
+    } else {
+      this.logger.warn(`LIVE pre-arm checks failed: ${reasons.join('; ')}`);
+    }
+    return result;
+  }
+
+  private async measureClockSkewMs(baseUrl: string): Promise<number> {
+    const t0 = Date.now();
+    const res = await fetch(`${baseUrl}/api/v3/time`, { method: 'GET', signal: AbortSignal.timeout(5_000) });
+    const t1 = Date.now();
+    const { json } = await this.safeReadJson<{ serverTime?: number }>(res);
+    if (!res.ok || typeof json?.serverTime !== 'number') {
+      throw new BadRequestException(`HTTP ${res.status}`);
+    }
+    return Math.round((t0 + t1) / 2 - json.serverTime);
+  }
+
+  private async fetchApiKeyRestrictions(ready: {
+    baseUrl: string;
+    apiKey: string;
+    apiSecret: string;
+  }): Promise<{ enableWithdrawals?: boolean; ipRestrict?: boolean }> {
+    const params = new URLSearchParams({ recvWindow: '5000', timestamp: String(Date.now()) });
+    params.set('signature', signBinanceQuery(params.toString(), ready.apiSecret));
+    const res = await fetch(`${ready.baseUrl}/sapi/v1/account/apiRestrictions?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': ready.apiKey },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { json, rawText } = await this.safeReadJson<{ enableWithdrawals?: boolean; ipRestrict?: boolean; msg?: string }>(res);
+    if (!res.ok || !json) {
+      throw new BadRequestException(`HTTP ${res.status}: ${json?.msg ?? (rawText.slice(0, 100) || 'Failed')}`);
+    }
+    return json;
+  }
+
+  /** LIVE BUY only: refuses (definite, nothing sent) until the pre-arm checks pass; a failed check re-runs at most once a minute. */
+  private async assertLivePreArmed(): Promise<void> {
+    if (this.getMode() !== 'BINANCE_LIVE') return;
+    if (!this.livePreArm.ok && Date.now() - this.livePreArmCheckedMs >= LIVE_PRE_ARM_RETRY_MS) {
+      await this.runLivePreArmChecks();
+    }
+    if (!this.livePreArm.ok) {
+      throw new LiveGuardRefusedError(
+        `ปฏิเสธการส่งคำสั่ง BINANCE_LIVE: pre-arm checks ไม่ผ่าน (${this.livePreArm.reasons.join('; ')})`,
+      );
+    }
   }
 
   setLastReconciliation(report: ReconciliationReport): void {
@@ -673,6 +868,21 @@ export class ExecutionAdapterService {
     }
 
     const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
+    const limitPriceUsd =
+      orderType === 'LIMIT_IOC'
+        ? (req.limitPriceOverrideUsd ?? computeLimitIocPrice(req.side, req.referenceBookPriceUsd, maxSlippageBps))
+        : null;
+    if (mode === 'BINANCE_LIVE' && req.side === 'BUY') {
+      // Pre-arm checks and the USD cap gate new exposure only: exits/SLs stay unblocked so protection is never refused
+      await this.assertLivePreArmed();
+      const cap = this.getLiveMaxOrderNotionalUsd();
+      const notional = new Decimal(req.quantityBtc).mul(limitPriceUsd ?? req.referenceBookPriceUsd);
+      if (!cap || notional.gt(cap)) {
+        throw new LiveGuardRefusedError(
+          `ปฏิเสธ BUY BINANCE_LIVE: มูลค่า $${notional.toFixed(2)} เกินเพดาน LIVE_MAX_ORDER_NOTIONAL_USD ${cap ? `$${cap.toFixed(2)}` : '(ไม่ได้ตั้ง)'}`,
+        );
+      }
+    }
     const params = new URLSearchParams({
       symbol: req.symbol.toUpperCase(),
       side: req.side,
@@ -685,12 +895,8 @@ export class ExecutionAdapterService {
     });
 
     if (orderType === 'LIMIT_IOC') {
-      params.set('timeInForce', 'IOC');
-      params.set(
-        'price',
-        req.limitPriceOverrideUsd ??
-          computeLimitIocPrice(req.side, req.referenceBookPriceUsd, maxSlippageBps),
-      );
+      params.set('timeInForce', req.timeInForce ?? 'IOC');
+      params.set('price', limitPriceUsd!);
     }
 
     const signature = signBinanceQuery(params.toString(), apiSecret);
@@ -859,6 +1065,35 @@ export class ExecutionAdapterService {
     };
   }
 
+  /** Public GET /api/v3/exchangeInfo for one symbol (no key, no signature); throws if the filters cannot be read. */
+  async getSpotSymbolFilters(symbol = 'BTCUSDT'): Promise<SpotSymbolFilters> {
+    const sym = symbol.toUpperCase();
+    const res = await fetch(`${this.getBaseUrl()}/api/v3/exchangeInfo?symbol=${encodeURIComponent(sym)}`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8_000),
+    });
+    const { json, rawText } = await this.safeReadJson<{
+      symbols?: Array<{ symbol?: string; filters?: Array<Record<string, unknown>> }>;
+      msg?: string;
+    }>(res);
+    if (!res.ok || !json) {
+      throw new BadRequestException(`exchangeInfo HTTP ${res.status}: ${json?.msg ?? (rawText.slice(0, 100) || 'Failed')}`);
+    }
+    const filters = json.symbols?.find((x) => x.symbol === sym)?.filters ?? [];
+    const pick = (type: string, field: string): string | null => {
+      const v = filters.find((x) => x.filterType === type)?.[field];
+      return typeof v === 'string' || typeof v === 'number' ? String(v) : null;
+    };
+    const tickSize = pick('PRICE_FILTER', 'tickSize');
+    const stepSize = pick('LOT_SIZE', 'stepSize');
+    const minQty = pick('LOT_SIZE', 'minQty');
+    const minNotional = pick('NOTIONAL', 'minNotional') ?? pick('MIN_NOTIONAL', 'minNotional');
+    if (!tickSize || !stepSize || !minQty || !minNotional) {
+      throw new BadRequestException(`exchangeInfo ${sym}: ไม่พบ PRICE_FILTER/LOT_SIZE/NOTIONAL ครบ`);
+    }
+    return { tickSize, stepSize, minQty, minNotional };
+  }
+
   async getOpenOrders(symbol = 'BTCUSDT'): Promise<OpenExchangeOrder[]> {
     if (!this.isExchangeMode()) return [];
     const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
@@ -940,37 +1175,6 @@ export class ExecutionAdapterService {
       askPrice: ask.toFixed(2),
       price: bid.toFixed(2),
     };
-  }
-
-  async cancelOpenOrders(symbol = 'BTCUSDT'): Promise<{ canceledCount: number }> {
-    if (!this.isExchangeMode()) return { canceledCount: 0 };
-    const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
-
-    const params = new URLSearchParams({
-      symbol: symbol.toUpperCase(),
-      recvWindow: '5000',
-      timestamp: String(Date.now()),
-    });
-    params.set('signature', signBinanceQuery(params.toString(), apiSecret));
-
-    const res = await fetch(`${baseUrl}/api/v3/openOrders?${params.toString()}`, {
-      method: 'DELETE',
-      headers: { 'X-MBX-APIKEY': apiKey },
-      signal: AbortSignal.timeout(8_000),
-    });
-    const { json: data, rawText } = await this.safeReadJson<unknown[] | { code?: number; msg?: string }>(res);
-
-    if (!res.ok) {
-      const errObj = data && !Array.isArray(data) ? data : undefined;
-      if (errObj?.code === -2011) {
-        return { canceledCount: 0 };
-      }
-      throw new BadRequestException(
-        `Binance cancelOpenOrders error (${res.status} / code=${errObj?.code ?? 'non-json'}): ${errObj?.msg ?? (rawText.slice(0, 120) || 'Failed')}`,
-      );
-    }
-
-    return { canceledCount: Array.isArray(data) ? data.length : 0 };
   }
 
   async cancelOrderByClientId(

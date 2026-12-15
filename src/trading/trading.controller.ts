@@ -44,6 +44,11 @@ export class TradingController {
     return this.trading.reconcileExchangeState();
   }
 
+  @Post('execution/recover')
+  recoverExecution() {
+    return this.trading.recoverExecution();
+  }
+
   @Post('execution/kill-switch')
   triggerKillSwitch(@Body() dto?: KillSwitchDto) {
     return this.trading.emergencyKillSwitch(dto);

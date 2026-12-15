@@ -44,15 +44,18 @@ import {
   computeStopLossLimitPrice,
   DEFAULT_EXIT_LADDER_RETRY_BPS,
   DEFAULT_MAX_SLIPPAGE_BPS,
+  diffSpotSymbolFilters,
   evaluateReconciliationDrift,
   ExchangeOrderRejectedError,
   ExecutionAdapterService,
+  isPercentPriceFilterRejection,
   isProtectiveOrder,
   parseBinanceSpotOrderResponse,
-  PlaceStopLossRequest,
   QueryOrderResult,
   ReconciliationReport,
+  SL_LIMIT_BUFFER_FALLBACK_BPS,
   SpotOrderExecutionResult,
+  StopLossOrderResult,
 } from './execution.adapter';
 import { checkStopTrigger, computePositionPnl } from './pnl.util';
 import {
@@ -96,6 +99,16 @@ export interface OpenBotPositionParams {
 
 export const MONEY_TX_OPTIONS = { maxWait: 5_000, timeout: 10_000 } as const;
 
+/** closePosition sold only part (or none) of the position; slRestored tells whether a RESTORE_SL now protects the rest. */
+export class IncompleteCloseError extends ConflictException {
+  constructor(
+    message: string,
+    readonly slRestored: boolean,
+  ) {
+    super(message);
+  }
+}
+
 @Injectable()
 export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(TradingService.name);
@@ -103,6 +116,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private opsChain: Promise<void> = Promise.resolve();
   private readonly serializedCtx = new AsyncLocalStorage<boolean>();
   private readonly unknownOrderPollDelaysMs = [1_000, 3_000, 6_000];
+  private slPlacementPollDelaysMs = [1_000, 3_000, 6_000];
   private gapPending = false;
   private gapGen = 0;
   private recoveryRunning = false;
@@ -117,6 +131,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly alertedCrossVenueIds = new Set<string>();
   private lastReconcileFailKey: string | null = null;
   private crossVenueLocked = false;
+  /** Exchange mode only: new entries stay refused until exchangeInfo confirms the hardcoded Spot filters. */
+  private venueFilterCheck: { state: 'UNVERIFIED' | 'OK' | 'MISMATCH'; reasons: string[]; checkedMs: number } = {
+    state: 'UNVERIFIED',
+    reasons: [],
+    checkedMs: 0,
+  };
+  private venueFilterCheckInFlight: Promise<void> | null = null;
+  private venueFilterRecheckMs = 60_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -185,6 +207,87 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     } else {
       this.crossVenueLocked = false;
     }
+
+    if (this.execution?.isExchangeMode()) {
+      // Non-blocking: a mismatch trips the breaker, a read failure leaves entries refused until a later check passes
+      void this.verifyVenueFilters().catch((err) =>
+        this.logger.warn(`Venue filter boot check failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }
+
+    if (this.execution?.getMode() === 'BINANCE_LIVE') {
+      // Pre-arm result gates every LIVE BUY inside the adapter; boot only surfaces a failure early
+      void this.execution
+        .runLivePreArmChecks()
+        .then(async (pre) => {
+          if (pre.ok) return;
+          await this.dispatchAlert(acc, {
+            event: 'CIRCUIT_BREAKER',
+            title: '🚨 BINANCE_LIVE pre-arm checks ไม่ผ่าน — ระบบจะไม่เปิดไม้ใหม่ (BUY)',
+            description: pre.reasons.join(' · '),
+            color: 'bad',
+          });
+        })
+        .catch((err) =>
+          this.logger.warn(`LIVE pre-arm boot check failed: ${err instanceof Error ? err.message : String(err)}`),
+        );
+    }
+  }
+
+  /** Single-flight exchangeInfo check of the hardcoded Spot filters (tickSize/stepSize/minQty/minNotional). */
+  private verifyVenueFilters(): Promise<void> {
+    if (!this.venueFilterCheckInFlight) {
+      this.venueFilterCheckInFlight = this.runVenueFilterCheck().finally(() => {
+        this.venueFilterCheckInFlight = null;
+      });
+    }
+    return this.venueFilterCheckInFlight;
+  }
+
+  private async runVenueFilterCheck(): Promise<void> {
+    if (!this.execution) return;
+    let reasons: string[];
+    try {
+      reasons = diffSpotSymbolFilters(await this.execution.getSpotSymbolFilters(PRIMARY_SYMBOL));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.venueFilterCheck = { state: 'UNVERIFIED', reasons: [`โหลด exchangeInfo ไม่สำเร็จ: ${msg}`], checkedMs: Date.now() };
+      this.logger.warn(`Venue filter check could not read exchangeInfo (new entries refused until verified): ${msg}`);
+      return;
+    }
+    if (reasons.length === 0) {
+      this.venueFilterCheck = { state: 'OK', reasons: [], checkedMs: Date.now() };
+      this.logger.log('Venue filters verified against exchangeInfo');
+      return;
+    }
+    this.venueFilterCheck = { state: 'MISMATCH', reasons, checkedMs: Date.now() };
+    const reason = `Venue filter mismatch: ${reasons.join('; ')}`;
+    this.logger.error(`${reason} — new entries refused`);
+    const acc = await this.ensureAccount();
+    if (!(acc.circuitBreakerTripped && acc.circuitBreakerReason === reason)) {
+      await this.tripUnprotectedStopBreaker(
+        acc,
+        '🚨 ค่า filter ของ Binance ไม่ตรงกับที่ระบบตั้งไว้ — หยุดเปิดไม้ใหม่',
+        `${reasons.join(' · ')} (ไม้ที่เปิดอยู่ยังดูแล SL และปิดไม้ได้ตามปกติ)`,
+        reason,
+      );
+    }
+  }
+
+  /** Refuses a new exchange entry while the filters are unverified or mismatched; re-checks at most once per venueFilterRecheckMs. */
+  private async assertVenueFiltersVerified(): Promise<void> {
+    if (
+      this.venueFilterCheck.state !== 'OK' &&
+      (this.venueFilterCheckInFlight || Date.now() - this.venueFilterCheck.checkedMs >= this.venueFilterRecheckMs)
+    ) {
+      await this.verifyVenueFilters();
+    }
+    const check = this.venueFilterCheck;
+    if (check.state !== 'OK') {
+      throw new ConflictException(
+        `ปฏิเสธการเปิดไม้ใหม่: ${check.state === 'MISMATCH' ? 'ค่า filter ไม่ตรงกับ exchangeInfo' : 'ยังยืนยันค่า filter กับ exchangeInfo ไม่ได้'} (${check.reasons.join('; ')})`,
+      );
+    }
   }
 
   onModuleDestroy(): void {
@@ -219,6 +322,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       () => undefined,
     );
     return run;
+  }
+
+  /** Manual trigger (POST trading/execution/recover) for the same recovery cycle the boot/reconnect/retry paths run. */
+  async recoverExecution(): Promise<{ ok: boolean; alreadyRunning: boolean; stillClosingIds: string[] }> {
+    const alreadyRunning = this.recoveryRunning;
+    await this.runRecoveryCycle();
+    const stillClosing = await this.prisma.position.findMany({
+      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSING', isSimulated: false },
+      select: { id: true },
+    });
+    return {
+      ok: !alreadyRunning && stillClosing.length === 0,
+      alreadyRunning,
+      stillClosingIds: stillClosing.map((p) => p.id),
+    };
   }
 
   async runRecoveryCycle(): Promise<void> {
@@ -766,6 +884,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     if (!isSimulated && this.crossVenueLocked) {
       throw new ConflictException('Cross-venue lock active — ปฏิเสธการเปิดไม้ใหม่จนกว่าจะเคลียร์ไม้ค้าง');
     }
+    if (!isSimulated && this.execution?.isExchangeMode()) {
+      await this.assertVenueFiltersVerified();
+    }
     const fx = new Decimal(this.market.getUsdThb());
     let entry = new Decimal(params.entryPrice);
     const slDist = new Decimal(params.slDistanceUsd);
@@ -1132,7 +1253,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         if (preSlPrice.lte(0)) {
           throw new BadRequestException('Stop Loss distance exceeds entry price');
         }
-        const slNotionalCheck = checkSpotStopLossMinNotional(preFiltered.qty, preSlPrice);
+        // Net qty after the 0.1% BTC fee and step floor is what the INITIAL_SL must cover
+        const netQtyAfterFee = preFiltered.qty.mul('0.999').toDecimalPlaces(5, Decimal.ROUND_DOWN);
+        const slNotionalCheck = checkSpotStopLossMinNotional(netQtyAfterFee, preSlPrice);
         if (!slNotionalCheck.ok) {
           if (params.rule === 'MANUAL') {
             throw new BadRequestException(slNotionalCheck.reasonTh);
@@ -1169,6 +1292,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             referenceBookPriceUsd: params.entryPrice,
             clientOrderId: intent.clientOrderId,
             maxSlippageBps: maxSlipBps,
+            timeInForce: 'FOK',
           });
           await this.syncOrderIntentFromExecResult(intent.id, execRes);
         } catch (err) {
@@ -1273,11 +1397,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Ratchets Donchian 10 trailing stop for all open TURTLE_H4 positions (and ShadowTrades)
-   * after a new H4 candle closes.
+   * after a new H4 candle closes. An exchange stop that the bid has already crossed is exited
+   * with closePosition(TRAILING_EXIT) instead of being placed (replay parity for a late ratchet).
    */
   async ratchetTrailingStops(donchianHigh10: number, donchianLow10: number): Promise<number> {
-    return this.runSerialized(async () => {
+    // Exchange positions whose new trailing stop is already at/above the bid: exited after the lock (closePosition serializes itself)
+    const crossed: Array<{ positionId: string; newStop: string; bid: string; protectionNote?: string }> = [];
+    let ratchetAccount: PaperAccount | null = null;
+    const updatedTotal = await this.runSerialized(async () => {
       const account = await this.ensureAccount();
+      ratchetAccount = account;
       const openTurtle = await this.prisma.position.findMany({
         where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', rule: 'TURTLE_H4' },
       });
@@ -1323,6 +1452,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         );
 
         if (!pos.isSimulated && pos.side === 'LONG' && isExchange) {
+          const crossQuote = this.market.getLatest();
+          if (this.isFreshQuote(crossQuote) && new Decimal(newStopStr).gte(crossQuote.bestBid)) {
+            crossed.push({ positionId: pos.id, newStop: newStopStr, bid: crossQuote.bestBid });
+            continue;
+          }
           try {
             const slSync = await this.syncAndCancelPositionStopOrders(pos);
             if (slSync.remainingQty.lte(0) && slSync.totalUnbookedQty.gt(0)) {
@@ -1364,27 +1498,18 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             this.logger.error(`Failed to replace trailing SL on Binance for ${pos.id}: ${msg}`);
-            if (pos.stopLoss) {
-              const latestQuote = this.market.getLatest();
-              const lastRef = latestQuote?.price ? new Decimal(latestQuote.price) : new Decimal(pos.entryPrice.toString());
-              const oldStop = new Decimal(pos.stopLoss.toString());
-              const safeRestoreStop = oldStop.lt(lastRef)
-                ? oldStop.toFixed(2)
-                : Decimal.max('0.01', lastRef.mul('0.995')).toFixed(2);
-              await this.placeTrackedStopLossOrder({
-                positionId: pos.id,
-                venue: activeMode,
-                role: 'RESTORE_SL',
-                prefix: 'rsl',
-                symbol: pos.symbol,
-                quantityBtc: new Decimal(pos.quantity.toString()).toFixed(5),
-                stopPriceUsd: safeRestoreStop,
-              }).catch(() => undefined);
+            const protection = await this.reprotectAfterFailedRatchet(pos, activeMode);
+            if (err instanceof ExchangeOrderRejectedError && /trigger immediately/i.test(err.message)) {
+              const q = this.market.getLatest();
+              crossed.push({ positionId: pos.id, newStop: newStopStr, bid: q?.bestBid ?? '?', protectionNote: protection.note });
+              continue;
             }
             await this.tripUnprotectedStopBreaker(
               account,
-              '⚠️ อัปเดต Server-side Trailing SL ไม่สำเร็จ!',
-              `Position ${pos.id} ยังคง Stop เดิมใน DB (Exchange SL ล้มเหลว): ${msg}`,
+              protection.protectedOnExchange
+                ? '⚠️ อัปเดต Server-side Trailing SL ไม่สำเร็จ — ยังมี SL บน Binance'
+                : '🚨 อัปเดต Server-side Trailing SL ไม่สำเร็จ — ไม่มี SL บน Binance!',
+              `Position ${pos.id}: ${protection.note} · Trailing SL ใหม่ $${newStopStr} ล้มเหลว: ${msg}`,
               `อัปเดต Trailing SL ไม่สำเร็จสำหรับไม้ ${pos.id}`,
             );
             continue;
@@ -1454,6 +1579,139 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
       return updatedCount;
     });
+
+    for (const c of crossed) {
+      await this.exitCrossedTrailingStop(c, ratchetAccount);
+    }
+    return updatedTotal;
+  }
+
+  /**
+   * Sells to close a position whose ratcheted trailing stop is already at/above the bid.
+   * Falls back to alert + circuit breaker when the exit does not complete (closePosition keeps or restores the SL).
+   */
+  private async exitCrossedTrailingStop(
+    c: { positionId: string; newStop: string; bid: string; protectionNote?: string },
+    account: PaperAccount | null,
+  ): Promise<void> {
+    let failure: string | null = null;
+    try {
+      const closed = await this.closePosition(c.positionId, 'TRAILING_EXIT');
+      if (!closed) {
+        const row = await this.prisma.position.findUnique({ where: { id: c.positionId }, select: { status: true } });
+        if (row?.status === 'CLOSED') return;
+        failure = `closePosition ไม่ได้ปิดไม้ (status=${row?.status ?? 'ไม่พบ'})`;
+      } else if (closed.status !== 'CLOSED') {
+        failure = `closePosition คืนสถานะ ${closed.status}`;
+      }
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err);
+    }
+
+    if (failure === null) {
+      void this.dispatchAlert(account, {
+        event: 'POSITION_CLOSED',
+        title: '⚠️ Trailing SL ถูกราคาข้ามแล้ว — ขายปิดไม้ทันที',
+        description: `Trailing SL ใหม่ $${c.newStop} ≥ Bid $${c.bid} จึงขายปิดไม้ ${c.positionId} แทนการวาง SL`,
+        color: 'gold',
+      }).catch((alertErr) =>
+        this.logger.warn(`Crossed trailing exit alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
+      );
+      return;
+    }
+    this.logger.error(`Crossed trailing stop exit failed for ${c.positionId}: ${failure}`);
+    await this.tripUnprotectedStopBreaker(
+      account,
+      '🚨 Trailing SL ถูกราคาข้ามแล้ว แต่ขายปิดไม้ไม่สำเร็จ',
+      `Position ${c.positionId}: Trailing SL ใหม่ $${c.newStop} ≥ Bid $${c.bid} · ขายไม่สำเร็จ: ${failure}${c.protectionNote ? ` · ${c.protectionNote}` : ''}`,
+      `Crossed trailing stop exit failed for ${c.positionId}`,
+    );
+  }
+
+  /**
+   * After a failed trailing-SL replace: look (read-only) at every SL this system placed for the position and
+   * place a RESTORE_SL for the actually held qty only when none is live and none is in an unknown state.
+   */
+  private async reprotectAfterFailedRatchet(
+    pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
+    activeMode: ExecutionVenue,
+  ): Promise<{ protectedOnExchange: boolean; note: string }> {
+    let inspection: Awaited<ReturnType<TradingService['inspectPositionStopOrders']>>;
+    try {
+      inspection = await this.inspectPositionStopOrders(pos);
+    } catch (inspectErr) {
+      const m = inspectErr instanceof Error ? inspectErr.message : String(inspectErr);
+      return { protectedOnExchange: false, note: `ตรวจ SL บน Binance ไม่สำเร็จ (${m}) — ไม่วาง SL ซ้ำ มีแค่ stop ในแอป` };
+    }
+    if (inspection.unknown) {
+      return { protectedOnExchange: false, note: 'สถานะ SL บน Binance ไม่ทราบ (query ล้ม) — ไม่วาง SL ซ้ำ มีแค่ stop ในแอป' };
+    }
+    if (inspection.live.length > 0) {
+      const first = inspection.live[0];
+      return { protectedOnExchange: true, note: `มี SL บน Binance: ${first.clientOrderId} @ $${first.stopPrice}` };
+    }
+    if (inspection.remainingQty.lte(0)) {
+      return { protectedOnExchange: false, note: 'SL เดิม fill ครบแล้ว — รอ reconcile บันทึกปิดไม้' };
+    }
+    if (!pos.stopLoss) {
+      return { protectedOnExchange: false, note: 'ไม่มี SL บน Binance — มีแค่ stop ในแอป' };
+    }
+    const latestQuote = this.market.getLatest();
+    const lastRef = latestQuote?.price ? new Decimal(latestQuote.price) : new Decimal(pos.entryPrice.toString());
+    const oldStop = new Decimal(pos.stopLoss.toString());
+    const safeRestoreStop = oldStop.lt(lastRef) ? oldStop.toFixed(2) : Decimal.max('0.01', lastRef.mul('0.995')).toFixed(2);
+    const qty = inspection.remainingQty.toFixed(5);
+    if (!checkSpotStopLossMinNotional(qty, safeRestoreStop).ok) {
+      return { protectedOnExchange: false, note: `ไม่มี SL บน Binance — ยอดคงเหลือ ${qty} BTC ต่ำกว่า min notional มีแค่ stop ในแอป` };
+    }
+    try {
+      const placed = await this.placeTrackedStopLossOrder({
+        positionId: pos.id,
+        venue: activeMode,
+        role: 'RESTORE_SL',
+        prefix: 'rsl',
+        symbol: pos.symbol,
+        quantityBtc: qty,
+        stopPriceUsd: safeRestoreStop,
+      });
+      return { protectedOnExchange: true, note: `วาง RESTORE_SL บน Binance แล้ว: ${placed.clientOrderId} @ $${safeRestoreStop} (${qty} BTC)` };
+    } catch (restoreErr) {
+      const m = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+      this.logger.error(`RESTORE_SL after failed ratchet for ${pos.id} failed: ${m}`);
+      return { protectedOnExchange: false, note: `ไม่มี SL บน Binance — วาง RESTORE_SL ไม่สำเร็จ (${m}) มีแค่ stop ในแอป` };
+    }
+  }
+
+  /** Read-only: queries every SL order this system placed for the position (no cancel, no place). */
+  private async inspectPositionStopOrders(pos: {
+    id: string;
+    symbol: string;
+    quantity: Prisma.Decimal | Decimal;
+    stopLoss?: Prisma.Decimal | Decimal | null;
+  }): Promise<{ unknown: boolean; live: Array<{ clientOrderId: string; stopPrice: string }>; remainingQty: Decimal }> {
+    const cids = await this.getPositionStopOrderClientIds(pos);
+    const rows = await this.prisma.exchangeOrder.findMany({ where: { positionId: pos.id } });
+    const bookedByCid = new Map<string, Decimal>();
+    for (const r of rows) bookedByCid.set(r.clientOrderId, new Decimal(r.bookedQty?.toString() ?? '0'));
+    let unknown = false;
+    let unbooked = new Decimal(0);
+    const live: Array<{ clientOrderId: string; stopPrice: string }> = [];
+    for (const cid of cids) {
+      try {
+        const res = await this.execution!.queryOrderByClientId(pos.symbol, cid);
+        if (res.kind !== 'found') continue;
+        const eq = new Decimal(res.order.executedQty || '0');
+        unbooked = unbooked.plus(Decimal.max(0, eq.minus(bookedByCid.get(cid) ?? new Decimal(0))));
+        if (res.order.status === 'NEW' || res.order.status === 'PARTIALLY_FILLED') {
+          live.push({ clientOrderId: cid, stopPrice: res.order.stopPrice ?? '?' });
+        }
+      } catch (qErr) {
+        unknown = true;
+        this.logger.warn(`SL inspect query ${cid} failed: ${qErr instanceof Error ? qErr.message : String(qErr)}`);
+      }
+    }
+    const remainingQty = Decimal.max(0, new Decimal(pos.quantity.toString()).minus(unbooked)).toDecimalPlaces(5, Decimal.ROUND_DOWN);
+    return { unknown, live, remainingQty };
   }
 
   async closePosition(
@@ -1527,13 +1785,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           let stage = 'load_sl_ids';
           let slCanceled = false;
           let breakerAlreadyTripped = false;
+          const slCancelProgress = { cancelSent: false, canceledClientIds: [] as string[] };
 
           try {
             const refExit = explicitExitPrice ?? latest!.bestBid;
             const origQty = new Decimal(pos.quantity.toString());
 
             stage = 'query_and_cancel_sl';
-            const slSync = await this.syncAndCancelPositionStopOrders(pos);
+            const slSync = await this.syncAndCancelPositionStopOrders(pos, slCancelProgress);
             slCanceled = slSync.canceledAny;
             const slExecutedQty = slSync.totalUnbookedQty;
             const slCumQuote = slSync.totalUnbookedQuote;
@@ -1680,6 +1939,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 ? curSl.toFixed(2)
                 : Decimal.max('0.01', new Decimal(lastPriceRef).mul('0.995')).toFixed(2);
 
+            if (btcStillHeld.gt(0) && !checkSpotStopLossMinNotional(btcStillHeld, restoreStopPrice).ok) {
+              // Remainder below min notional: cannot be protected or sold -> close in DB without trading
+              stage = 'dust_write_off';
+              const writtenOff = await this.writeOffDustRemainder({
+                positionId: pos.id,
+                soldQty: totalSoldNow,
+                avgExit: totalSoldNow.gt(0) ? avgPartialExit : pos.entryPrice.toString(),
+                reason,
+                fx,
+                markBookedOrders,
+              });
+              breakerAlreadyTripped = true;
+              return writtenOff;
+            }
+
             let slRestored = false;
             let restoreSlId = buildUniqueIntentClientOrderId('rsl', 'SELL');
             if (
@@ -1719,10 +1993,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               markBookedOrders,
             });
             breakerAlreadyTripped = true;
+            if (!slRestored) {
+              // Left CLOSING without an SL: the recovery timer re-runs resolveClosingPosition until protected
+              this.alertedStuckClosingIds.add(pos.id);
+              this.scheduleReconcileRetry();
+            }
 
-            throw new ConflictException(
+            throw new IncompleteCloseError(
               lastRejectReason ??
                 `ปิดไม้ไม่สมบูรณ์ (${lastSellStatus}): ขายได้ ${totalSoldNow.toFixed(5)} BTC เหลือ ${btcStillHeld.toFixed(5)} BTC (${slRestored ? `วาง SL คืน ${restoreSlId} แล้ว` : 'วาง SL คืนไม่สำเร็จ — ล็อกบอท'})`,
+              slRestored,
             );
           } catch (err) {
             if (!breakerAlreadyTripped) {
@@ -1738,8 +2018,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               }
 
               if (currentStatus === 'CLOSING') {
+                slCanceled = slCanceled || slCancelProgress.canceledClientIds.length > 0;
                 let reverted = false;
-                if (!slCanceled && (stage === 'load_sl_ids' || stage === 'query_sl')) {
+                if (!slCanceled && stage === 'load_sl_ids') {
                   try {
                     const rev = await this.prisma.position.updateMany({
                       where: { id: positionId, status: 'CLOSING' },
@@ -1752,13 +2033,26 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 }
                 if (!reverted) {
                   const errMsg = err instanceof Error ? err.message : String(err);
+                  // SL untouched only when the failure came before any cancel was sent
+                  const slMayBeGone = slCancelProgress.cancelSent || stage !== 'query_and_cancel_sl';
+                  const recovery = slMayBeGone
+                    ? await this.tryInlineClosingRecovery(positionId, activeMode)
+                    : { resolved: false, reopened: false, note: 'SL เดิมยังไม่ถูกยกเลิก — ระบบจะ reconcile ใหม่อัตโนมัติ' };
                   const acc = await this.ensureAccount().catch(() => null);
                   await this.tripUnprotectedStopBreaker(
                     acc,
                     '🚨 closePosition ล้มเหลว — ไม้ค้างสถานะ CLOSING',
-                    `Position ${positionId} ล้มที่ขั้น ${stage} (slCanceled=${slCanceled}): ${errMsg}`,
+                    `Position ${positionId} ล้มที่ขั้น ${stage} (slCanceled=${slCanceled}): ${errMsg} · ${recovery.note}`,
                     `Close failed at ${stage} for ${positionId}`,
                   );
+                  if (!recovery.resolved) {
+                    this.alertedStuckClosingIds.add(positionId);
+                    this.scheduleReconcileRetry();
+                  } else if (recovery.reopened) {
+                    // Reopened behind an exchange SL: hold in-app tick stops until a reconcile pass confirms the book
+                    this.markGapPending();
+                    this.scheduleReconcileRetry();
+                  }
                 }
               }
             }
@@ -1776,6 +2070,101 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       latest,
       expectedSettleStatus,
     );
+  }
+
+  /**
+   * Immediate resolveClosingPosition pass from closePosition's failure path (caller holds the serialized lock;
+   * resolveClosingPosition takes none). Never throws: an unresolved result leaves the retry timer to the caller.
+   */
+  private async tryInlineClosingRecovery(
+    positionId: string,
+    activeMode: ExecutionVenue,
+  ): Promise<{ resolved: boolean; reopened: boolean; note: string }> {
+    try {
+      const fresh = await this.prisma.position.findUnique({ where: { id: positionId } });
+      if (!fresh || fresh.status !== 'CLOSING') {
+        return { resolved: true, reopened: false, note: `สถานะล่าสุด ${fresh?.status ?? 'ไม่พบ'}` };
+      }
+      const res = await this.resolveClosingPosition(fresh, activeMode);
+      if (res.resolved) {
+        return {
+          resolved: true,
+          reopened: !res.closed,
+          note: res.closed ? 'ปิดไม้จากยอดที่ fill จริงแล้ว' : 'มี SL บน Binance แล้ว (กลับเป็น OPEN)',
+        };
+      }
+      return { resolved: false, reopened: false, note: `ยังไม่มี SL บน Binance (${res.reason ?? 'unknown'}) — ระบบจะลองใหม่อัตโนมัติ` };
+    } catch (recoverErr) {
+      const msg = recoverErr instanceof Error ? recoverErr.message : String(recoverErr);
+      this.logger.warn(`Inline CLOSING recovery for ${positionId} failed: ${msg}`);
+      return { resolved: false, reopened: false, note: `ตรวจสถานะบน Binance ไม่สำเร็จ (${msg}) — ระบบจะลองใหม่อัตโนมัติ` };
+    }
+  }
+
+  /**
+   * Closes a CLOSING position whose remainder is below the SL min notional (cannot be protected or sold) without
+   * sending any order: the position keeps only the sold qty, the remainder stays on Binance as known dust (the
+   * ENTRY_BUY bookedQty drops by it), then the sold part settles normally. Trips the CB and alerts.
+   * Re-entrant: a retry after a failed settle sees no remainder and only settles.
+   */
+  private async writeOffDustRemainder(params: {
+    positionId: string;
+    soldQty: Decimal;
+    avgExit: string;
+    reason: CloseReason;
+    fx: Decimal;
+    markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
+  }) {
+    const soldQty = Decimal.max(0, params.soldQty).toDecimalPlaces(8, Decimal.ROUND_DOWN);
+    const dustQty = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM positions WHERE id = ${params.positionId} FOR UPDATE`;
+      const lockedPos = await tx.position.findUnique({ where: { id: params.positionId } });
+      if (!lockedPos || lockedPos.status !== 'CLOSING') return null;
+      const dust = Decimal.max(0, new Decimal(lockedPos.quantity.toString()).minus(soldQty));
+      if (dust.lte(0)) return dust;
+      await tx.position.update({
+        where: { id: lockedPos.id },
+        data: {
+          quantity: new Prisma.Decimal(soldQty.toFixed(8)),
+          entryNote: `${lockedPos.entryNote ?? ''} [DUST_WRITE_OFF ${dust.toFixed(8)} BTC]`.trim(),
+        },
+      });
+      const entryRows = await tx.exchangeOrder.findMany({
+        where: { positionId: lockedPos.id, role: 'ENTRY_BUY' },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (entryRows.length > 0) {
+        const booked = new Decimal(entryRows[0].bookedQty?.toString() ?? '0');
+        await tx.exchangeOrder.update({
+          where: { id: entryRows[0].id },
+          data: { bookedQty: new Prisma.Decimal(Decimal.max(0, booked.minus(dust)).toFixed(8)) },
+        });
+      }
+      return dust;
+    }, MONEY_TX_OPTIONS);
+    if (dustQty === null) return null;
+
+    const closed = await this.settlePositionInDb(
+      params.positionId,
+      params.reason,
+      params.avgExit,
+      params.fx,
+      null,
+      'CLOSING',
+      params.markBookedOrders,
+    );
+    this.logger.warn(
+      `Dust write-off for ${params.positionId}: sold ${soldQty.toFixed(8)} BTC, wrote off ${dustQty.toFixed(8)} BTC below min notional (no order sent)`,
+    );
+    const acc = await this.ensureAccount().catch(() => null);
+    await this.tripUnprotectedStopBreaker(
+      acc,
+      '⚠️ ปิดไม้แบบ write-off เศษ BTC (ต่ำกว่า min notional)',
+      `Position ${params.positionId}: ขายได้ ${soldQty.toFixed(5)} BTC เหลือเศษ ${dustQty.toFixed(8)} BTC ซึ่งวาง SL/ขายบน Binance ไม่ได้ — ปิดไม้ใน DB โดยไม่ส่งคำสั่ง เศษยังอยู่ในบัญชี Binance (นับเป็น dust)`,
+      `Dust write-off for ${params.positionId} (${dustQty.toFixed(8)} BTC)`,
+    );
+    return closed;
   }
 
   private async handleIncompleteExchangeClose(params: {
@@ -2873,7 +3262,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         where: {
           venue: activeMode,
           role: { in: ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'] },
-          status: { in: ['NEW', 'PARTIALLY_FILLED', 'PENDING', 'UNKNOWN'] },
+          // EXPIRED included: an SL intent marked not_found after its POST timed out can still appear on the book later
+          status: { in: ['NEW', 'PARTIALLY_FILLED', 'PENDING', 'UNKNOWN', 'EXPIRED'] },
         },
       }),
     ]);
@@ -2907,9 +3297,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
     const baselineBtc = this.getConfiguredBaselineBtc();
     const knownPositionSlClientIds = new Set<string>();
+    const openOrderCidSet = new Set(openOrders.map((o) => o.clientOrderId));
     for (const o of activeSlOrders) {
       if (o.positionId && sameVenuePosIds.has(o.positionId)) {
         knownPositionSlClientIds.add(o.clientOrderId);
+        if (o.status === 'EXPIRED' && openOrderCidSet.has(o.clientOrderId)) {
+          this.logger.warn(`SL intent ${o.clientOrderId} was marked EXPIRED but is resting on Binance — syncing status to NEW`);
+          await this.prisma.exchangeOrder.update({ where: { id: o.id }, data: { status: 'NEW' } });
+        }
       }
     }
     for (const r of sameVenueLongs) {
@@ -3072,7 +3467,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let closedPositions = 0;
     const slRestoredPositions: string[] = [];
     const failedPositions: string[] = [];
-    const results: Array<{ positionId: string; outcome: 'CLOSED' | 'SL_RESTORED' | 'FAILED'; error?: string }> = [];
+    const skippedPositions: string[] = [];
+    const results: Array<{
+      positionId: string;
+      outcome: 'CLOSED' | 'ALREADY_CLOSED' | 'SL_RESTORED' | 'SKIPPED' | 'FAILED';
+      error?: string;
+    }> = [];
 
     try {
       if (this.execution?.isExchangeMode()) {
@@ -3141,14 +3541,26 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               closedPositions += 1;
               results.push({ positionId: pos.id, outcome: 'CLOSED' });
             } else {
-              slRestoredPositions.push(pos.id);
-              results.push({ positionId: pos.id, outcome: 'SL_RESTORED' });
+              // closePosition did not act: the position left OPEN meanwhile (closed elsewhere, or CLOSING)
+              const row = await this.prisma.position.findUnique({ where: { id: pos.id }, select: { status: true } });
+              if (row?.status === 'CLOSED') {
+                results.push({ positionId: pos.id, outcome: 'ALREADY_CLOSED' });
+              } else {
+                skippedPositions.push(pos.id);
+                results.push({ positionId: pos.id, outcome: 'SKIPPED', error: `status=${row?.status ?? 'missing'}` });
+              }
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            failedPositions.push(pos.id);
-            results.push({ positionId: pos.id, outcome: 'FAILED', error: msg });
-            this.logger.error(`Kill switch flatten(${pos.id}) failed: ${msg}`);
+            if (err instanceof IncompleteCloseError && err.slRestored) {
+              slRestoredPositions.push(pos.id);
+              results.push({ positionId: pos.id, outcome: 'SL_RESTORED', error: msg });
+              this.logger.warn(`Kill switch flatten(${pos.id}) incomplete, SL restored: ${msg}`);
+            } else {
+              failedPositions.push(pos.id);
+              results.push({ positionId: pos.id, outcome: 'FAILED', error: msg });
+              this.logger.error(`Kill switch flatten(${pos.id}) failed: ${msg}`);
+            }
           }
         }
       }
@@ -3162,6 +3574,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       }
       if (failedPositions.length > 0) {
         fields.push({ name: 'Failed Positions', value: failedPositions.join(', ') });
+      }
+      if (skippedPositions.length > 0) {
+        fields.push({ name: 'Skipped (not OPEN)', value: skippedPositions.join(', ') });
       }
       if (cancelErrors.length > 0) {
         fields.push({ name: 'Cancel Errors', value: cancelErrors.join(' | ').slice(0, 200) });
@@ -3178,12 +3593,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     return {
-      ok: failedPositions.length === 0 && cancelErrors.length === 0,
+      ok:
+        failedPositions.length === 0 &&
+        slRestoredPositions.length === 0 &&
+        skippedPositions.length === 0 &&
+        cancelErrors.length === 0,
       mode: this.execution?.getMode() ?? 'PAPER',
       canceledOrders,
       closedPositions,
       slRestoredPositions,
       failedPositions,
+      skippedPositions,
       results,
       reason,
     };
@@ -3568,49 +3988,6 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     this.reconcileRetryTimer.unref?.();
   }
 
-  private async cancelPositionStopOrders(symbol: string, clientOrderIds: string[]): Promise<void> {
-    if (!this.execution) return;
-    for (const cid of clientOrderIds) {
-      await this.execution.cancelOrderByClientId(symbol, cid);
-    }
-  }
-
-  private async placeStopLossWithRetry(req: PlaceStopLossRequest, maxAttempts = 2) {
-    let lastErr: unknown;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        return await this.execution!.placeSpotStopLossOrder(req);
-      } catch (err) {
-        lastErr = err;
-        try {
-          const lookup: QueryOrderResult = await this.execution!.queryOrderByClientId(
-            req.symbol,
-            req.clientOrderId,
-          );
-          if (
-            lookup.kind === 'found' &&
-            (lookup.order.status === 'NEW' || lookup.order.status === 'PARTIALLY_FILLED')
-          ) {
-            return {
-              mode: this.execution!.getMode(),
-              exchangeOrderId: String(lookup.order.orderId),
-              clientOrderId: lookup.order.clientOrderId,
-              stopPriceUsd: req.stopPriceUsd,
-              limitPriceUsd: req.stopPriceUsd,
-              status: lookup.order.status,
-            };
-          }
-        } catch {
-          // Query threw (-1021 / 5xx / timeout) — do not assume order exists; proceed to retry
-        }
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 250));
-        }
-      }
-    }
-    throw lastErr;
-  }
-
   private async tripUnprotectedStopBreaker(
     acc: PaperAccount | null,
     title: string,
@@ -3779,10 +4156,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     quantityBtc: string;
     stopPriceUsd: string;
     maxAttempts?: number;
-  }) {
+    limitBufferBps?: number;
+  }): Promise<StopLossOrderResult & { intentId: string }> {
     const maxAttempts = params.maxAttempts ?? 2;
     let lastErr: unknown;
-    const requestedLimit = computeStopLossLimitPrice(params.stopPriceUsd);
+    const requestedLimit = computeStopLossLimitPrice(params.stopPriceUsd, params.limitBufferBps);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const intent = await this.createOrderIntent({
@@ -3802,6 +4180,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           quantityBtc: params.quantityBtc,
           stopPriceUsd: params.stopPriceUsd,
           clientOrderId: intent.clientOrderId,
+          limitBufferBps: params.limitBufferBps,
         });
         await this.prisma.exchangeOrder.update({
           where: { id: intent.id },
@@ -3818,52 +4197,93 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             where: { id: intent.id },
             data: { status: 'REJECTED', rejectReason: err.message.slice(0, 240) },
           });
+          if (params.limitBufferBps === undefined && isPercentPriceFilterRejection(err)) {
+            // Wide limit buffer fell outside PERCENT_PRICE_BY_SIDE: retry once (new intent) with the narrow buffer
+            this.logger.warn(
+              `SL ${intent.clientOrderId} rejected by PERCENT_PRICE filter at limit ${requestedLimit}; retrying with ${SL_LIMIT_BUFFER_FALLBACK_BPS} bps buffer`,
+            );
+            const acc = await this.ensureAccount().catch(() => null);
+            void this.dispatchAlert(acc, {
+              event: 'CIRCUIT_BREAKER',
+              title: 'SL limit buffer ถูก Binance ปฏิเสธ (PERCENT_PRICE)',
+              description: `วาง SL ใหม่ด้วย buffer ${SL_LIMIT_BUFFER_FALLBACK_BPS / 100}% แทน — ช่องว่างราคากว้างอาจทำให้ SL ไม่ fill`,
+              color: 'gold',
+              fields: [
+                { name: 'Stop', value: `$${params.stopPriceUsd}` },
+                { name: 'Limit ที่ถูกปฏิเสธ', value: `$${requestedLimit}` },
+              ],
+            }).catch((alertErr) => this.logger.warn(`PERCENT_PRICE alert failed: ${String(alertErr)}`));
+            return this.placeTrackedStopLossOrder({ ...params, limitBufferBps: SL_LIMIT_BUFFER_FALLBACK_BPS });
+          }
           throw err;
         }
         await this.prisma.exchangeOrder.update({
           where: { id: intent.id },
           data: { status: 'UNKNOWN', rejectReason: err instanceof Error ? err.message.slice(0, 240) : 'UNKNOWN' },
         });
-        try {
-          const lookup: QueryOrderResult = await this.execution!.queryOrderByClientId(
-            params.symbol,
-            intent.clientOrderId,
-          );
-          if (lookup.kind === 'found') {
-            await this.syncOrderIntentFromRaw(intent.id, lookup.order, 'SELL', params.venue);
-            if (
-              lookup.order.status === 'NEW' ||
-              lookup.order.status === 'PARTIALLY_FILLED' ||
-              lookup.order.status === 'FILLED'
-            ) {
-              return {
-                mode: this.execution!.getMode(),
-                exchangeOrderId: String(lookup.order.orderId),
-                clientOrderId: lookup.order.clientOrderId,
-                stopPriceUsd: params.stopPriceUsd,
-                limitPriceUsd: requestedLimit,
-                status: lookup.order.status,
-                intentId: intent.id,
-              };
-            }
-          } else {
-            await this.prisma.exchangeOrder.update({
-              where: { id: intent.id },
-              data: { status: 'EXPIRED', rejectReason: 'not_found_on_sl_retry_query' },
-            });
-            if (attempt < maxAttempts) {
-              await new Promise((r) => setTimeout(r, 250));
-              continue;
-            }
+        const polled = await this.pollUnknownStopOrder(params.symbol, intent.clientOrderId);
+        if (polled.outcome === 'found') {
+          await this.syncOrderIntentFromRaw(intent.id, polled.order, 'SELL', params.venue);
+          if (
+            polled.order.status === 'NEW' ||
+            polled.order.status === 'PARTIALLY_FILLED' ||
+            polled.order.status === 'FILLED'
+          ) {
+            return {
+              mode: this.execution!.getMode(),
+              exchangeOrderId: String(polled.order.orderId),
+              clientOrderId: polled.order.clientOrderId,
+              stopPriceUsd: params.stopPriceUsd,
+              limitPriceUsd: requestedLimit,
+              status: polled.order.status,
+              intentId: intent.id,
+            };
           }
-        } catch {
-          // Query failed — leave UNKNOWN and do NOT blind retry
           throw lastErr;
         }
+        if (polled.outcome === 'still_unknown') {
+          // Last spaced query failed: leave the intent UNKNOWN and do NOT blind-retry
+          this.logger.warn(
+            `SL intent ${intent.clientOrderId} still UNKNOWN after spaced polls: ${polled.lastError instanceof Error ? polled.lastError.message : String(polled.lastError)}`,
+          );
+          throw lastErr;
+        }
+        await this.prisma.exchangeOrder.update({
+          where: { id: intent.id },
+          data: { status: 'EXPIRED', rejectReason: 'not_found_after_sl_unknown_poll' },
+        });
+        if (attempt < maxAttempts) continue;
         throw lastErr;
       }
     }
     throw lastErr;
+  }
+
+  /**
+   * Spaced re-query (slPlacementPollDelaysMs) of a STOP_LOSS_LIMIT whose POST outcome is unknown.
+   * Unlike pollUnknownOrder (IOC), a resting NEW stop is the success state, so the first `found` is returned.
+   * `not_found` is reported only when every query succeeded and none found the order.
+   */
+  private async pollUnknownStopOrder(
+    symbol: string,
+    clientOrderId: string,
+  ): Promise<
+    | { outcome: 'found'; order: BinanceSpotOrderRaw }
+    | { outcome: 'not_found' }
+    | { outcome: 'still_unknown'; lastError: unknown }
+  > {
+    let lastQueryErr: unknown = null;
+    for (const delayMs of this.slPlacementPollDelaysMs) {
+      await new Promise((r) => setTimeout(r, delayMs));
+      try {
+        const lookup: QueryOrderResult = await this.execution!.queryOrderByClientId(symbol, clientOrderId);
+        lastQueryErr = null;
+        if (lookup.kind === 'found') return { outcome: 'found', order: lookup.order };
+      } catch (qErr) {
+        lastQueryErr = qErr;
+      }
+    }
+    return lastQueryErr ? { outcome: 'still_unknown', lastError: lastQueryErr } : { outcome: 'not_found' };
   }
 
   private async placeEmergencyOrphanSl(
@@ -3902,13 +4322,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async syncAndCancelPositionStopOrders(pos: {
-    id: string;
-    symbol: string;
-    quantity: Prisma.Decimal | Decimal;
-    stopLoss?: Prisma.Decimal | Decimal | null;
-    stopEvents?: Array<{ stopClientOrderId?: string | null }>;
-  }): Promise<{
+  private async syncAndCancelPositionStopOrders(
+    pos: {
+      id: string;
+      symbol: string;
+      quantity: Prisma.Decimal | Decimal;
+      stopLoss?: Prisma.Decimal | Decimal | null;
+      stopEvents?: Array<{ stopClientOrderId?: string | null }>;
+    },
+    progress?: { cancelSent: boolean; canceledClientIds: string[] },
+  ): Promise<{
     totalUnbookedQty: Decimal;
     totalUnbookedQuote: Decimal;
     remainingQty: Decimal;
@@ -3961,9 +4384,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     for (const cid of openSlIds) {
+      if (progress) progress.cancelSent = true;
       const cancelRes = await this.execution!.cancelOrderByClientId(pos.symbol, cid);
       if (cancelRes.canceled) {
         canceledAny = true;
+        progress?.canceledClientIds.push(cid);
       }
       const recheck = await this.execution!.queryOrderByClientId(pos.symbol, cid);
       if (recheck.kind === 'found') {
@@ -4285,11 +4710,26 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         return {
           resolved: false,
           closed: false,
-          needsRetry: false,
+          needsRetry: true,
           tripBreaker: true,
           reason: restoreErr instanceof Error ? restoreErr.message : String(restoreErr),
         };
       }
+    }
+
+    if (remainingQty.gt(0)) {
+      // Remainder below min notional: write it off as dust instead of leaving the position CLOSING forever
+      const writtenOff = await this.writeOffDustRemainder({
+        positionId: pos.id,
+        soldQty: unbookedQty,
+        avgExit: unbookedQty.gt(0) ? unbookedQuote.div(unbookedQty).toFixed(2) : pos.entryPrice.toString(),
+        reason: 'STOP_LOSS',
+        fx,
+        markBookedOrders,
+      });
+      return writtenOff
+        ? { resolved: true, closed: true, needsRetry: false, tripBreaker: false }
+        : { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
     }
 
     return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason: 'cannot_restore_sl' };
