@@ -6572,6 +6572,14 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(String(st.positions[0].entryNote)).toContain('DUST_WRITE_OFF 0.00005000 BTC');
       const eb = st.exchangeOrders.find((eo: any) => eo.role === 'ENTRY_BUY');
       expect(new Decimal(eb.bookedQty.toString()).toFixed(5)).toBe('0.00195');
+      // reviews#52 round 3: the dust's share of the margin (6528 x 0.00005 / 0.002 = 163.20) moves BOT_MARGIN -> BTC_DUST
+      // at cost (an asset, not a loss) and peak/HWM move down by the same amount; only the sold 0.00195 BTC is closed
+      const sumWallet = (w: string) => st.ledgerEntries.filter((r: any) => r.wallet === w).reduce((s: Decimal, r: any) => s.plus(r.amountThb.toString()), new Decimal(0));
+      expect(sumWallet('BTC_DUST').toFixed(4)).toBe('163.2000');
+      expect(sumWallet('BOT_MARGIN').toFixed(4)).toBe('-6528.0000');
+      expect(new Decimal(st.positions[0].marginUsedThb.toString()).toFixed(4)).toBe('6364.8000');
+      const accUpdates = (prisma.paperAccount.update as jest.Mock).mock.calls.map((c: any) => c[0].data);
+      expect(accUpdates.some((d: any) => d.botPeakEquityThb?.toString() === '11836.8' && d.botHighWaterMarkThb?.toString() === '9836.8')).toBe(true);
       expect(st.acc.circuitBreakerTripped).toBe(true);
       expect(alertSpy.mock.calls.some((c: any) => String(c[1]?.title ?? '').includes('write-off'))).toBe(true);
 

@@ -915,5 +915,17 @@
     "tests": [
       "reviews#67 a failed ratchet whose cancel throws keeps the old SL live"
     ]
+  },
+  {
+    "id": "M52w",
+    "finding": "reviews#52",
+    "description": "dust write-off returns the dust's margin to BOT_FREE at cost instead of moving it to BTC_DUST",
+    "file": "src/trading/trading.service.ts",
+    "find": "      const dustThb = Decimal.min(margin, margin.mul(dust).div(heldQty)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);",
+    "replace": "      const dustThb = new Decimal(0);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "partial exit leaving 0.00005 BTC"
+    ]
   }
 ]

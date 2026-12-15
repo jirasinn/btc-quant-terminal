@@ -2816,21 +2816,48 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
   }) {
     const soldQty = Decimal.max(0, params.soldQty).toDecimalPlaces(8, Decimal.ROUND_DOWN);
-    // TODO(reviews#52): BTC_DUST bucket. The written-off BTC stays on Binance but its margin goes back to BOT_FREE at cost.
-    const dustQty = await this.prisma.$transaction(async (tx) => {
+    // reviews#52: the written-off BTC stays on Binance. Its share of the margin moves BOT_MARGIN -> BTC_DUST at cost
+    // (an asset, not a loss), and peak/HWM move down by the same amount, as for the sub-lot dust a BUY books.
+    const writeOff = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM paper_accounts WHERE id = ${PERSONAL_ACCOUNT_ID} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM positions WHERE id = ${params.positionId} FOR UPDATE`;
       const lockedPos = await tx.position.findUnique({ where: { id: params.positionId } });
       if (!lockedPos || lockedPos.status !== 'CLOSING') return null;
-      const dust = Decimal.max(0, new Decimal(lockedPos.quantity.toString()).minus(soldQty));
-      if (dust.lte(0)) return dust;
+      const heldQty = new Decimal(lockedPos.quantity.toString());
+      const dust = Decimal.max(0, heldQty.minus(soldQty));
+      if (dust.lte(0)) return { dust, dustThb: new Decimal(0), venue: lockedPos.venue };
+      const margin = new Decimal(lockedPos.marginUsedThb.toString());
+      const dustThb = Decimal.min(margin, margin.mul(dust).div(heldQty)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
       await tx.position.update({
         where: { id: lockedPos.id },
         data: {
           quantity: new Prisma.Decimal(soldQty.toFixed(8)),
+          marginUsedThb: new Prisma.Decimal(margin.minus(dustThb).toFixed(4)),
           entryNote: `${lockedPos.entryNote ?? ''} [DUST_WRITE_OFF ${dust.toFixed(8)} BTC]`.trim(),
         },
       });
+      if (!lockedPos.isSimulated && dustThb.gt(0)) {
+        const acc = await tx.paperAccount.findUniqueOrThrow({ where: { id: PERSONAL_ACCOUNT_ID } });
+        const peakAfter = new Decimal(acc.botPeakEquityThb.toString()).minus(dustThb);
+        const hwmAfter = new Decimal(acc.botHighWaterMarkThb.toString()).minus(dustThb);
+        await tx.paperAccount.update({
+          where: { id: PERSONAL_ACCOUNT_ID },
+          data: {
+            botPeakEquityThb: new Prisma.Decimal(Decimal.max(0, peakAfter).toFixed(4)),
+            botHighWaterMarkThb: new Prisma.Decimal(Decimal.max(0, hwmAfter).toFixed(4)),
+          },
+        });
+        await tx.ledgerEntry.createMany({
+          data: buildBalancedJournalRows(
+            PERSONAL_ACCOUNT_ID,
+            [
+              { wallet: 'BOT_MARGIN', type: 'MARGIN_RELEASE', amountThb: dustThb.neg(), memo: `Margin ส่วนเศษ ${dust.toFixed(8)} BTC ย้ายไป BTC_DUST` },
+              { wallet: 'BTC_DUST', type: 'MARGIN_LOCK', amountThb: dustThb, memo: `BTC dust ${dust.toFixed(8)} BTC (write-off ตอนปิดไม้ ต่ำกว่า min notional ขาย/วาง SL ไม่ได้ — เป็นทรัพย์สิน ไม่ใช่ขาดทุน)` },
+            ],
+            lockedPos.id,
+          ),
+        });
+      }
       const entryRows = await tx.exchangeOrder.findMany({
         where: { positionId: lockedPos.id, role: 'ENTRY_BUY' },
         orderBy: { createdAt: 'asc' },
@@ -2842,9 +2869,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           data: { bookedQty: new Prisma.Decimal(Decimal.max(0, booked.minus(dust)).toFixed(8)) },
         });
       }
-      return dust;
+      return { dust, dustThb, venue: lockedPos.venue };
     }, MONEY_TX_OPTIONS);
-    if (dustQty === null) return null;
+    if (writeOff === null) return null;
+    const dustQty = writeOff.dust;
 
     const closed = await this.settlePositionInDb(
       params.positionId,
@@ -2862,8 +2890,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     await this.tripUnprotectedStopBreaker(
       acc,
       '⚠️ ปิดไม้แบบ write-off เศษ BTC (ต่ำกว่า min notional)',
-      `Position ${params.positionId}: ขายได้ ${soldQty.toFixed(5)} BTC เหลือเศษ ${dustQty.toFixed(8)} BTC ซึ่งวาง SL/ขายบน Binance ไม่ได้ — ปิดไม้ใน DB โดยไม่ส่งคำสั่ง เศษยังอยู่ในบัญชี Binance (นับเป็น dust)`,
+      `Position ${params.positionId}: ขายได้ ${soldQty.toFixed(5)} BTC เหลือเศษ ${dustQty.toFixed(8)} BTC ซึ่งวาง SL/ขายบน Binance ไม่ได้ — ปิดไม้ใน DB โดยไม่ส่งคำสั่ง เศษยังอยู่ในบัญชี Binance (บันทึกใน BTC_DUST ฿${writeOff.dustThb.toFixed(2)} ไม่ใช่ขาดทุน)`,
       `Dust write-off for ${params.positionId} (${dustQty.toFixed(8)} BTC)`,
+      writeOff.venue,
+      'OPERATIONAL',
     );
     return closed;
   }
