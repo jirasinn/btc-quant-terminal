@@ -6219,7 +6219,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
 
-    it('inline restore fails -> stays CLOSING with a retry timer; resolveClosingPosition keeps retrying on failure and restores once the exchange recovers', async () => {
+    it('inline restore fails -> stays CLOSING with a retry timer; resolveClosingPosition retries on its backoff schedule and restores once the exchange recovers', async () => {
       const cid = 'sl_pos-50b_S';
       const prisma = makeB5Prisma({
         positions: [makeLivePosB5('pos-50b')],
@@ -6240,28 +6240,36 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
         executeSpotOrder: jest.fn(),
         placeSpotStopLossOrder: jest.fn(async (req: any) => {
-          if (!exchangeUp) throw new ExchangeOrderRejectedError('Binance Stop-Loss API error (400 / code=-2010): Account has insufficient balance', 400, -2010);
+          // Transient (rate limit): retried on the backoff schedule. Insufficient balance parks instead (round 2 test below)
+          if (!exchangeUp) throw new ExchangeOrderRejectedError('Binance Stop-Loss API error (429 / code=-1003): Too many requests', 429, -1003);
           return placedSl(req);
         }),
       } as unknown as ExecutionAdapterService;
       const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
       fastPolls(trading);
       jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      let now = Date.now();
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
 
       await expect(trading.closePosition('pos-50b', 'STOP_LOSS')).rejects.toThrow('Binance 503 on re-query');
       expect(prisma.__getState().positions[0].status).toBe('CLOSING');
       expect((trading as any).reconcileRetryTimer).not.toBeNull();
+      expect((trading as any).restoreRetryDueMs).toBe(now + 60_000);
 
-      // A recovery cycle whose restore fails again must re-arm the retry timer (needsRetry, not a silent stop)
+      // A recovery cycle at the due time whose restore fails again must re-arm the retry timer (not a silent stop)
       trading.onModuleDestroy();
-      expect((trading as any).reconcileRetryTimer).toBeNull();
+      expect((trading as any).restoreRetryTimer).toBeNull();
+      now += 60_000;
       await trading.reconcileMissedStops();
+      expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(2);
       expect(prisma.__getState().positions[0].status).toBe('CLOSING');
-      expect((trading as any).reconcileRetryTimer).not.toBeNull();
+      expect((trading as any).restoreRetryTimer).not.toBeNull();
+      expect((trading as any).restoreRetryDueMs).toBe(now + 120_000);
 
-      // Exchange recovers -> the next cycle places RESTORE_SL for the actual held qty and reopens
+      // Exchange recovers -> the next due cycle places RESTORE_SL for the actual held qty and reopens
       exchangeUp = true;
       trading.onModuleDestroy();
+      now += 120_000;
       await trading.reconcileMissedStops();
       const state = prisma.__getState();
       expect(state.positions[0].status).toBe('OPEN');
@@ -6269,6 +6277,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(restoreRows).toHaveLength(1);
       expect(new Decimal(restoreRows[0].origQty.toString()).toFixed(5)).toBe('0.00200');
       trading.onModuleDestroy();
+      nowSpy.mockRestore();
     });
 
     it('restore after an EXPIRED exit fails -> the CLOSING position gets a retry timer (no wait for a WS reconnect)', async () => {
@@ -6293,7 +6302,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
           executedQtyBtc: '0.00000', netReceivedQtyBtc: '0.00000', avgFillPriceUsd: '0.00', commissionUsd: '0', signalPriceUsd: '95500.00',
           slippageBps: '0.00', latencyMs: 5, rawFillsCount: 0, executedAt: new Date().toISOString(),
         })),
-        placeSpotStopLossOrder: jest.fn().mockRejectedValue(new ExchangeOrderRejectedError('Binance Stop-Loss API error (400 / code=-2010): Account has insufficient balance', 400, -2010)),
+        placeSpotStopLossOrder: jest.fn().mockRejectedValue(new ExchangeOrderRejectedError('Binance Stop-Loss API error (429 / code=-1003): Too many requests', 429, -1003)),
       } as unknown as ExecutionAdapterService;
       const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
       fastPolls(trading);
@@ -6302,7 +6311,9 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       await expect(trading.closePosition('pos-50c', 'STOP_LOSS')).rejects.toThrow(ConflictException);
       expect(prisma.__getState().positions[0].status).toBe('CLOSING');
       expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
-      expect((trading as any).reconcileRetryTimer).not.toBeNull();
+      // reviews#50 round 2: the retry follows the RESTORE_SL backoff (first one after 60 s), not the 5 s reconcile timer
+      expect((trading as any).restoreRetryTimer).not.toBeNull();
+      expect((trading as any).restoreRetryDueMs - Date.now()).toBeGreaterThan(55_000);
       trading.onModuleDestroy();
     });
 
@@ -6900,6 +6911,173 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         'minNotional: exchange=10 ระบบ=5',
       ]);
       expect(diffSpotSymbolFilters({ ...SPOT_FILTERS_OK, stepSize: 'n/a' })[0]).toMatch(/^stepSize: อ่านค่า 'n\/a' ไม่ได้/);
+    });
+  });
+
+  describe('reviews#50 RESTORE_SL retries on a CLOSING position are bounded (round 2)', () => {
+    const T0 = Date.parse('2026-12-15T00:00:00.000Z');
+    const row = (posId: string, n: number, role: string, status: string, extra: Record<string, unknown> = {}) => ({
+      id: `eo-${posId}-${n}`,
+      positionId: posId,
+      venue: 'BINANCE_TESTNET',
+      symbol: 'BTCUSDT',
+      role,
+      side: 'SELL',
+      clientOrderId: `${role === 'EXIT_SELL' ? 'cls' : role === 'RESTORE_SL' ? 'rsl' : 'sl'}_${posId}_${n}_S`,
+      status,
+      origQty: new Decimal('0.00200'),
+      executedQty: new Decimal(0),
+      bookedQty: new Decimal(0),
+      createdAt: new Date(T0 - 3_600_000 + n * 1000),
+      ...extra,
+    });
+    const placedSl = async (req: any) => ({
+      mode: 'BINANCE_TESTNET', exchangeOrderId: '5150', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '92625.00', status: 'NEW',
+    });
+    const insufficient = () =>
+      new ExchangeOrderRejectedError('Binance Stop-Loss API error (400 / code=-2010): Account has insufficient balance for requested action.', 400, -2010);
+    const tooManyRequests = () => new ExchangeOrderRejectedError('Binance Stop-Loss API error (429 / code=-1003): Too many requests', 429, -1003);
+    let now = T0;
+    beforeEach(() => {
+      now = T0;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+    function setup(opts: {
+      positions: Array<Record<string, unknown>>;
+      exchangeOrders?: Array<Record<string, unknown>>;
+      place: jest.Mock;
+      bid?: string;
+      query?: jest.Mock;
+    }) {
+      const prisma = makeB5Prisma({ positions: opts.positions, exchangeOrders: opts.exchangeOrders ?? [] });
+      let bid = opts.bid ?? '95500.00';
+      const market = {
+        getLatest: jest.fn(() => ({ ...makeTickB5(bid, new Decimal(bid).plus(1).toFixed(2)), updatedAt: new Date(now).toISOString() })),
+        getUsdThb: jest.fn().mockReturnValue('34.00'),
+      } as unknown as MarketService;
+      const exec = {
+        ...execBase(),
+        queryOrderByClientId: opts.query ?? jest.fn(async () => ({ kind: 'not_found' })),
+        cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
+        executeSpotOrder: jest.fn(),
+        placeSpotStopLossOrder: opts.place,
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      fastPolls(trading);
+      const alertSpy = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const texts = () => alertSpy.mock.calls.map((c: any) => `${c[1]?.title ?? ''} | ${c[1]?.description ?? ''}`);
+      const setBid = (b: string) => {
+        bid = b;
+      };
+      return { prisma, exec, trading, alertSpy, texts, setBid };
+    }
+    const restoreCalls = (exec: ExecutionAdapterService) =>
+      (exec.placeSpotStopLossOrder as jest.Mock).mock.calls.filter((c: any) => String(c[0].clientOrderId).startsWith('rsl_')).length;
+
+    it('reviews#50 resolveClosingPosition does not re-query REJECTED rows or confirmed terminal rows with nothing left to book', async () => {
+      const posId = 'pos-r2-a';
+      const rows = [
+        row(posId, 1, 'INITIAL_SL', 'CANCELED'),
+        row(posId, 2, 'RESTORE_SL', 'REJECTED'),
+        row(posId, 3, 'RESTORE_SL', 'REJECTED'),
+        row(posId, 4, 'RESTORE_SL', 'REJECTED'),
+        row(posId, 5, 'EXIT_SELL', 'EXPIRED'),
+        // inferred (not confirmed by Binance): still re-queried
+        row(posId, 6, 'EXIT_SELL', 'EXPIRED', { rejectReason: 'not_found_after_unknown_poll' }),
+        // confirmed terminal but with fills not booked yet: still re-queried
+        row(posId, 7, 'TRAILING_SL', 'CANCELED', { executedQty: new Decimal('0.00050') }),
+      ];
+      const query = jest.fn(async () => ({ kind: 'not_found' }));
+      const { exec, trading } = setup({ positions: [makeLivePosB5(posId, { status: 'CLOSING' })], exchangeOrders: rows, place: jest.fn(placedSl), query });
+      await trading.reconcileMissedStops();
+      const queried = query.mock.calls.map((c: any) => String(c[1]));
+      expect(queried).toEqual(expect.arrayContaining([rows[5].clientOrderId, rows[6].clientOrderId]));
+      for (const skipped of [rows[0], rows[1], rows[2], rows[3], rows[4]]) expect(queried).not.toContain(skipped.clientOrderId);
+      expect(restoreCalls(exec)).toBe(1);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#50 -2010 insufficient balance parks the position: one alert with the reason, CB kept, no further RESTORE_SL until a manual recover', async () => {
+      const posId = 'pos-r2-b';
+      const place = jest.fn(async () => {
+        throw insufficient();
+      });
+      const { prisma, exec, trading, texts } = setup({ positions: [makeLivePosB5(posId, { status: 'CLOSING' })], exchangeOrders: [row(posId, 1, 'INITIAL_SL', 'CANCELED')], place });
+      await trading.reconcileMissedStops();
+      expect(restoreCalls(exec)).toBe(1);
+      for (let i = 0; i < 4; i++) {
+        now += 3_600_000;
+        await trading.reconcileMissedStops();
+      }
+      expect(restoreCalls(exec)).toBe(1);
+      const parked = texts().filter((t) => t.includes('หยุดวาง SL คืนอัตโนมัติ'));
+      expect(parked).toHaveLength(1);
+      expect(parked[0]).toContain('insufficient balance');
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      expect(prisma.__getState().positions[0].status).toBe('CLOSING');
+      expect((trading as any).reconcileRetryTimer).toBeNull();
+      expect((trading as any).restoreRetryTimer).toBeNull();
+      // Owner fixed the balance and pressed Recover: exactly one more attempt
+      place.mockImplementation(placedSl as any);
+      jest.spyOn(trading, 'reconcileExchangeState').mockResolvedValue({} as any);
+      await trading.recoverExecution();
+      expect(restoreCalls(exec)).toBe(2);
+      expect(prisma.__getState().positions[0].status).toBe('OPEN');
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#50 transient RESTORE_SL failures back off 1m, 2m, 5m, 15m, then hourly, alert on the hourly escalation and park after the cap', async () => {
+      const posId = 'pos-r2-c';
+      const place = jest.fn(async () => {
+        throw tooManyRequests();
+      });
+      const { exec, trading, texts } = setup({ positions: [makeLivePosB5(posId, { status: 'CLOSING' })], exchangeOrders: [row(posId, 1, 'INITIAL_SL', 'CANCELED')], place });
+      const attemptsAt: number[] = [];
+      const passAt = async (t: number) => {
+        now = t;
+        const before = restoreCalls(exec);
+        await trading.reconcileMissedStops();
+        if (restoreCalls(exec) > before) attemptsAt.push((t - T0) / 60_000);
+      };
+      // A pass every 30 s for 8 hours: attempts must follow the backoff schedule, not the pass rate
+      for (let t = T0; t <= T0 + 8 * 3_600_000; t += 30_000) await passAt(t);
+      expect(attemptsAt).toEqual([0, 1, 3, 8, 23, 83, 143, 203]);
+      expect(texts().filter((t) => t.includes('ทุก 60 นาที'))).toHaveLength(1);
+      expect(texts().filter((t) => t.includes('หยุดวาง SL คืนอัตโนมัติ'))).toHaveLength(1);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#50 a failed restore schedules the next attempt at its due time (no 60 s polling) and never holds tick stops of other OPEN positions', async () => {
+      const stuck = 'pos-r2-d';
+      const open = 'pos-r2-e';
+      const place = jest.fn(async (req: any) => {
+        if (String(req.clientOrderId).startsWith('rsl_')) throw tooManyRequests();
+        return placedSl(req);
+      });
+      const openSl = row(open, 1, 'INITIAL_SL', 'NEW');
+      const query = jest.fn(async (_s: string, cid: string) =>
+        cid === openSl.clientOrderId
+          ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 515, clientOrderId: cid, status: 'NEW', origQty: '0.00200', executedQty: '0', stopPrice: '95000.00', price: '92625.00' } }
+          : { kind: 'not_found' },
+      );
+      const { trading } = setup({
+        positions: [makeLivePosB5(stuck, { status: 'CLOSING' }), makeLivePosB5(open)],
+        exchangeOrders: [row(stuck, 1, 'INITIAL_SL', 'CANCELED'), openSl],
+        place,
+        query,
+      });
+      trading.markGapPending();
+      await trading.reconcileMissedStops();
+      expect((trading as any).gapPending).toBe(false);
+      expect((trading as any).reconcileRetryTimer).toBeNull();
+      expect((trading as any).restoreRetryDueMs).toBe(now + 60_000);
+      const close = jest.spyOn(trading, 'closePosition').mockResolvedValue(null);
+      await trading.handleLiveTick({ ...makeTickB5('94000.00', '94001.00'), updatedAt: new Date(now).toISOString() } as any);
+      expect(close).toHaveBeenCalledWith(open, 'STOP_LOSS', '94000.00');
+      trading.onModuleDestroy();
     });
   });
 });

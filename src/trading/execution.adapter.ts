@@ -65,6 +65,15 @@ export function resolveSlLimitBufferBps(raw: string | undefined = process.env.SL
 export function isPercentPriceFilterRejection(err: unknown): boolean {
   return err instanceof ExchangeOrderRejectedError && /PERCENT_PRICE/i.test(err.message);
 }
+
+/**
+ * True when Binance rejected an order because the account does not hold the BTC (-2010 "insufficient balance").
+ * Retrying cannot fix it (e.g. the owner sold the BTC by hand), unlike other -2010 messages such as
+ * "Order would trigger immediately".
+ */
+export function isInsufficientBalanceRejection(err: unknown): boolean {
+  return err instanceof ExchangeOrderRejectedError && /insufficient balance/i.test(err.message);
+}
 const BINANCE_UNKNOWN_EXECUTION_CODES = new Set([-1006, -1007]);
 
 export interface PlaceSpotOrderRequest {

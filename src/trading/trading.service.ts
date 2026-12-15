@@ -62,6 +62,7 @@ import {
   evaluateReconciliationDrift,
   ExchangeOrderRejectedError,
   ExecutionAdapterService,
+  isInsufficientBalanceRejection,
   isPercentPriceFilterRejection,
   isProtectiveOrder,
   parseBinanceSpotOrderResponse,
@@ -142,6 +143,21 @@ export type SlOnExchangeStatus = 'CONFIRMED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPL
 
 const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTORE_SL'];
 
+/** Order statuses Binance reports as final: the order can no longer fill. */
+const TERMINAL_ORDER_STATUSES: ReadonlySet<ExchangeOrderStatus> = new Set(['REJECTED', 'CANCELED', 'FILLED', 'EXPIRED']);
+
+/**
+ * In-memory RESTORE_SL retry state of one CLOSING position (reviews#50). Not persisted: a restart or a manual
+ * POST trading/execution/recover starts the schedule over, which allows one more attempt.
+ */
+interface RestoreRetryState {
+  failures: number;
+  nextAttemptAtMs: number;
+  lastReason: string;
+  parked: boolean;
+  escalationAlerted: boolean;
+}
+
 /** Shadow-trade round-trip commission: same cost model as the bot's own trades, so the comparison is fair. */
 function shadowCostRate(costModel: CostModel): Decimal {
   return new Decimal(COST_MODEL_ROUND_TRIP_RATE[costModel] ?? COST_MODEL_ROUND_TRIP_RATE.BINANCE_PERP);
@@ -182,6 +198,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   };
   private venueFilterCheckInFlight: Promise<void> | null = null;
   private venueFilterRecheckMs = 60_000;
+  /**
+   * reviews#50: RESTORE_SL retry schedule for a CLOSING position after a failed restore (delay after the Nth failure;
+   * the last one repeats), parked after restoreRetryMaxFailures failures or at once on insufficient balance.
+   */
+  private restoreRetryDelaysMs = [60_000, 120_000, 300_000, 900_000, 3_600_000];
+  private restoreRetryMaxFailures = 8;
+  private readonly restoreRetry = new Map<string, RestoreRetryState>();
+  private restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private restoreRetryDueMs: number | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -339,6 +364,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(this.reconcileRetryTimer);
       this.reconcileRetryTimer = null;
     }
+    if (this.restoreRetryTimer) {
+      clearTimeout(this.restoreRetryTimer);
+      this.restoreRetryTimer = null;
+      this.restoreRetryDueMs = null;
+    }
   }
 
   markGapPending(): void {
@@ -371,6 +401,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   /** Manual trigger (POST trading/execution/recover) for the same recovery cycle the boot/reconnect/retry paths run. */
   async recoverExecution(): Promise<{ ok: boolean; alreadyRunning: boolean; stillClosingIds: string[] }> {
     const alreadyRunning = this.recoveryRunning;
+    // The owner asked for a retry: parked or backed-off RESTORE_SL positions get one immediate attempt again
+    this.restoreRetry.clear();
     await this.runRecoveryCycle();
     const stillClosing = await this.prisma.position.findMany({
       where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSING', isSimulated: false },
@@ -2058,6 +2090,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             }
 
             let slRestored = false;
+            let restoreFailureNoted = false;
             let restoreSlId = buildUniqueIntentClientOrderId('rsl', 'SELL');
             if (
               btcStillHeld.gt(0) &&
@@ -2075,10 +2108,14 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 });
                 restoreSlId = placedRestore.clientOrderId;
                 slRestored = true;
+                this.restoreRetry.delete(pos.id);
               } catch (restoreErr) {
                 this.logger.error(
                   `Failed to restore protective SL (${restoreSlId}) for ${pos.id}: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
                 );
+                // Schedules the next attempt (or parks the position); the booking below leaves it CLOSING
+                restoreFailureNoted = true;
+                await this.noteRestoreFailure(pos.id, restoreErr);
               }
             }
 
@@ -2097,9 +2134,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             });
             breakerAlreadyTripped = true;
             if (!slRestored) {
-              // Left CLOSING without an SL: the recovery timer re-runs resolveClosingPosition until protected
+              // Left CLOSING without an SL: resolveClosingPosition re-runs on the restore schedule until protected
               this.alertedStuckClosingIds.add(pos.id);
-              this.scheduleReconcileRetry();
+              if (!restoreFailureNoted) this.scheduleReconcileRetry();
             }
 
             throw new IncompleteCloseError(
@@ -2942,6 +2979,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let closedCount = 0;
     let failed = false;
     let needsRetry = false;
+    // A CLOSING position that still needs work: retried on the timer, but never holds the tick stops of OPEN positions
+    let closingRetry = false;
+    let closingFailed = false;
     let failureReason = '';
     const startGen = this.gapGen;
     const scanEnd = new Date();
@@ -3056,7 +3096,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               this.alertedStuckClosingIds.delete(pos.id);
               if (res.closed) closedCount++;
             } else {
-              if (res.needsRetry) needsRetry = true;
+              if (res.needsRetry) closingRetry = true;
               if (res.tripBreaker && !this.alertedStuckClosingIds.has(pos.id)) {
                 this.alertedStuckClosingIds.add(pos.id);
                 const acc = await this.ensureAccount().catch(() => null);
@@ -3069,7 +3109,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               }
             }
           } catch (err) {
-            failed = true;
+            closingRetry = true;
+            closingFailed = true;
             const msg = err instanceof Error ? err.message : String(err);
             failureReason = msg;
             this.logger.warn(`resolveClosingPosition(${pos.id}) failed: ${msg}`);
@@ -3186,17 +3227,21 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`reconcileMissedStops failed: ${msg}`);
     }
 
+    // gapPending holds the tick stops of every OPEN exchange position: only the sweep, the OPEN-position checks or a
+    // global failure keep it. A CLOSING position's retry is scoped to that position (reviews#50, round 2).
     if (!failed && !needsRetry) {
       try {
         await this.writeWatermark(scanEnd);
         if (this.gapGen === startGen) {
           this.gapPending = false;
         }
-        this.reconcileFailureAlerted = false;
-        this.reconcileRetryAttempt = 0;
-        if (this.reconcileRetryTimer) {
-          clearTimeout(this.reconcileRetryTimer);
-          this.reconcileRetryTimer = null;
+        if (!closingFailed) this.reconcileFailureAlerted = false;
+        if (!closingRetry) {
+          this.reconcileRetryAttempt = 0;
+          if (this.reconcileRetryTimer) {
+            clearTimeout(this.reconcileRetryTimer);
+            this.reconcileRetryTimer = null;
+          }
         }
       } catch (err) {
         failed = true;
@@ -3205,10 +3250,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    if (failed || needsRetry) {
-      this.gapPending = true;
+    if (failed || needsRetry) this.gapPending = true;
+    if (failed || needsRetry || closingRetry) {
       this.scheduleReconcileRetry();
-      if (failed && !this.reconcileFailureAlerted) {
+      if ((failed || closingFailed) && !this.reconcileFailureAlerted) {
         this.reconcileFailureAlerted = true;
         try {
           const acc = await this.ensureAccount();
@@ -4051,6 +4096,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       orderBy: { createdAt: 'desc' },
     });
     for (const r of eoRows) {
+      // A REJECTED order never reached the book: querying it costs weight on every pass (reviews#50, round 2)
+      if (r.status === 'REJECTED') continue;
       if (r.clientOrderId && !ids.includes(r.clientOrderId)) {
         ids.push(r.clientOrderId);
       }
@@ -4627,7 +4674,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           await this.prisma.exchangeOrder
             .updateMany({
               where: { clientOrderId: cid },
-              data: { status: this.mapExchangeOrderStatus(recheck.order.status) },
+              data: {
+                status: this.mapExchangeOrderStatus(recheck.order.status),
+                executedQty: new Prisma.Decimal(nowEq.toFixed(8)),
+              },
             })
             .catch(() => undefined);
         }
@@ -4765,7 +4815,111 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * A row needs no Binance query when Binance itself reported a final status and every fill on it is booked.
+   * REJECTED never reached the book. Locally inferred EXPIRED rows (rejectReason not_found_*) are not confirmed.
+   */
+  private isSettledOrderRow(row: {
+    status: ExchangeOrderStatus;
+    rejectReason?: string | null;
+    executedQty?: Prisma.Decimal | Decimal | null;
+    bookedQty?: Prisma.Decimal | Decimal | null;
+  }): boolean {
+    if (row.status === 'REJECTED') return true;
+    if (!TERMINAL_ORDER_STATUSES.has(row.status)) return false;
+    if (row.rejectReason?.startsWith('not_found_')) return false;
+    return new Decimal(row.executedQty?.toString() ?? '0').lte(row.bookedQty?.toString() ?? '0');
+  }
+
+  /** Returns why a CLOSING position must not try a RESTORE_SL now (parked, or before its due time), else null. */
+  private restoreRetryWait(positionId: string): string | null {
+    const st = this.restoreRetry.get(positionId);
+    if (!st) return null;
+    if (st.parked) return `restore_parked: ${st.lastReason}`;
+    if (Date.now() < st.nextAttemptAtMs) {
+      this.scheduleRestoreRetry(st.nextAttemptAtMs);
+      return `restore_backoff until ${new Date(st.nextAttemptAtMs).toISOString()}: ${st.lastReason}`;
+    }
+    return null;
+  }
+
+  /**
+   * Records a failed RESTORE_SL for a CLOSING position (reviews#50, round 2). Insufficient balance cannot clear by
+   * retrying, so it parks at once; other failures retry after restoreRetryDelaysMs (1m, 2m, 5m, 15m, then hourly) and
+   * park after restoreRetryMaxFailures. Alerts once on the hourly escalation and once when parked (CB kept tripped).
+   */
+  private async noteRestoreFailure(positionId: string, err: unknown): Promise<string> {
+    const msg = err instanceof Error ? err.message : String(err);
+    const st: RestoreRetryState = this.restoreRetry.get(positionId) ?? {
+      failures: 0,
+      nextAttemptAtMs: 0,
+      lastReason: '',
+      parked: false,
+      escalationAlerted: false,
+    };
+    st.failures += 1;
+    st.lastReason = msg.slice(0, 200);
+    this.restoreRetry.set(positionId, st);
+    const definite = isInsufficientBalanceRejection(err);
+    if (definite || st.failures >= this.restoreRetryMaxFailures) {
+      st.parked = true;
+      this.logger.error(`RESTORE_SL for ${positionId} parked after ${st.failures} failure(s): ${msg}`);
+      const acc = await this.ensureAccount().catch(() => null);
+      await this.tripUnprotectedStopBreaker(
+        acc,
+        '🚨 หยุดวาง SL คืนอัตโนมัติ — BTC ไม่มี SL บน Binance',
+        `Position ${positionId}: วาง RESTORE_SL ไม่สำเร็จ ${st.failures} ครั้ง (${definite ? 'ยอด BTC บน Binance ไม่พอ' : 'ครบจำนวนครั้งที่ให้ลอง'}): ${st.lastReason} · ระบบหยุดลองเอง — ตรวจบน Binance แล้วกด Recover`,
+        `RESTORE_SL parked for ${positionId}: ${st.lastReason}`,
+      );
+      return `restore_parked: ${st.lastReason}`;
+    }
+    const delayMs = this.restoreRetryDelaysMs[Math.min(st.failures - 1, this.restoreRetryDelaysMs.length - 1)];
+    st.nextAttemptAtMs = Date.now() + delayMs;
+    this.scheduleRestoreRetry(st.nextAttemptAtMs);
+    if (!st.escalationAlerted && st.failures >= this.restoreRetryDelaysMs.length) {
+      st.escalationAlerted = true;
+      const acc = await this.ensureAccount().catch(() => null);
+      await this.tripUnprotectedStopBreaker(
+        acc,
+        '⚠️ วาง SL คืนยังไม่สำเร็จ — ลองใหม่ทุก 60 นาที',
+        `Position ${positionId}: วาง RESTORE_SL ไม่สำเร็จ ${st.failures} ครั้ง ล่าสุด: ${st.lastReason} · ลองใหม่ทุก ${Math.round(delayMs / 60_000)} นาที อีกไม่เกิน ${this.restoreRetryMaxFailures - st.failures} ครั้ง · BTC ยังไม่มี SL บน Binance`,
+        `RESTORE_SL retry escalated for ${positionId}`,
+      );
+    }
+    return `restore_failed (${st.failures}/${this.restoreRetryMaxFailures}), next ${new Date(st.nextAttemptAtMs).toISOString()}: ${st.lastReason}`;
+  }
+
+  /** One wake-up for the earliest due RESTORE_SL retry (no 60 s polling while a position waits on its backoff). */
+  private scheduleRestoreRetry(dueMs: number): void {
+    if (this.restoreRetryTimer && this.restoreRetryDueMs !== null && this.restoreRetryDueMs <= dueMs) return;
+    if (this.restoreRetryTimer) clearTimeout(this.restoreRetryTimer);
+    this.restoreRetryDueMs = dueMs;
+    this.restoreRetryTimer = this.scheduleDetached(() => {
+      this.restoreRetryTimer = null;
+      this.restoreRetryDueMs = null;
+      void this.runRecoveryCycle().catch((err) =>
+        this.logger.warn(`Scheduled RESTORE_SL retry failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }, Math.max(0, dueMs - Date.now()));
+    this.restoreRetryTimer.unref?.();
+  }
+
+  /**
+   * One recovery pass for a CLOSING position. A position whose RESTORE_SL failed waits for its next due attempt (or is
+   * parked) without any Binance query; a resolved position drops its retry state.
+   */
   private async resolveClosingPosition(
+    pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
+    activeMode: ExecutionVenue,
+  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
+    const waiting = this.restoreRetryWait(pos.id);
+    if (waiting) return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason: waiting };
+    const res = await this.resolveClosingPositionOnce(pos, activeMode);
+    if (res.resolved) this.restoreRetry.delete(pos.id);
+    return res;
+  }
+
+  private async resolveClosingPositionOnce(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
   ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
@@ -4780,11 +4934,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       clientOrderId: string;
       role: string;
       bookedQty: Decimal;
+      settled?: boolean;
     }> = orders.map((o) => ({
       id: o.id,
       clientOrderId: o.clientOrderId,
       role: o.role,
       bookedQty: new Decimal(o.bookedQty?.toString() ?? '0'),
+      settled: this.isSettledOrderRow(o),
     }));
     for (const cid of legacySlIds) {
       if (!seenCids.has(cid)) {
@@ -4804,7 +4960,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
 
     for (const item of allOrderChecks) {
-      if (item.role === 'ENTRY_BUY') continue;
+      if (item.role === 'ENTRY_BUY' || item.settled) continue;
       const lookup = await this.execution!.queryOrderByClientId(pos.symbol, item.clientOrderId);
       if (lookup.kind !== 'found') continue;
       const ord = lookup.order;
@@ -4908,13 +5064,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         });
         return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
       } catch (restoreErr) {
-        return {
-          resolved: false,
-          closed: false,
-          needsRetry: true,
-          tripBreaker: true,
-          reason: restoreErr instanceof Error ? restoreErr.message : String(restoreErr),
-        };
+        // Bounded: the next attempt waits on the backoff schedule (its own timer), or the position is parked
+        const reason = await this.noteRestoreFailure(pos.id, restoreErr);
+        return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason };
       }
     }
 

@@ -40,7 +40,7 @@
     "finding": "reviews#35",
     "description": "status sync after cancel recheck dropped: a cancelled/expired SL row stays NEW in exchange_orders",
     "file": "src/trading/trading.service.ts",
-    "find": "              data: { status: this.mapExchangeOrderStatus(recheck.order.status) },",
+    "find": "              data: {\n                status: this.mapExchangeOrderStatus(recheck.order.status),\n                executedQty: new Prisma.Decimal(nowEq.toFixed(8)),\n              },",
     "replace": "              data: {},",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -57,6 +57,54 @@
     "spec": "src/trading/trading.spec.ts",
     "tests": [
       "runSerialized warns when an operation held the lock"
+    ]
+  },
+  {
+    "id": "M50a",
+    "finding": "reviews#50",
+    "description": "every exchange_orders row of a CLOSING position is re-queried on each pass (REJECTED restore rows add Binance weight per pass)",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (item.role === 'ENTRY_BUY' || item.settled) continue;",
+    "replace": "      if (item.role === 'ENTRY_BUY') continue;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 resolveClosingPosition does not re-query REJECTED rows"
+    ]
+  },
+  {
+    "id": "M50b",
+    "finding": "reviews#50",
+    "description": "insufficient-balance RESTORE_SL rejection is retried instead of parking the position",
+    "file": "src/trading/trading.service.ts",
+    "find": "    const definite = isInsufficientBalanceRejection(err);",
+    "replace": "    const definite = false;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 -2010 insufficient balance parks the position"
+    ]
+  },
+  {
+    "id": "M50c",
+    "finding": "reviews#50",
+    "description": "a backed-off CLOSING position retries RESTORE_SL on every pass (no due-time gate)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (Date.now() < st.nextAttemptAtMs) {",
+    "replace": "    if (false) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 transient RESTORE_SL failures back off"
+    ]
+  },
+  {
+    "id": "M50d",
+    "finding": "reviews#50",
+    "description": "a CLOSING position's retry sets the global gapPending again: tick stops of every OPEN position are skipped",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (failed || needsRetry) this.gapPending = true;",
+    "replace": "    if (failed || needsRetry || closingRetry) this.gapPending = true;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 a failed restore schedules the next attempt at its due time"
     ]
   }
 ]
