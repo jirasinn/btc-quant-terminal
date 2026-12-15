@@ -406,9 +406,17 @@ describe('TradingService owner-facing copy', () => {
     expect(alert.description.match(/Drawdown 15%/g)).toHaveLength(1);
     expect(alert.color).toBe('bad');
     expect(byName['เทรนด์ใหญ่ (D1)']).toContain('ขาลง');
-    expect(byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟ ฿1,000 · บอท ฿3,912)');
+    // reviews#72: on an exchange venue the vault is labelled as a ledger bucket, not a separate safe.
+    expect(byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟในสมุดบัญชี ฿1,000 · บอท ฿3,912)');
     expect(byName['Drawdown']).toContain('เพดาน 15.0%');
     expect(byName['ตรวจยอด Binance']).toContain('ยังไม่ได้ตรวจ');
+  });
+
+  it('reviews#72: daily summary vault label follows the mode (ledger bucket on Binance modes, plain in PAPER)', async () => {
+    const live = await runDailySummary({ exec: makeExec('BINANCE_LIVE') });
+    expect(live.byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟในสมุดบัญชี ฿1,000 · บอท ฿3,912)');
+    const paper = await runDailySummary({ exec: makeExec('PAPER') });
+    expect(paper.byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟ ฿1,000 · บอท ฿3,912)');
   });
 
   it('forward-test count is closed, non-SIM trades of the ACTIVE venue only', async () => {
@@ -533,7 +541,7 @@ describe('TradingService owner-facing copy', () => {
     { positionId: 'pos-miss', role: 'ENTRY_BUY', status: 'NEW' },
   ];
 
-  async function accountStateIn(mode: 'PAPER' | 'BINANCE_TESTNET', positions: Record<string, unknown>[]) {
+  async function accountStateIn(mode: 'PAPER' | 'BINANCE_TESTNET' | 'BINANCE_LIVE', positions: Record<string, unknown>[]) {
     const orders = fakeTable(orderRows());
     const prisma = {
       paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
@@ -573,6 +581,21 @@ describe('TradingService owner-facing copy', () => {
     const testnet = await accountStateIn('BINANCE_TESTNET', paperPos());
     expect(testnet.byId['pos-paper'].slOnExchange).toBe('UNWATCHED');
     expect(testnet.orders.findMany).not.toHaveBeenCalled();
+  });
+
+  it('reviews#72: account state carries the vault copy of the ACTIVE mode for the dashboard', async () => {
+    expect((await accountStateIn('BINANCE_LIVE', [])).state.account).toMatchObject({
+      vaultCopy: {
+        mode: 'BINANCE_LIVE',
+        ledgerOnly: true,
+        badgeTh: 'บัญชีภายใน',
+        noteTh: expect.stringContaining('LIVE-RUNBOOK หัวข้อ 9'),
+        walletHintTh: expect.stringContaining('Binance'),
+      },
+    });
+    expect((await accountStateIn('PAPER', [])).state.account).toMatchObject({
+      vaultCopy: { mode: 'PAPER', ledgerOnly: false, badgeTh: 'บอทไม่ใช้' },
+    });
   });
 
   it('a failing SL lookup marks positions UNKNOWN and never fails the account endpoint', async () => {

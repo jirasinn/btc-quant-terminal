@@ -100,6 +100,7 @@ Same script and file. These rows trade **both sides** (LONG and SHORT). The depl
 - **Drawdown depth:** MTM drawdown of the deployed config was 15.54R in-sample and 13.28R on 2019–2023. Multi-quarter flat or losing stretches are normal for this rule.
 - **Slippage model is thin:** the research rows add a flat 0.05% to stop fills; the in-app replay models stop fills at the stop price (or at the bar open on a gap) with no slippage (reviews#65). The exchange-side stop is a stop-limit order, which may fill worse or not at all in a fast market (reviews#66).
 - **Venue minimum lot:** Binance USD-M Futures (`0.001 BTC` step / `$50` minimum) rejects micro-accounts (`<= ฿5,000`) at 1–2% risk. Spot (`$5` minimum) works at the current size.
+- **The vault is a ledger label, not a safe:** the "ตู้เซฟ" (Safe Vault) and the profit skim only move numbers between ledger wallets. On `BINANCE_TESTNET` / `BINANCE_LIVE` all money stays on the same Binance account as the bot, and the bot never withdraws (the API key has withdrawals disabled). Moving skimmed profit off the exchange is a manual owner step: [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) §9 (reviews#72).
 - **Scope:** a personal research project, not investment advice and not a managed product.
 
 ## Documents

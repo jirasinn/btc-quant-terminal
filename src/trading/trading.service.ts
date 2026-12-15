@@ -42,10 +42,12 @@ import {
   closeReasonTh,
   computeExpectancyCi,
   fmtMoney,
+  getVaultCopy,
   getVenueLabel,
   getVenueLabelFor,
   openCardTitleTh,
   sideTh,
+  skimAlertNoteTh,
   stampVenueTitle,
   TRAIL_LOCKED_DESCRIPTION_TH,
 } from './owner-copy.util';
@@ -460,6 +462,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         venueMode: activeVenue.mode,
         venueLabelTh: activeVenue.labelTh,
         venueIsRealMoney: activeVenue.isRealMoney,
+        vaultCopy: getVaultCopy(activeVenue.mode),
         botEnabled: account.botEnabled,
         turtleEnabled: account.turtleEnabled,
         macroGuardEnabled: account.macroGuardEnabled,
@@ -2303,7 +2306,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         event: 'POSITION_CLOSED',
         venue: result.closedPos.venue,
         title: `${simPrefix}ปิดไม้${sideTh(result.closedPos.side)} BTC (${sign}${result.rMultiple.toFixed(2)}R)`,
-        description: `เหตุผล: ${closeReasonTh(result.closedPos.closeReason)}${result.skimmedThb.gt(0) ? ` · ตัดกำไรเข้าตู้เซฟ ฿${fmtMoney(result.skimmedThb.toFixed(2), 2)}` : ''}`,
+        description: `เหตุผล: ${closeReasonTh(result.closedPos.closeReason)}${result.skimmedThb.gt(0) ? ` · ${skimAlertNoteTh(result.skimmedThb.toFixed(2), result.closedPos.venue)}` : ''}`,
         color: result.rMultiple.gte(0) ? 'good' : 'bad',
         fields: [
           { name: 'เข้า / ออก', value: `$${fmtMoney(Number(result.closedPos.entryPrice), 2)} → $${fmtMoney(Number(result.closedPos.exitPrice), 2)}` },
@@ -3444,7 +3447,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       color: 'gold',
       fields: [
         { name: 'คู่เทรด', value: 'BTCUSDT (4H + D1 EMA50)' },
-        { name: 'ตู้เซฟ / พอร์ตบอท', value: `฿${Number(account.vaultBalanceThb).toFixed(2)} / ฿${Number(account.botBalanceThb).toFixed(2)}` },
+        { name: `${getVaultCopy(this.getActiveVenue()).labelTh} / พอร์ตบอท`, value: `฿${Number(account.vaultBalanceThb).toFixed(2)} / ฿${Number(account.botBalanceThb).toFixed(2)}` },
       ],
     });
     if (!res.ok) throw new BadRequestException(res.error || 'ส่งแจ้งเตือนไม่สำเร็จ');
@@ -3487,7 +3490,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     const bkkDate = new Date().toLocaleDateString('th-TH', { day: 'numeric', month: 'short', timeZone: 'Asia/Bangkok' });
     const fields = [
-      { name: 'เงินรวม', value: `฿${fmtMoney(a.totalEquityThb)} (ตู้เซฟ ฿${fmtMoney(a.vaultBalanceThb)} · บอท ฿${fmtMoney(a.botEquityThb)})` },
+      { name: 'เงินรวม', value: `฿${fmtMoney(a.totalEquityThb)} (${a.vaultCopy.labelTh} ฿${fmtMoney(a.vaultBalanceThb)} · บอท ฿${fmtMoney(a.botEquityThb)})` },
       {
         name: 'ไม้ที่ถือ',
         value: liveOpen.length === 0
