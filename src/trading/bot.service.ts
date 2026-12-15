@@ -28,8 +28,20 @@ import {
   TURTLE_SL_ATR_MULT,
   TurtleH4Snapshot,
 } from './quant.util';
+import {
+  buildBotStatusCopy,
+  computeExpectancyCi,
+  d1RegimeLineTh,
+  ExpectancyCi,
+  getVenueLabel,
+} from './owner-copy.util';
 import { BtcReplayResult, runBtcHistoricalReplay } from './replay.util';
-import { BOT_ACTIVITY_EVENT, PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
+import {
+  BOT_ACTIVITY_EVENT,
+  DailySummaryBotContext,
+  PERSONAL_ACCOUNT_ID,
+  TradingService,
+} from './trading.service';
 
 export interface BotDecisionLog {
   at: string;
@@ -213,7 +225,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // In-memory claim before send prevents 180x/night spam when Redis fails closed under STRICT_REDIS_LOCKS
     this.dailySummarySentDate = bkkDateKey;
     const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
-    const res = await this.trading.sendDailySummary(false);
+    const res = await this.trading.sendDailySummary(false, await this.buildDailySummaryContext());
     if (res.ok) {
       await this.redis.acquireOnceKey(doneKey, 36 * 3600);
       this.pushLog(
@@ -246,7 +258,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         this.pushLog(
           'SYSTEM',
           'INFO',
-          `สลับโหมดบอทเป็น ${tf === '1h' ? '⚡ 1 ชม. (Experimental — งานวิจัยไม่ผ่าน)' : '🛡️ 4 ชม. นิ่ง (~3.6 ไม้/เดือน)'} เรียบร้อย`,
+          `สลับโหมดบอทเป็น ${tf === '1h' ? '⚡ 1 ชม. (Experimental — งานวิจัยไม่ผ่าน)' : '🛡️ 4 ชม. (สูตรหลักตามแผน)'} เรียบร้อย`,
           `Switched active strategy timeframe to ${tf}`,
         );
       }
@@ -420,7 +432,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       this.pushLog(
         'TURTLE_H4',
         'SIGNAL',
-        `เปิดไม้ Demo จริง (${tfTag}) ${signal} BTCUSDT ที่ $${entryPrice} (SL ห่าง $${slDist} · ออกด้วย Donchian 10)`,
+        `เปิดไม้บอท [${getVenueLabel(opened.venue).labelTh}] (${tfTag}) ${signal} BTCUSDT ที่ $${entryPrice} (SL ห่าง $${slDist} · ออกด้วย Donchian 10)`,
         `Opened LIVE ${tfTag} ${signal} BTCUSDT @ $${entryPrice} (SL dist $${slDist})`,
       );
     }
@@ -448,20 +460,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       slDistanceUsd: slDist,
       tpDistanceUsd: null,
       setupTag: `SIM · ${(this.activeTimeframe ?? '4h').toUpperCase()} ไม้ฝึกซ้อม`,
-      entryNote: `[SIM ฝึกซ้อม] จำลองเปิดไม้ ${side} BTC ที่ $${entryPrice} (ไม่หักเงินในกระเป๋า Demo)`,
+      entryNote: `[SIM ฝึกซ้อม] จำลองเปิดไม้ ${side} BTC ที่ $${entryPrice} (ไม่ใช้เงิน ไม่ส่งออเดอร์)`,
     });
 
     this.pushLog(
       'TURTLE_H4',
       'SIGNAL',
-      `[SIM ฝึกซ้อม] เปิดไม้จำลอง ${side} BTC ที่ $${entryPrice} (ไม่กระทบยอดเงิน Demo จริง)`,
+      `[SIM ฝึกซ้อม] เปิดไม้จำลอง ${side} BTC ที่ $${entryPrice} (ไม่ใช้เงิน ไม่ส่งออเดอร์)`,
       `[SIM] Opened simulated ${side} BTC @ $${entryPrice}`,
     );
 
     return pos;
   }
 
-  async runHistoricalReplay(days = 180): Promise<BtcReplayResult> {
+  async runHistoricalReplay(days = 180): Promise<BtcReplayResult & { expectancyCi: ExpectancyCi }> {
     const account = await this.trading.ensureAccount();
     const tf: '1h' | '4h' = account.strategyTimeframe === '1h' ? '1h' : '4h';
     const safeDays = Math.min(Math.max(days, 30), 365);
@@ -475,7 +487,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException(`ไม่สามารถดึงข้อมูลแท่งเทียน ${this.tfLabelTh(tf)} ย้อนหลังจาก Binance ได้ในขณะนี้`);
     }
 
-    return runBtcHistoricalReplay(bars, d1Bars, {
+    const result = runBtcHistoricalReplay(bars, d1Bars, {
       timeframe: tf,
       days: safeDays,
       initialVaultThb: Number(account.initialVaultThb),
@@ -488,6 +500,22 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       macroGuardEnabled: account.macroGuardEnabled,
       usdThb: Number(this.market.getUsdThb()),
     });
+    return { ...result, expectancyCi: computeExpectancyCi(result.trades.map((t) => t.rMultiple)) };
+  }
+
+  /** Bot state + D1 regime for the LINE daily summary, from the same copy builder as /bot/status. */
+  async buildDailySummaryContext(): Promise<DailySummaryBotContext> {
+    const status = await this.getBotStatus();
+    return {
+      state: status.turtle.state,
+      plainStatusTh: status.plainStatusTh,
+      d1RegimeLineTh: d1RegimeLineTh(status.macro.regime, status.macro.lastClosedClose, status.macro.ema50),
+    };
+  }
+
+  /** Manual "send summary now" from the dashboard (ignores the notifyDailySummary toggle). */
+  async sendDailySummaryNow() {
+    return this.trading.sendDailySummary(true, await this.buildDailySummaryContext());
   }
 
   async getBotStatus() {
@@ -504,21 +532,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       ? new Date((this.snapshot.closedBarTime + ivSec * 2) * 1000).toISOString()
       : null;
 
-    const turtleState = account.circuitBreakerTripped
-      ? 'CIRCUIT_BREAKER'
-      : !account.botEnabled || !account.turtleEnabled
-        ? 'PAUSED'
-        : openLiveCount >= MAX_CONCURRENT_TURTLE
-          ? 'IN_POSITION'
-          : 'WATCHING';
-
     const curPrice = tick ? Number(tick.price) : this.snapshot.closedBarClose;
     const hi20 = this.snapshot.donchianHigh20;
     const lo20 = this.snapshot.donchianLow20;
-    const distToLongPct =
-      curPrice && hi20 ? Number((((hi20 - curPrice) / curPrice) * 100).toFixed(2)) : null;
-    const distToShortPct =
-      curPrice && lo20 ? Number((((curPrice - lo20) / curPrice) * 100).toFixed(2)) : null;
 
     const nextBkkTime = nextCloseIso
       ? new Date(nextCloseIso).toLocaleTimeString('th-TH', {
@@ -528,22 +544,33 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         })
       : '—';
 
-    let plainStatusTh = 'กำลังเชื่อมต่อข้อมูลตลาด BTCUSDT...';
-    if (account.circuitBreakerTripped) {
-      plainStatusTh = 'หยุดทำงานอัตโนมัติเพราะขาดทุนสะสมถึงเกณฑ์ Circuit Breaker — ตรวจสอบพอร์ตก่อนกดเปิดใหม่';
-    } else if (!account.botEnabled || !account.turtleEnabled) {
-      plainStatusTh = 'บอทกำลังพักชั่วคราว (จะไม่เปิดไม้ใหม่ แต่ยังคอยเลื่อน SL/ปิดไม้ที่เปิดค้างอยู่ให้ตามปกติ)';
-    } else if (openLiveCount >= MAX_CONCURRENT_TURTLE) {
-      plainStatusTh = `โหมด ${tfTh} · กำลังถือไม้จริงอยู่ ${openLiveCount} ไม้ และจะเลื่อนจุดออกตามกำไรอัตโนมัติตอนปิดแท่งรอบ ${nextBkkTime} น.`;
-    } else if (this.skippedStaleSignalOnBoot) {
-      plainStatusTh = `โหมด ${tfTh} · แท่งก่อนหน้ามีสัญญาณ ${this.snapshot.signal} แต่เพิ่งเปิด/สลับโหมดจึงไม่ไล่ราคา — รอตรวจแท่งใหม่รอบ ${nextBkkTime} น.`;
-    } else if (this.d1Macro.regime === 'BULL' && hi20) {
-      plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาขึ้น (เน้นซื้อ LONG) · รอแท่ง ${tfTh} ปิดทะลุ $${hi20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
-    } else if (this.d1Macro.regime === 'BEAR' && lo20) {
-      plainStatusTh = `โหมด ${tfTh} · เทรนด์ใหญ่ขาลง (เน้นขาย SHORT) · รอแท่ง ${tfTh} ปิดหลุด $${lo20.toLocaleString('en-US')} (ตรวจรอบถัดไป ${nextBkkTime} น.)`;
-    } else {
-      plainStatusTh = `โหมด ${tfTh} · บอทกำลังเฝ้าตลาด BTCUSDT 24 ชม. (ตรวจสัญญาณรอบถัดไป ${nextBkkTime} น.)`;
-    }
+    const copy = buildBotStatusCopy({
+      circuitBreakerTripped: account.circuitBreakerTripped,
+      circuitBreakerReason: account.circuitBreakerReason,
+      botEnabled: account.botEnabled,
+      turtleEnabled: account.turtleEnabled,
+      openLiveCount,
+      maxConcurrent: MAX_CONCURRENT_TURTLE,
+      costModel: account.costModel,
+      macroGuardEnabled: account.macroGuardEnabled,
+      regime: this.d1Macro.regime,
+      ema50: this.d1Macro.ema50,
+      curPrice,
+      hi20,
+      lo20,
+      tfTh,
+      nextBkkTime,
+      skippedStaleSignal: this.skippedStaleSignalOnBoot,
+      staleSignal: this.snapshot.signal,
+    });
+    const turtleState = copy.state;
+    const plainStatusTh = copy.plainStatusTh;
+
+    const distToLongPct =
+      curPrice && hi20 ? Number((((hi20 - curPrice) / curPrice) * 100).toFixed(2)) : null;
+    // Spot cannot open SHORT at all: never show a "distance to SHORT" there (reviews#38).
+    const distToShortPct =
+      copy.canShort && curPrice && lo20 ? Number((((curPrice - lo20) / curPrice) * 100).toFixed(2)) : null;
 
     return {
       symbol: 'BTCUSDT',
@@ -552,6 +579,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       botEnabled: account.botEnabled,
       turtleEnabled: account.turtleEnabled,
       macroGuardEnabled: account.macroGuardEnabled,
+      costModel: account.costModel,
+      canShort: copy.canShort,
       circuitBreakerTripped: account.circuitBreakerTripped,
       hasBook: tick?.hasBook ?? false,
       spreadBps: tick?.spreadBps ?? null,
@@ -568,6 +597,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         donchianLow10: this.snapshot.donchianLow10,
         distToLongPct,
         distToShortPct,
+        distToEma50Pct: copy.distToEma50Pct,
+        idleReasonTh: copy.idleReasonTh,
         atr14: this.snapshot.atr14,
         initialSlDistanceUsd:
           this.snapshot.atr14 !== null ? Number((TURTLE_SL_ATR_MULT * this.snapshot.atr14).toFixed(2)) : null,
@@ -578,7 +609,10 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         signal: this.snapshot.signal,
         skippedStaleSignalOnBoot: this.skippedStaleSignalOnBoot,
         blockedByMacro: this.snapshot.blockedByMacro,
-        reasonTh: this.snapshot.reasonTh,
+        // While idle by design, the formula's "waiting for breakout" text is misleading: say what the bot will do.
+        reasonTh: copy.idleNoteTh
+          ? `${copy.idleNoteTh}${this.snapshot.blockedByMacro ? ` · ${this.snapshot.reasonTh}` : ''}`
+          : this.snapshot.reasonTh,
       },
       r1: {
         state: turtleState,
