@@ -2645,6 +2645,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               slRestored,
             );
           } catch (err) {
+            const cause = err instanceof Error && err.cause instanceof Error ? ` (cause: ${err.cause.message})` : '';
+            this.logger.error(
+              `closePosition(${positionId}, ${reason}) failed at ${stage}: ${err instanceof Error ? err.message : String(err)}${cause}`,
+              err instanceof Error ? err.stack : undefined,
+            );
             if (!breakerAlreadyTripped) {
               let currentStatus: PositionStatus | 'UNKNOWN' = 'CLOSING';
               try {

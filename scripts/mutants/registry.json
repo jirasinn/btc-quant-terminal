@@ -1098,5 +1098,17 @@
     "tests": [
       "closes normally when the cancel reply is lost"
     ]
+  },
+  {
+    "id": "M87h",
+    "finding": "reviews#87",
+    "description": "the failed-close log line drops the real error",
+    "file": "src/trading/trading.service.ts",
+    "find": "failed at ${stage}: ${err instanceof Error ? err.message : String(err)}${cause}`,",
+    "replace": "failed at ${stage}${cause}`,",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "a failed close logs the stage and the real error"
+    ]
   }
 ]

@@ -7612,5 +7612,14 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(new Decimal(sl.bookedQty.toString()).toFixed(5)).toBe('0.00080');
       trading.onModuleDestroy();
     });
+
+    it('a failed close logs the stage and the real error, not only the LINE alert', async () => {
+      const { posId, cid, trading } = setup87([{ status: 'NEW' }]);
+      const errorSpy = jest.spyOn((trading as any).logger, 'error').mockImplementation(() => undefined);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      const lines = errorSpy.mock.calls.map((c: any) => String(c[0]));
+      expect(lines).toContain(`closePosition(${posId}, MANUAL) failed at query_and_cancel_sl: SL order ${cid} ยังเปิดอยู่หลัง cancel`);
+      trading.onModuleDestroy();
+    });
   });
 });
