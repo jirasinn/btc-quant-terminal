@@ -391,6 +391,8 @@ const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTO
 const DUST_PRICE_MAX_DEVIATION_BPS = 200;
 
 /** Order statuses Binance reports as final: the order can no longer fill. */
+/** Raw Binance order states after which the order can no longer fill. */
+const FINAL_BINANCE_ORDER_STATUSES: ReadonlySet<string> = new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);
 const TERMINAL_ORDER_STATUSES: ReadonlySet<ExchangeOrderStatus> = new Set(['REJECTED', 'CANCELED', 'FILLED', 'EXPIRED']);
 
 /**
@@ -423,6 +425,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly serializedCtx = new AsyncLocalStorage<boolean>();
   private readonly unknownOrderPollDelaysMs = [1_000, 3_000, 6_000];
   private slPlacementPollDelaysMs = [1_000, 3_000, 6_000];
+  /** Waits before each state check of an SL that was just sent a cancel (reviews#87); the serialized lock is held. */
+  private slCancelConfirmDelaysMs = [0, 250, 500, 1_000, 1_500];
+  /** No further check starts this long after the first cancel, so hanging queries cannot hold the lock for long. */
+  private slCancelConfirmBudgetMs = 8_000;
   private gapPending = false;
   private gapGen = 0;
   private recoveryRunning = false;
@@ -2639,6 +2645,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               slRestored,
             );
           } catch (err) {
+            const cause = err instanceof Error && err.cause instanceof Error ? ` (cause: ${err.cause.message})` : '';
+            this.logger.error(
+              `closePosition(${positionId}, ${reason}) failed at ${stage}: ${err instanceof Error ? err.message : String(err)}${cause}`,
+              err instanceof Error ? err.stack : undefined,
+            );
             if (!breakerAlreadyTripped) {
               let currentStatus: PositionStatus | 'UNKNOWN' = 'CLOSING';
               try {
@@ -2721,12 +2732,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (!fresh || fresh.status !== 'CLOSING') {
         return { resolved: true, reopened: false, note: `สถานะล่าสุด ${fresh?.status ?? 'ไม่พบ'}` };
       }
-      const res = await this.resolveClosingPosition(fresh, activeMode);
+      // closePosition alerts right after this with the cause and the note below: one failure, one alert (reviews#87)
+      const res = await this.resolveClosingPosition(fresh, activeMode, true);
       if (res.resolved) {
         return {
           resolved: true,
           reopened: !res.closed,
-          note: res.closed ? 'ปิดไม้จากยอดที่ fill จริงแล้ว' : 'มี SL บน Binance แล้ว (กลับเป็น OPEN)',
+          note: res.closed ? 'ปิดไม้จากยอดที่ fill จริงแล้ว' : `มี SL บน Binance แล้ว (กลับเป็น OPEN)${res.detail ? ` · ${res.detail}` : ''}`,
         };
       }
       return { resolved: false, reopened: false, note: `ยังไม่มี SL บน Binance (${res.reason ?? 'unknown'}) — ระบบจะลองใหม่อัตโนมัติ` };
@@ -2917,6 +2929,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     restoreStopPrice: string;
     restoreSlId: string;
     markBookedOrders?: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
+    /** The caller sends its own CIRCUIT_BREAKER alert carrying this outcome (reviews#87). */
+    skipAlert?: boolean;
   }) {
     const {
       pos,
@@ -3089,7 +3103,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       return updatedAcc;
     }, MONEY_TX_OPTIONS);
 
-    if (txRes) {
+    if (txRes && !params.skipAlert) {
       this.dispatchAlert(txRes, {
         event: 'CIRCUIT_BREAKER',
         title: slRestored ? '⚠️ ปิดไม้ไม่สำเร็จ — วาง SL คืนและล็อกบอทแล้ว' : '🚨 ปิดไม้ไม่สำเร็จ และวาง SL คืนไม่ได้!',
@@ -5413,6 +5427,39 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Re-queries an SL after its cancel was sent until Binance reports a final state: the first answer can still be
+   * the old NEW, or the query can fail once (reviews#87). Anything but a final state means the SL may still fill.
+   */
+  private async confirmStopOrderFinal(
+    symbol: string,
+    clientOrderId: string,
+    deadlineMs: number,
+  ): Promise<{ order: BinanceSpotOrderRaw } | { order: null; lastStatus: string; lastError: unknown }> {
+    let lastStatus = 'not_found';
+    let lastError: unknown = null;
+    for (const [i, delayMs] of this.slCancelConfirmDelaysMs.entries()) {
+      // Every order gets at least one check, also when earlier orders used up the budget
+      if (i > 0 && Date.now() + delayMs > deadlineMs) break;
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      try {
+        const lookup = await this.execution!.queryOrderByClientId(symbol, clientOrderId);
+        lastError = null;
+        if (lookup.kind === 'found' && FINAL_BINANCE_ORDER_STATUSES.has(lookup.order.status)) {
+          return { order: lookup.order };
+        }
+        lastStatus = lookup.kind === 'found' ? lookup.order.status : 'not_found';
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    return { order: null, lastStatus, lastError };
+  }
+
+  /**
+   * Cancels every open SL of the position and reports what filled. Each canceled SL is either confirmed final or
+   * listed in stillOpenClientIds; throws when its state stays unknown. Callers must not sell in the last two cases.
+   */
   private async syncAndCancelPositionStopOrders(
     pos: {
       id: string;
@@ -5480,19 +5527,31 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    const confirmDeadlineMs = Date.now() + this.slCancelConfirmBudgetMs;
     for (const cid of openSlIds) {
       if (progress) progress.cancelSent = true;
-      const cancelRes = await this.execution!.cancelOrderByClientId(pos.symbol, cid);
-      if (cancelRes.canceled) {
+      let cancelAccepted = false;
+      let cancelErr: unknown = null;
+      try {
+        cancelAccepted = (await this.execution!.cancelOrderByClientId(pos.symbol, cid)).canceled;
+      } catch (err) {
+        // The cancel may have reached Binance even though its reply was lost: the order state decides
+        cancelErr = err;
+        this.logger.warn(`Cancel of SL ${cid} failed, checking its state: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const recheck = await this.confirmStopOrderFinal(pos.symbol, cid, confirmDeadlineMs);
+      if (cancelAccepted || recheck.order?.status === 'CANCELED') {
         canceledAny = true;
         progress?.canceledClientIds.push(cid);
       }
-      const recheck = await this.execution!.queryOrderByClientId(pos.symbol, cid);
-      if (recheck.kind === 'found') {
-        if (recheck.order.status === 'NEW' || recheck.order.status === 'PARTIALLY_FILLED') {
-          stillOpenClientIds.push(cid);
-          continue;
+      if (!recheck.order) {
+        const unknownErr = cancelErr ?? recheck.lastError;
+        if (unknownErr) throw unknownErr;
+        if (recheck.lastStatus === 'not_found') {
+          throw new ConflictException(`SL order ${cid} ไม่พบบน Binance หลัง cancel — ยืนยันไม่ได้ว่าจบแล้ว`);
         }
+        stillOpenClientIds.push(cid);
+      } else {
         const prev = seenOrderByCid.get(cid) ?? { execQty: new Decimal(0), cumQuote: new Decimal(0), avgPrice: new Decimal(0) };
         const nowEq = new Decimal(recheck.order.executedQty || '0');
         const nowCq = new Decimal(recheck.order.cummulativeQuoteQty || '0');
@@ -5778,10 +5837,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private async resolveClosingPosition(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
-  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
+    callerAlerts = false,
+  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string; detail?: string }> {
     const waiting = this.restoreRetryWait(pos.id);
     if (waiting) return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason: waiting };
-    const res = await this.resolveClosingPositionOnce(pos, activeMode);
+    const res = await this.resolveClosingPositionOnce(pos, activeMode, callerAlerts);
     if (res.resolved) this.restoreRetry.delete(pos.id);
     return res;
   }
@@ -5789,7 +5849,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private async resolveClosingPositionOnce(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
-  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
+    callerAlerts = false,
+  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string; detail?: string }> {
     const orders = await this.prisma.exchangeOrder.findMany({
       where: { positionId: pos.id },
       orderBy: { createdAt: 'asc' },
@@ -5915,6 +5976,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           restoreStopPrice: pos.stopLoss ? new Decimal(pos.stopLoss.toString()).toFixed(2) : pos.entryPrice.toString(),
           restoreSlId: liveSlClientId,
           markBookedOrders,
+          skipAlert: callerAlerts,
         });
       } else {
         await this.prisma.position.updateMany({
@@ -5922,7 +5984,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           data: { status: 'OPEN' },
         });
       }
-      return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
+      const detail = `ขายได้ ${unbookedQty.toFixed(5)} BTC เหลือ ${remainingQty.toFixed(5)} BTC · SL ${liveSlClientId}`;
+      return { resolved: true, closed: false, needsRetry: false, tripBreaker: false, detail };
     }
 
     if (hasLiveExit) {
@@ -5963,8 +6026,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           restoreStopPrice: restoreStop,
           restoreSlId: placed.clientOrderId,
           markBookedOrders,
+          skipAlert: callerAlerts,
         });
-        return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
+        const detail = `ขายได้ ${unbookedQty.toFixed(5)} BTC เหลือ ${remainingQty.toFixed(5)} BTC · SL ${placed.clientOrderId} @ $${restoreStop}`;
+        return { resolved: true, closed: false, needsRetry: false, tripBreaker: false, detail };
       } catch (restoreErr) {
         // Bounded: the next attempt waits on the backoff schedule (its own timer), or the position is parked
         const reason = await this.noteRestoreFailure(pos.id, pos.venue, restoreErr);
