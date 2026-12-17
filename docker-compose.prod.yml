@@ -72,6 +72,7 @@ services:
       SL_LIMIT_BUFFER_BPS: ${SL_LIMIT_BUFFER_BPS:-250}
       LIVE_MAX_ORDER_NOTIONAL_USD: ${LIVE_MAX_ORDER_NOTIONAL_USD:-}
       EXCHANGE_BASELINE_BTC: ${EXCHANGE_BASELINE_BTC:-0}
+      DEADMAN_PING_URL: ${DEADMAN_PING_URL:-}
     ports:
       # Bound privately to Tailscale IP (100.x.y.z) — unreachable from public internet!
       - "${DASHBOARD_BIND:-127.0.0.1}:3006:3006"

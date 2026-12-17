@@ -1,0 +1,16 @@
+TradingView Lightweight Charts™
+Copyright (c) 2024 TradingView, Inc. https://www.tradingview.com/
+
+This directory vendors lightweight-charts v4.2.1 (Apache License 2.0, see LICENSE)
+without modification: dist/lightweight-charts.standalone.production.js from the npm package
+https://registry.npmjs.org/lightweight-charts/-/lightweight-charts-4.2.1.tgz
+(npm integrity sha512-nE2zCZ5Gp7KZbVHUJi6QhQLkYRvYyxsQTnSLEXIFmc8iHOFBT4rk/Dbyecq+CLW59FNuoCPNOYjZnS63/uHDrA==;
+file sha256 197180bdf2185bb33f3cad878d0d29d2128b4fca96ed847a0de4dc64da1c5e97, pinned by
+src/common/dashboard-assets.spec.ts). The library also incorporates parts of tslib
+(c) Microsoft Corporation, BSD Zero Clause License.
+
+Attribution: the chart keeps the library's default attributionLogo (a link to
+https://www.tradingview.com/), as the lightweight-charts license README requires.
+
+Served from the dashboard origin instead of unpkg.com so the page can run with
+Content-Security-Policy script-src 'self' (reviews#81).

@@ -5,6 +5,7 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
@@ -29,6 +30,7 @@ import {
   TurtleH4Snapshot,
 } from './quant.util';
 import {
+  BotUiState,
   buildBotStatusCopy,
   computeExpectancyCi,
   d1RegimeLineTh,
@@ -42,6 +44,18 @@ import {
   PERSONAL_ACCOUNT_ID,
   TradingService,
 } from './trading.service';
+import { DeadmanService } from '../common/deadman.service';
+import { assessFreshness, FreshnessReport, lastClosedBarOpenSec } from '../health/freshness';
+import { FreshnessService } from '../health/freshness.service';
+import { WebhookAlertPayload } from './webhook.util';
+import { DecisionInput, DecisionLedgerService, DecisionOutcome, DecisionReason } from './decision-ledger.service';
+import {
+  barFreshnessTh,
+  fmtBkkDateTime,
+  noSignalReason,
+  PendingDecision,
+  QUIET_SKIP_REASONS,
+} from './bot-decision.util';
 
 export interface BotDecisionLog {
   at: string;
@@ -55,6 +69,12 @@ const TURTLE_BAR_KEY_PREFIX = 'btcqt:turtle:';
 const DAILY_SUMMARY_KEY_PREFIX = 'btcqt:daily-summary:';
 const DAILY_SUMMARY_RETRY_KEY = 'btcqt:daily-summary:retry';
 const MAX_ALLOWED_SPREAD_BPS = 15; // 0.15% max BTC spread guard
+// reviews#57: a stale snapshot made every tick (~10/s) re-run refresh + REST klines; throttle tick refreshes.
+const TICK_REFRESH_MIN_INTERVAL_MS = 30_000;
+// reviews#57: reconcile by wall time, not every 5th refresh (tick-driven refreshes made it run ~2x/s).
+const RECONCILE_INTERVAL_MS = 5 * 60_000;
+
+type BotAccount = Awaited<ReturnType<TradingService['ensureAccount']>>;
 
 function fmtUsd(val: string | number): string {
   const n = Number(val);
@@ -91,10 +111,22 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
   private lastProcessedBarTime: number | null = null;
   private skippedStaleSignalOnBoot = false;
-  private reconcileTickCounter = 0;
+  private lastReconcileAtMs = Date.now();
+  private lastTickRefreshAtMs = 0;
   private dailySummarySentDate: string | null = null;
   private dailySummaryRetryUntil = 0;
   private readonly logs: BotDecisionLog[] = [];
+
+  // reviews#57 / #59 / #64 state
+  private readonly startedAtMs = Date.now();
+  private lastEvalAtMs: number | null = null;
+  private lastTfClosedBarTime: number | null = null;
+  private lastD1ClosedBarTime: number | null = null;
+  private freshnessReport: FreshnessReport | null = null;
+  private staleSinceMs: number | null = null;
+  private lastStalePlaceholderBar: number | null = null;
+  private pendingDecision: PendingDecision | null = null;
+  private lastMacroGuardEnabled = true;
 
   constructor(
     private readonly config: ConfigService,
@@ -103,6 +135,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     private readonly market: MarketService,
     private readonly trading: TradingService,
     private readonly events: EventEmitter2,
+    @Optional() private readonly freshness?: FreshnessService,
+    @Optional() private readonly decisions?: DecisionLedgerService,
+    @Optional() private readonly deadman?: DeadmanService,
   ) {}
 
   onModuleInit(): void {
@@ -199,13 +234,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     if (this.snapshot.closedBarTime !== null) {
       const iv = this.intervalSec(this.activeTimeframe ?? '4h');
       const nextCloseSec = this.snapshot.closedBarTime + iv * 2 + 10;
-      if (Math.floor(Date.now() / 1000) >= nextCloseSec && !this.refreshing) {
+      if (
+        Math.floor(Date.now() / 1000) >= nextCloseSec &&
+        !this.refreshing &&
+        Date.now() - this.lastTickRefreshAtMs >= TICK_REFRESH_MIN_INTERVAL_MS
+      ) {
+        this.lastTickRefreshAtMs = Date.now();
         void this.refreshAndEvaluate();
       }
     }
   }
 
-  private async maybeSendDailySummary(): Promise<void> {
+  private async maybeSendDailySummary(
+    status?: { stale: boolean; fields: Array<{ name: string; value: string }> },
+  ): Promise<void> {
     const now = new Date();
     const bkkNow = new Date(now.getTime() + 7 * 3600 * 1000);
     if (bkkNow.getUTCHours() < 21) return;
@@ -225,7 +267,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // In-memory claim before send prevents 180x/night spam when Redis fails closed under STRICT_REDIS_LOCKS
     this.dailySummarySentDate = bkkDateKey;
     const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
-    const res = await this.trading.sendDailySummary(false, await this.buildDailySummaryContext());
+    const res = await this.trading.sendDailySummary(false, { ...(await this.buildDailySummaryContext()), ...status });
     if (res.ok) {
       await this.redis.acquireOnceKey(doneKey, 36 * 3600);
       this.pushLog(
@@ -277,8 +319,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         ivSec,
         account.costModel !== 'BINANCE_SPOT',
       );
+      const report = this.trackFreshness(account, tf, tfBars, d1Bars);
 
-      await this.maybeSendDailySummary();
+      await this.maybeSendDailySummary(this.summaryStatus(account, tf, report));
 
       // reviews#63: mark-to-market drawdown check every loop, before any entry decision of this tick.
       try {
@@ -287,9 +330,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Mark-to-market drawdown check failed: ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      this.reconcileTickCounter += 1;
-      if (this.reconcileTickCounter >= 5) {
-        this.reconcileTickCounter = 0;
+      if (Date.now() - this.lastReconcileAtMs >= RECONCILE_INTERVAL_MS) {
+        this.lastReconcileAtMs = Date.now();
         if (typeof this.trading.reconcileExchangeState === 'function') {
           void this.trading
             .reconcileExchangeState()
@@ -326,6 +368,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         if (ageSec > 15 * 60 || tfSwitched) {
           this.lastProcessedBarTime = barTime;
           this.skippedStaleSignalOnBoot = this.snapshot.signal !== null;
+          this.finalizeDecision(account, tf, barTime, true);
           this.pushLog(
             'SYSTEM',
             'INFO',
@@ -343,6 +386,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       const barAgeSec = Math.floor(Date.now() / 1000) - (barTime + ivSec);
       if (handled || barAgeSec > 15 * 60) {
         this.lastProcessedBarTime = barTime;
+        this.finalizeDecision(account, tf, barTime, false);
       }
     } catch (err) {
       this.logger.warn(`refreshAndEvaluate failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -353,19 +397,29 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
 
   async tryExecuteTurtleEntry(tf: '1h' | '4h', barTime: number): Promise<boolean> {
     const account = await this.trading.ensureAccount();
-    if (!account.botEnabled || !account.turtleEnabled || account.circuitBreakerTripped) return true;
-
     const signal = this.snapshot.signal;
     const atr = this.snapshot.atr14;
+    // reviews#64: every return below notes why this bar did / did not enter (finalized at the watermark).
+    if (!signal) {
+      this.noteDecision(tf, barTime, 'NO_SIGNAL', noSignalReason(this.snapshot, account.costModel !== 'BINANCE_SPOT'));
+    } else if (account.circuitBreakerTripped) {
+      this.noteDecision(tf, barTime, 'SKIPPED', 'CIRCUIT_BREAKER', account.circuitBreakerReason ?? null);
+    } else if (!account.botEnabled || !account.turtleEnabled) {
+      this.noteDecision(tf, barTime, 'SKIPPED', 'BOT_PAUSED');
+    } else if (!atr || atr <= 0) {
+      this.noteDecision(tf, barTime, 'SKIPPED', 'NO_ATR');
+    }
+    if (!account.botEnabled || !account.turtleEnabled || account.circuitBreakerTripped) return true;
     if (!signal || !atr || atr <= 0) return true;
 
     const tick = this.market.getLatest();
     if (!tick || !tick.hasBook) {
+      this.noteDecision(tf, barTime, 'SKIPPED', 'NO_BOOK');
       this.pushLog(
         'TURTLE_H4',
         'WARN',
         `พบสัญญาณ ${signal} แต่ยังไม่ได้รับราคา Bid/Ask สดจาก Binance — ข้ามรอบนี้เพื่อความปลอดภัย`,
-        `Skipped ${signal} signal: live order book (hasBook) unavailable`,
+        `Skipped ${signal} signal: live order book (hasBook) unavailable [NO_BOOK]`,
       );
       return false;
     }
@@ -373,22 +427,24 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     if (tick.updatedAt) {
       const tickTs = Date.parse(tick.updatedAt);
       if (!Number.isFinite(tickTs) || Date.now() - tickTs > 15_000) {
+        this.noteDecision(tf, barTime, 'SKIPPED', 'STALE_TICK');
         this.pushLog(
           'TURTLE_H4',
           'WARN',
           `ราคาจาก Binance ค้างเกิน 15 วินาที — รอลองใหม่รอบถัดไปเพื่อความปลอดภัย`,
-          `Skipped ${signal} temporarily: stale Binance tick (>15s)`,
+          `Skipped ${signal} temporarily: stale Binance tick (>15s) [STALE_TICK]`,
         );
         return false;
       }
     }
 
     if (Number(tick.spreadBps) > MAX_ALLOWED_SPREAD_BPS) {
+      this.noteDecision(tf, barTime, 'SKIPPED', 'SPREAD_TOO_WIDE', `${tick.spreadBps} bps`);
       this.pushLog(
         'TURTLE_H4',
         'WARN',
         `ส่วนต่างราคาซื้อ-ขาย (Spread) กว้างผิดปกติ (${tick.spreadBps} bps) — ข้ามสัญญาณ ${signal}`,
-        `Skipped ${signal}: abnormal BTC spread ${tick.spreadBps} bps`,
+        `Skipped ${signal}: abnormal BTC spread ${tick.spreadBps} bps [SPREAD_TOO_WIDE]`,
       );
       return false;
     }
@@ -396,7 +452,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const claimKey = `${TURTLE_BAR_KEY_PREFIX}${tf}:bar:${barTime}`;
     const claimed = await this.redis.acquireOnceKey(claimKey, 12 * 3600);
     if (!claimed) {
-      return typeof this.redis.isReady === 'function' ? this.redis.isReady() : true;
+      const ready = typeof this.redis.isReady === 'function' ? this.redis.isReady() : true;
+      if (ready) {
+        this.noteDecision(tf, barTime, 'SKIPPED', 'CLAIM_NOT_ACQUIRED');
+      } else {
+        // reviews#64: was a silent skip; now visible in the log, the ledger and the missed-signal alert.
+        this.noteDecision(tf, barTime, 'SKIPPED', 'REDIS_DOWN');
+        this.pushLog(
+          'TURTLE_H4',
+          'WARN',
+          `พบสัญญาณ ${signal} แต่ Redis ไม่พร้อม (ล็อกแท่งไม่สำเร็จ) — ข้ามรอบนี้ รอลองใหม่`,
+          `Skipped ${signal} [REDIS_DOWN]: once-key claim failed closed while Redis is not ready`,
+        );
+      }
+      return ready;
     }
 
     const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
@@ -406,6 +475,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const tfTag = tf === '1h' ? '1H Fast' : '4H Steady';
 
     let opened: Awaited<ReturnType<TradingService['openBotPosition']>>;
+    const attemptStartedAtMs = Date.now();
     try {
       opened = await this.trading.openBotPosition({
         rule: 'TURTLE_H4',
@@ -429,16 +499,29 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       if (!(err instanceof ConflictException)) {
         await this.redis.releaseKey(claimKey);
       }
+      this.noteDecision(tf, barTime, 'SKIPPED', 'ENTRY_ERROR', err instanceof Error ? err.message : String(err));
       this.pushLog(
         'TURTLE_H4',
         'WARN',
         `เปิดไม้ ${signal} ไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`,
-        `Failed to open ${signal}: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to open ${signal} [ENTRY_ERROR]: ${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
     }
 
+    if (!opened) {
+      // reviews#64: null = no position (IOC/FOK expired, venue filter skip, guard): classify from the order rows.
+      let cls: { reason: DecisionReason; detail: string } = { reason: 'UNKNOWN', detail: 'openBotPosition returned null' };
+      try {
+        if (this.decisions) cls = await this.decisions.classifyNullEntry(attemptStartedAtMs);
+      } catch {
+        // keep UNKNOWN: classification is best-effort and must never affect the entry path
+      }
+      this.noteDecision(tf, barTime, 'SKIPPED', cls.reason, cls.detail);
+    }
+
     if (opened) {
+      this.noteDecision(tf, barTime, 'ENTERED', 'ENTERED', null, (opened as { id?: string }).id ?? null);
       this.pushLog(
         'TURTLE_H4',
         'SIGNAL',
@@ -447,6 +530,228 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return true;
+  }
+
+  /**
+   * reviews#57: freshness of the bars just evaluated. Publishes to /health, and on a stale episode
+   * start logs one WARN, alerts once, sends the dead-man /fail once (reviews#59) and writes one
+   * STALE_DATA ledger placeholder per expected-but-missing bar (reviews#64).
+   */
+  private trackFreshness(account: BotAccount, tf: '1h' | '4h', tfBars: ReadonlyArray<{ time: number }>, d1Bars: ReadonlyArray<{ time: number }>): FreshnessReport {
+    const ivSec = this.intervalSec(tf);
+    const nowMs = Date.now();
+    this.lastEvalAtMs = nowMs;
+    this.lastMacroGuardEnabled = account.macroGuardEnabled;
+    this.lastTfClosedBarTime = lastClosedBarOpenSec(tfBars, ivSec, nowMs);
+    this.lastD1ClosedBarTime = lastClosedBarOpenSec(d1Bars, 86_400, nowMs);
+    const input = {
+      timeframe: tf,
+      tfClosedBarOpenSec: this.lastTfClosedBarTime,
+      d1ClosedBarOpenSec: this.lastD1ClosedBarTime,
+      lastEvalAtMs: nowMs,
+    };
+    this.freshness?.publish(input);
+    const report = assessFreshness({ ...input, startedAtMs: this.startedAtMs }, nowMs);
+    this.freshnessReport = report;
+    const detailTh = barFreshnessTh(report, this.tfLabelTh(tf), this.lastTfClosedBarTime, ivSec);
+
+    if (report.stale) {
+      if (this.staleSinceMs === null) {
+        this.staleSinceMs = nowMs;
+        this.pushLog(
+          'SYSTEM',
+          'WARN',
+          `ข้อมูลตลาดค้าง — บอทไม่ได้ประเมินแท่งใหม่ (${detailTh})`,
+          `Market data stale (${report.reasons.join(', ')}): no fresh closed bar evaluated`,
+        );
+        this.sendSystemAlert(account, {
+          title: '⚠️ ข้อมูลตลาดค้าง — บอทไม่ได้ประเมินแท่งใหม่',
+          description: detailTh,
+          color: 'bad',
+        });
+        this.pingDeadman('fail');
+      }
+      if (report.reasons.includes('TF_BAR_STALE') || report.reasons.includes('NO_BARS')) {
+        const nowSec = Math.floor(nowMs / 1000);
+        const expectedBar = Math.floor(nowSec / ivSec) * ivSec - ivSec;
+        if (expectedBar !== this.lastStalePlaceholderBar) {
+          this.lastStalePlaceholderBar = expectedBar;
+          this.recordDecision({
+            ...this.decisionBase(tf, expectedBar),
+            signal: null,
+            closePrice: null,
+            donchianHigh20: null,
+            donchianLow20: null,
+            atr14: null,
+            outcome: 'SKIPPED',
+            reason: 'STALE_DATA',
+            detail: `${report.reasons.join(',')}; last evaluated bar ${report.tfBar.barOpenTime ?? 'none'}`,
+            positionId: null,
+            attempts: 1,
+          });
+        }
+      }
+    } else if (this.staleSinceMs !== null && report.status === 'fresh') {
+      const staleMin = Math.round((nowMs - this.staleSinceMs) / 60_000);
+      this.staleSinceMs = null;
+      this.pushLog('SYSTEM', 'INFO', `ข้อมูลตลาดกลับมาปกติ (${detailTh})`, `Market data fresh again after ${staleMin} min`);
+      this.sendSystemAlert(account, {
+        title: '✅ ข้อมูลตลาดกลับมาปกติ',
+        description: `ค้างนาน ${staleMin} นาที · ${detailTh}`,
+        color: 'good',
+      });
+    }
+    return report;
+  }
+
+  /** reviews#57: the 21:00 summary carries the bot's real state, so stale bars cannot look normal. */
+  private summaryStatus(account: BotAccount, tf: '1h' | '4h', report: FreshnessReport) {
+    const state = account.circuitBreakerTripped
+      ? 'หยุด (Circuit Breaker)'
+      : report.stale
+        ? '⚠️ ข้อมูลค้าง (ไม่ได้ประเมินแท่งใหม่)'
+        : !account.botEnabled || !account.turtleEnabled
+          ? 'พักชั่วคราว'
+          : 'เฝ้าตลาด';
+    return {
+      stale: report.stale,
+      fields: [
+        { name: 'ข้อมูลแท่ง', value: barFreshnessTh(report, this.tfLabelTh(tf), this.lastTfClosedBarTime, this.intervalSec(tf)) },
+        { name: 'โหมด', value: `${this.decisions?.venue() ?? '—'} · ${tf}` },
+        { name: 'บอท', value: state },
+        { name: 'เทรนด์ D1', value: this.d1Macro.regime },
+      ],
+    };
+  }
+
+  private freshnessNow(tf: '1h' | '4h'): FreshnessReport {
+    return assessFreshness({
+      timeframe: tf,
+      tfClosedBarOpenSec: this.lastTfClosedBarTime,
+      d1ClosedBarOpenSec: this.lastD1ClosedBarTime,
+      lastEvalAtMs: this.lastEvalAtMs,
+      startedAtMs: this.startedAtMs,
+    });
+  }
+
+  private decisionBase(tf: '1h' | '4h', barTime: number) {
+    return {
+      timeframe: tf,
+      barTimeSec: barTime,
+      macroRegime: this.d1Macro.regime,
+      macroGuardEnabled: this.lastMacroGuardEnabled,
+      signal: this.snapshot.signal,
+      closePrice: this.snapshot.closedBarClose,
+      donchianHigh20: this.snapshot.donchianHigh20,
+      donchianLow20: this.snapshot.donchianLow20,
+      atr14: this.snapshot.atr14,
+      ivSec: this.intervalSec(tf),
+    };
+  }
+
+  /**
+   * reviews#57: a decision taken on a regime from stale D1 bars is marked in the ledger. It is recorded,
+   * not gated: blocking entries on stale D1 would change the frozen strategy (owner follow-up).
+   */
+  private withD1Note(detail: string | null): string | null {
+    if (!this.freshnessReport?.reasons.includes('D1_BAR_STALE')) return detail;
+    return detail ? `${detail}; D1_BAR_STALE` : 'D1_BAR_STALE';
+  }
+
+  /** reviews#64: remember why this bar did / did not enter; retries of the same bar bump `attempts`. */
+  private noteDecision(
+    tf: '1h' | '4h',
+    barTime: number,
+    outcome: DecisionOutcome,
+    reason: DecisionReason,
+    detail: string | null = null,
+    positionId: string | null = null,
+  ): void {
+    const prev = this.pendingDecision;
+    const sameBar = prev !== null && prev.timeframe === tf && prev.barTimeSec === barTime;
+    if (prev && !sameBar) this.recordDecision(prev); // an earlier bar never reached its watermark
+    this.pendingDecision = {
+      ...this.decisionBase(tf, barTime),
+      outcome,
+      reason,
+      detail: this.withD1Note(detail),
+      positionId,
+      attempts: sameBar && prev ? prev.attempts + 1 : 1,
+    };
+  }
+
+  /**
+   * Called when the watermark advances past `barTime`: writes the ledger row, alerts a signal that was
+   * seen but not taken (reviews#64) and pings the dead-man only for fresh data (reviews#59).
+   */
+  private finalizeDecision(account: BotAccount, tf: '1h' | '4h', barTime: number, bootSync: boolean): void {
+    const prev = this.pendingDecision;
+    this.pendingDecision = null;
+    let d: PendingDecision;
+    if (prev && prev.timeframe === tf && prev.barTimeSec === barTime) {
+      d = prev;
+    } else {
+      if (prev) this.recordDecision(prev);
+      const signal = this.snapshot.signal;
+      d = {
+        ...this.decisionBase(tf, barTime),
+        outcome: signal ? 'SKIPPED' : 'NO_SIGNAL',
+        reason: signal
+          ? bootSync
+            ? 'BOOT_SYNC_NO_CHASE'
+            : 'UNKNOWN'
+          : noSignalReason(this.snapshot, account.costModel !== 'BINANCE_SPOT'),
+        detail: this.withD1Note(null),
+        positionId: null,
+        attempts: 1,
+      };
+    }
+    this.recordDecision(d);
+
+    if (d.signal && d.outcome === 'SKIPPED' && !QUIET_SKIP_REASONS.has(d.reason)) {
+      this.sendSystemAlert(account, {
+        title: `⚠️ พบสัญญาณ ${d.signal} แต่ไม่ได้เปิดไม้`,
+        description: `แท่ง ${this.tfLabelTh(tf)} ปิด ${fmtBkkDateTime(barTime + d.ivSec)} น. · เหตุผล ${d.reason}${d.detail ? ` (${d.detail})` : ''} · ลองแล้ว ${d.attempts} ครั้ง`,
+        color: 'bad',
+      });
+    }
+    if (this.freshnessReport?.status === 'fresh') this.pingDeadman('success');
+  }
+
+  /** Fire-and-forget: a ledger failure must never block or fail the evaluation (reviews#64). */
+  private recordDecision(d: PendingDecision): void {
+    if (!this.decisions) return;
+    const { ivSec, ...rest } = d;
+    const input: DecisionInput = {
+      ...rest,
+      decisionDelaySec: Math.max(0, Math.floor(Date.now() / 1000) - (d.barTimeSec + ivSec)),
+    };
+    try {
+      void this.decisions.record(input).catch((err: unknown) =>
+        this.logger.warn(`Decision ledger write failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    } catch (err) {
+      this.logger.warn(`Decision ledger write failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private sendSystemAlert(account: BotAccount, a: Pick<WebhookAlertPayload, 'title' | 'description' | 'color'>): void {
+    if (typeof this.trading.dispatchAlert !== 'function') return;
+    try {
+      void this.trading
+        .dispatchAlert(account, { event: 'SYSTEM_WARNING', ...a })
+        .catch((err: unknown) =>
+          this.logger.warn(`System alert failed: ${err instanceof Error ? err.message : String(err)}`),
+        );
+    } catch (err) {
+      this.logger.warn(`System alert failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** reviews#59: never awaited, so a hanging ping cannot delay the tick. */
+  private pingDeadman(kind: 'success' | 'fail'): void {
+    if (!this.deadman) return;
+    void this.deadman.ping(kind).catch(() => false);
   }
 
   async simulateSignal(dto: SimulateSignalDto) {
@@ -542,6 +847,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       ? new Date((this.snapshot.closedBarTime + ivSec * 2) * 1000).toISOString()
       : null;
 
+    // reviews#57: "WATCHING" must mean fresh bars are being evaluated. Before the first evaluation with
+    // the stream disabled there is nothing to judge, so it is not reported stale.
+    const streamEnabled = this.config.get<string>('MARKET_STREAM_ENABLED', 'true') !== 'false';
+    const fr = this.freshnessNow(tf);
+    const dataStale = fr.stale && (streamEnabled || this.lastEvalAtMs !== null);
     const curPrice = tick ? Number(tick.price) : this.snapshot.closedBarClose;
     const hi20 = this.snapshot.donchianHigh20;
     const lo20 = this.snapshot.donchianLow20;
@@ -573,8 +883,11 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       skippedStaleSignal: this.skippedStaleSignalOnBoot,
       staleSignal: this.snapshot.signal,
     });
-    const turtleState = copy.state;
-    const plainStatusTh = copy.plainStatusTh;
+    // reviews#57: stale bars override every state except the circuit breaker (WATCHING must mean fresh).
+    const turtleState: BotUiState = dataStale && copy.state !== 'CIRCUIT_BREAKER' ? 'STALE_DATA' : copy.state;
+    const plainStatusTh = turtleState === 'STALE_DATA'
+      ? `⚠️ ข้อมูลแท่งค้าง — ${barFreshnessTh(fr, tfTh, this.lastTfClosedBarTime, ivSec)}${fr.reasons.includes('TF_BAR_STALE') || fr.reasons.includes('NO_BARS') ? ' · บอทไม่ได้ประเมินแท่งใหม่' : ''}${fr.reasons.includes('D1_BAR_STALE') ? ' · เทรนด์ D1 คำนวณจากแท่งวันที่ค้าง' : ''} — ดู /api/health และ log`
+      : copy.plainStatusTh;
 
     const distToLongPct =
       curPrice && hi20 ? Number((((hi20 - curPrice) / curPrice) * 100).toFixed(2)) : null;
@@ -595,6 +908,17 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       hasBook: tick?.hasBook ?? false,
       spreadBps: tick?.spreadBps ?? null,
       plainStatusTh,
+      freshness: {
+        status: dataStale ? fr.status : fr.stale ? 'disabled' : fr.status,
+        stale: dataStale,
+        reasons: dataStale ? fr.reasons : [],
+        lastClosedBarOpenAt: fr.tfBar.barOpenTime,
+        lastClosedBarAgeSec: fr.tfBar.closedAgeSec,
+        maxAgeSec: fr.tfBar.maxAgeSec,
+        d1LastClosedBarOpenAt: fr.d1Bar.barOpenTime,
+        d1LastClosedBarAgeSec: fr.d1Bar.closedAgeSec,
+        lastEvalAgeSec: fr.lastEvalAgeSec,
+      },
       macro: this.d1Macro,
       turtle: {
         state: turtleState,

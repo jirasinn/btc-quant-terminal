@@ -41,7 +41,8 @@ if (entries.length === 0) {
 }
 
 const work = mkdtempSync(join(tmpdir(), 'btc-mutants-'));
-for (const item of ['src', 'jest.config.js', 'tsconfig.json', 'package.json']) {
+// public/: the dashboard specs read index.html / terminal.js, and reviews#81 mutants edit them
+for (const item of ['src', 'public', 'jest.config.js', 'tsconfig.json', 'package.json']) {
   cpSync(join(ROOT, item), join(work, item), { recursive: true });
 }
 symlinkSync(join(ROOT, 'node_modules'), join(work, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');

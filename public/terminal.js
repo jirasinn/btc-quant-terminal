@@ -17,6 +17,7 @@
   let don10LoSeries = null;
   let replayChart = null;
   let socket = null;
+  let lastTickAt = 0;
   let lastBotStatus = null;
   let ema50PriceLine = null;
   let lastLiveClosedTrades = null;
@@ -24,8 +25,20 @@
   const $ = (id) => document.getElementById(id);
   const BKK_TZ = 'Asia/Bangkok';
 
+  // reviews#81: the key lives only for this tab (sessionStorage), never long-lived in localStorage.
+  // One-time move for browsers that stored it under the old scheme, then the old copy is deleted.
+  try {
+    const legacyKey = localStorage.getItem(API_KEY_STORAGE);
+    if (legacyKey !== null) {
+      if (!sessionStorage.getItem(API_KEY_STORAGE)) sessionStorage.setItem(API_KEY_STORAGE, legacyKey);
+      localStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch (err) {
+    console.warn('API key migration skipped: browser storage unavailable', err);
+  }
+
   function getApiKey() {
-    return localStorage.getItem(API_KEY_STORAGE) || '';
+    return sessionStorage.getItem(API_KEY_STORAGE) || '';
   }
 
   // ---------- Venue label (single source: server account.venueLabelTh from execution mode) ----------
@@ -271,6 +284,10 @@
     }
   }
   window.__goPage = goPage;
+  // reviews#81: no inline onclick (CSP script-src 'self'); buttons declare data-go-page instead
+  document.querySelectorAll('[data-go-page]').forEach((btn) => {
+    btn.addEventListener('click', () => goPage(btn.dataset.goPage));
+  });
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => goPage(btn.dataset.page));
   });
@@ -393,6 +410,7 @@
     ch.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
     ch.className = `pill mono ${pct >= 0 ? 'pill-good' : 'pill-bad'}`;
 
+    lastTickAt = Date.now();
     const ws = $('wsBadge');
     ws.textContent = t.hasBook ? '● LIVE' : 'SYNC';
     ws.className = `status-pill ${t.hasBook ? 'live' : ''}`;
@@ -638,7 +656,7 @@
     $('plainStatusText').textContent = s.plainStatusTh || 'กำลังเชื่อมต่อ...';
     const banner = $('statusBanner');
     banner.className = 'card hero-card ' + (
-      s.turtle.state === 'CIRCUIT_BREAKER' ? 'danger'
+      s.turtle.state === 'CIRCUIT_BREAKER' || s.turtle.state === 'STALE_DATA' ? 'danger'
         : s.turtle.state === 'PAUSED' || s.turtle.state === 'WAITING_D1_DATA' || idle ? 'paused'
         : s.turtle.state === 'IN_POSITION' ? 'inpos'
         : 'watching'
@@ -659,6 +677,7 @@
       IN_POSITION: ['กำลังถือไม้', 'pill-blue'],
       PAUSED: ['พักชั่วคราว', 'pill-amber'],
       CIRCUIT_BREAKER: ['หยุดฉุกเฉิน', 'pill-bad'],
+      STALE_DATA: ['⚠️ ข้อมูลค้าง', 'pill-bad'], // reviews#57
     };
     const [stTh, stCls] = stMap[s.turtle.state] || [s.turtle.state, ''];
     const stEl = $('turtleStatePill');
@@ -1321,7 +1340,7 @@
     if (e.key === 'Escape') closeApiKeyModal();
   });
   $('saveApiKeyBtn').addEventListener('click', async () => {
-    localStorage.setItem(API_KEY_STORAGE, $('apiKeyInput').value.trim());
+    sessionStorage.setItem(API_KEY_STORAGE, $('apiKeyInput').value.trim());
     closeApiKeyModal();
     connectSocket();
     await refreshAll();
@@ -1334,8 +1353,27 @@
     socket.on('btc:tick', (t) => renderTick(t));
     socket.on('position:closed', () => void refreshAll());
     socket.on('bot:activity', () => void loadBotStatus());
+    // reviews#40: a wrong/missing key is now rejected in the handshake -> connect_error (not a later event)
+    socket.on('connect_error', (err) => {
+      markFeedDown('⚠️ หลุดการเชื่อมต่อ');
+      if (err && err.message === 'Invalid or missing API key') { if ($('apiKeyModal').hidden) openApiKeyModal(); }
+    });
+    socket.on('disconnect', () => markFeedDown('⚠️ หลุดการเชื่อมต่อ'));
     socket.on('auth:error', () => { if ($('apiKeyModal').hidden) openApiKeyModal(); });
   }
+
+  // reviews#57: the LIVE badge must not stay green when the feed is gone or frozen
+  function markFeedDown(label) {
+    const ws = $('wsBadge');
+    ws.textContent = label;
+    ws.className = 'status-pill';
+  }
+  setInterval(() => {
+    if (lastTickAt && Date.now() - lastTickAt > 20_000) {
+      const at = new Date(lastTickAt).toLocaleTimeString('th-TH', { hour12: false });
+      markFeedDown(`⚠️ ราคาค้าง (อัปเดตล่าสุด ${at})`);
+    }
+  }, 5_000);
 
   async function refreshAll() {
     const [overview] = await Promise.all([

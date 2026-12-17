@@ -163,6 +163,20 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod ps -a
 docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail 100 btc-terminal
 ```
 
+### 3.1 health บอกความสดของข้อมูลแท่ง (reviews#57)
+`/api/health` มีช่อง `bars` บอกอายุแท่ง 4 ชม. / D1 ล่าสุดที่บอทประเมินจริง
+- `ok` = แท่งสด · `warming` = เพิ่งเปิด ยังไม่ได้ประเมินแท่งแรก (ไม่เกิน 15 นาที) · ทั้งสองแบบตอบ 200
+- `stale` = แท่งค้าง (ปิดนานเกินรอบแท่ง + 15 นาที) หรือบอทไม่ได้ประเมินเกิน 10 นาที → ตอบ **503** container จะขึ้น `unhealthy`
+- ถ้า btc-terminal `unhealthy` เพราะ `stale` ตอน `up -d` ตัว `line-bot` จะยังไม่ start (รอ healthy) ให้ดู `bars.reasons` และ log ก่อน
+
+### 3.2 Dead-man switch (ไม่บังคับ แต่แนะนำ · reviews#59)
+บอทที่ค้างเงียบ ๆ ไม่มีใครเตือน จึงให้บริการนอกเครื่องคอยจับเวลาแทน
+1. สมัคร healthchecks.io (ฟรี) → สร้าง check แบบ Simple: **Period 4 ชม. · Grace 1 ชม.** ตั้งช่องทางแจ้งเตือน (อีเมล/LINE/Telegram)
+2. ก๊อป ping URL ใส่ `.env.prod`: `DEADMAN_PING_URL=https://hc-ping.com/<uuid>` แล้ว `up -d` ใหม่
+3. บอท ping (GET เปล่า ไม่มีข้อมูลบัญชี) **เฉพาะตอนประเมินแท่งใหม่ที่สดจริง** และส่ง `<url>/fail` ทันทีเมื่อข้อมูลแท่งค้าง
+4. ping ไม่ถึงเกิน Period+Grace → healthchecks แจ้งเตือนเอง แม้ VPS ดับทั้งเครื่อง
+- URL นี้ถือเป็นความลับ (ใครมีก็ ping แทนได้) ห้าม commit
+
 ---
 
 ## ขั้นที่ 4: เชื่อม LINE webhook ผ่าน Tailscale Funnel
@@ -186,7 +200,8 @@ URL ของ Funnel ผูกกับชื่อเครื่อง จึ�
 
 1. เปิดแอป Tailscale ให้เชื่อมต่อก่อน
 2. เข้า `http://<tailscale-ip>:3006` ครั้งแรกจะถาม API Key ให้ใส่ `BTC_API_KEY`
-   - ใช้เฉพาะเครื่องและเบราว์เซอร์ส่วนตัว เพราะเบราว์เซอร์จะจำ key ไว้
+   - หน้าเว็บจำ key ไว้**เฉพาะแท็บนั้น** (sessionStorage) ปิดแท็บหรือปิดเบราว์เซอร์แล้วต้องกรอกใหม่ เป็นเรื่องปกติ (reviews#81)
+   - key นี้สั่งเทรดได้ทุกอย่าง จึงยังควรใช้เฉพาะเครื่องและเบราว์เซอร์ส่วนตัว
 3. หน้า **ตั้งค่า** → กด **ทดสอบส่งการ์ดเข้า LINE**
 4. ตรวจโหมดที่การ์ด "เชื่อมต่อกระดานจริง / Binance Testnet" ต้องเป็น `BINANCE_TESTNET`
 
@@ -345,7 +360,7 @@ curl -s http://<tailscale-ip>:3006/api/health
 ```
 - `db-init` ต้องเป็น `Exited (0)` (migration ผ่าน)
 - image ต้องเป็น `...:sha-<SHA ใหม่>`
-- health ต้อง `"status":"ok"` และ `uptimeSec` ต้อง**เริ่มนับใหม่** (ค่าน้อย)
+- health ต้อง `"status":"ok"` และ `uptimeSec` ต้อง**เริ่มนับใหม่** (ค่าน้อย) · ถ้าเพิ่งเปิดอาจเห็น `warming` ไม่เกิน 15 นาที รอแล้วเช็กใหม่ ต้องได้ `ok` และ `bars.status` = `fresh`
 - กด Reconcile อีกรอบ ต้องผ่าน
 - โหมดในการ์ด execution ต้องเป็นโหมดเดิม (`BINANCE_TESTNET`)
 

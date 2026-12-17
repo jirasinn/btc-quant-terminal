@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import {
   OnGatewayConnection,
+  OnGatewayInit,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
@@ -12,6 +13,16 @@ import { BTC_TICK_EVENT, BtcTick, MarketService } from './market.service';
 
 export const POSITION_CLOSED_EVENT = 'position.closed';
 
+export const SOCKET_AUTH_ERROR = 'Invalid or missing API key';
+
+/** Caller key from the Socket.IO handshake: `auth.apiKey`, else `X-API-Key` / `Authorization: Bearer`. */
+export function socketProvidedKey(socket: Pick<Socket, 'handshake'>): string {
+  const authKey: unknown = socket.handshake.auth?.apiKey;
+  return typeof authKey === 'string' && authKey.trim()
+    ? authKey.trim()
+    : extractProvidedKey(socket.handshake.headers as Record<string, string | string[] | undefined>);
+}
+
 @WebSocketGateway({
   cors: {
     origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -20,7 +31,7 @@ export const POSITION_CLOSED_EVENT = 'position.closed';
     credentials: true,
   },
 })
-export class MarketGateway implements OnGatewayConnection {
+export class MarketGateway implements OnGatewayInit, OnGatewayConnection {
   private readonly logger = new Logger(MarketGateway.name);
 
   @WebSocketServer()
@@ -28,15 +39,25 @@ export class MarketGateway implements OnGatewayConnection {
 
   constructor(private readonly market: MarketService) {}
 
+  /**
+   * reviews#40 (security-ops-12): the API key is checked in the handshake middleware, so an
+   * unauthenticated socket gets CONNECT_ERROR and never joins the namespace (it never receives
+   * a broadcast, and handleConnection never runs for it).
+   */
+  afterInit(server: Server): void {
+    server.use((socket, next) => {
+      if (isAuthorized(socketProvidedKey(socket))) {
+        next();
+        return;
+      }
+      this.logger.warn(`Rejected Socket.IO handshake ${socket.id}: missing or invalid API key`);
+      next(new Error(SOCKET_AUTH_ERROR));
+    });
+  }
+
   handleConnection(client: Socket): void {
-    const authKey = client.handshake.auth?.apiKey;
-    const provided =
-      typeof authKey === 'string' && authKey.trim()
-        ? authKey.trim()
-        : extractProvidedKey(client.handshake.headers as Record<string, string | string[] | undefined>);
-    if (!isAuthorized(provided)) {
-      this.logger.warn(`Rejected Socket.IO client ${client.id}: missing or invalid API key`);
-      client.emit('auth:error', 'Invalid or missing API key');
+    // Fallback only: the handshake middleware above already rejected unauthenticated sockets.
+    if (!isAuthorized(socketProvidedKey(client))) {
       client.disconnect(true);
       return;
     }
