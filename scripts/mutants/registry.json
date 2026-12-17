@@ -40,7 +40,7 @@
     "finding": "reviews#35",
     "description": "status sync after cancel recheck dropped: a cancelled/expired SL row stays NEW in exchange_orders",
     "file": "src/trading/trading.service.ts",
-    "find": "              data: { status: this.mapExchangeOrderStatus(recheck.order.status) },",
+    "find": "              data: {\n                status: this.mapExchangeOrderStatus(recheck.order.status),\n                executedQty: new Prisma.Decimal(nowEq.toFixed(8)),\n              },",
     "replace": "              data: {},",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -215,7 +215,7 @@
     "finding": "reviews#60/#61",
     "description": "exch: apply 1x cap always",
     "file": "src/trading/trading.service.ts",
-    "find": "if (preQty.mul(entry).mul(fx).gt(preBotFree)) {",
+    "find": "if (preQty.mul(worstCaseUnitThb).gt(preBotFree)) {",
     "replace": "if (preQty.gt(0)) {",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -346,8 +346,8 @@
     "finding": "reviews#60/#61",
     "description": "DD >= -> >",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gt(maxDd)",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gt(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%"
@@ -399,8 +399,8 @@
     "finding": "reviews#60/#61",
     "description": "DD clause removed (wallet<=0 only)",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd) && false",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || (ddPct.gte(maxDd) && false)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -413,8 +413,8 @@
     "finding": "reviews#60/#61",
     "description": "DD requires wallet<=0 AND dd",
     "file": "src/trading/trading.service.ts",
-    "find": "(botFinalFree.lte(0) || ddPct.gte(maxDd))",
-    "replace": "(botFinalFree.lte(0) && ddPct.gte(maxDd))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) && ddPct.gte(maxDd)",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
@@ -427,8 +427,8 @@
     "finding": "reviews#60/#61",
     "description": "DD ceiling hard-coded 15",
     "file": "src/trading/trading.service.ts",
-    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());",
-    "replace": "const maxDd = new Decimal(15);",
+    "find": "const maxDd = new Decimal(acc.maxDrawdownPct.toString());\n        const ddUpdate =",
+    "replace": "const maxDd = new Decimal(15);\n        const ddUpdate =",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "respects the configured ceiling (same loss with a 20% ceiling does not trip)",
@@ -441,8 +441,8 @@
     "finding": "reviews#60/#61",
     "description": "DD compares fraction vs pct",
     "file": "src/trading/trading.service.ts",
-    "find": "ddPct.gte(maxDd)",
-    "replace": "ddPct.gte(maxDd.div(100))",
+    "find": "botFinalFree.lte(0) || ddPct.gte(maxDd)",
+    "replace": "botFinalFree.lte(0) || ddPct.gte(maxDd.div(100))",
     "spec": "src/trading/risk-regression.spec.ts",
     "tests": [
       "does NOT trip below the ceiling (exit 89,700 -> equity ~฿867.5, DD ~13.3%) while wallet stays positive",
@@ -721,6 +721,211 @@
       "trips on drawdown alone (exit 89,600 -> equity ~฿833.5, DD ~16.7%) even though the wallet is still positive",
       "trips exactly AT the ceiling (>=): exit 89,600 -> DD 16.6532%",
       "measures drawdown on equity incl. remaining open margin AFTER the profit skim (peak ฿1,200, ฿200 still open)"
+    ]
+  },
+  {
+    "id": "M52c",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap drops the taker fee: a worst-case fill (limit price + USDT fee) spends more than ledger free cash",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = buyLimitPrice.mul(fx);",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52d",
+    "finding": "reviews#52",
+    "description": "pre-BUY cap measured at the entry price instead of the IOC limit",
+    "file": "src/trading/trading.service.ts",
+    "find": "        const worstCaseUnitThb = buyLimitPrice.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "replace": "        const worstCaseUnitThb = entry.mul(fx).mul(new Decimal(1).plus(SPOT_TAKER_FEE_RATE));",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "the pre-BUY cap sizes at the IOC limit plus a USDT fee"
+    ]
+  },
+  {
+    "id": "M52e",
+    "finding": "reviews#52",
+    "description": "myTrades accepted with partial coverage of executedQty: the BUY is booked gross and its SL can oversell",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (trades.length > 0 && tradedQty.eq(executed)) {",
+    "replace": "      if (trades.length > 0) {",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "myTrades covering only part of executedQty are not trusted"
+    ]
+  },
+  {
+    "id": "M62a",
+    "finding": "reviews#62",
+    "description": "MANUAL blocked while the bot is merely paused (paused treated like a CB / Kill Switch)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (rule !== 'MANUAL' && (!acc.botEnabled || !acc.turtleEnabled)) return false;",
+    "replace": "    if (!acc.botEnabled || !acc.turtleEnabled) return false;",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a merely PAUSED bot (CB clear) still lets a MANUAL exchange open through"
+    ]
+  },
+  {
+    "id": "M62b",
+    "finding": "reviews#62",
+    "description": "MANUAL risk capped at 3R instead of 1R",
+    "file": "src/trading/trading.service.ts",
+    "find": "  if (params.rule === 'MANUAL' && explicit.gt(oneR)) {\n    return { riskThb: oneR, cappedFromThb: explicit };",
+    "replace": "  if (params.rule === 'MANUAL' && explicit.gt(oneR.mul(3))) {\n    return { riskThb: oneR.mul(3), cappedFromThb: explicit };",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "a MANUAL request of 2R (no notional or cash cap binding) is cut to exactly 1R"
+    ]
+  },
+  {
+    "id": "M50a",
+    "finding": "reviews#50",
+    "description": "every exchange_orders row of a CLOSING position is re-queried on each pass (REJECTED restore rows add Binance weight per pass)",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (item.role === 'ENTRY_BUY' || item.settled) continue;",
+    "replace": "      if (item.role === 'ENTRY_BUY') continue;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 resolveClosingPosition does not re-query REJECTED rows"
+    ]
+  },
+  {
+    "id": "M50b",
+    "finding": "reviews#50",
+    "description": "insufficient-balance RESTORE_SL rejection is retried instead of parking the position",
+    "file": "src/trading/trading.service.ts",
+    "find": "    const definite = isInsufficientBalanceRejection(err);",
+    "replace": "    const definite = false;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 -2010 insufficient balance parks the position"
+    ]
+  },
+  {
+    "id": "M50c",
+    "finding": "reviews#50",
+    "description": "a backed-off CLOSING position retries RESTORE_SL on every pass (no due-time gate)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (Date.now() < st.nextAttemptAtMs) {",
+    "replace": "    if (Date.now() < 0) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 transient RESTORE_SL failures back off"
+    ]
+  },
+  {
+    "id": "M50d",
+    "finding": "reviews#50",
+    "description": "a failed RESTORE_SL reports needsRetry again: the pass is re-run every <=60 s and holds the gap instead of waiting for its due time",
+    "file": "src/trading/trading.service.ts",
+    "find": "        return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason };\n      }\n    }",
+    "replace": "        return { resolved: false, closed: false, needsRetry: true, tripBreaker: true, reason };\n      }\n    }",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 a failed restore schedules the next attempt at its due time"
+    ]
+  },
+  {
+    "id": "M50e",
+    "finding": "reviews#50",
+    "description": "an UNKNOWN EXIT_SELL that Binance does not show yet is treated as never executed: full-qty RESTORE_SL within seconds",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (unresolvedExitCid) {",
+    "replace": "    if (unresolvedExitCid && Date.now() < 0) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#50 closePosition: a SELL that ends still_unknown"
+    ]
+  },
+  {
+    "id": "M69a",
+    "finding": "reviews#69",
+    "description": "a remainder too small for an SL is written off even when it sells above min notional at the bid",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (sellQty.gte(f.minQty) && sellQty.mul(limit).gte(f.minNotionalUsd)) return { kind: 'sell', bid: restBid.toFixed(2) };",
+    "replace": "    if (sellQty.gte(f.minQty) && sellQty.mul(limit).gte(1e9)) return { kind: 'sell', bid: restBid.toFixed(2) };",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#69 closePosition: 0.00006 BTC at bid 85000",
+      "reviews#69 recovery: a CLOSING 0.00006 BTC remainder"
+    ]
+  },
+  {
+    "id": "M69b",
+    "finding": "reviews#69",
+    "description": "dust decision trusts a WS bid far from the REST book (a bad tick can turn a real position into a write-off)",
+    "file": "src/trading/trading.service.ts",
+    "find": "restBid.minus(ws).abs().div(restBid).mul(10_000).gt(DUST_PRICE_MAX_DEVIATION_BPS)",
+    "replace": "restBid.minus(ws).abs().div(restBid).mul(10_000).gt(1e9)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#69 a bid far from the REST book"
+    ]
+  },
+  {
+    "id": "M51a",
+    "finding": "reviews#51",
+    "description": "a passing LIVE pre-arm is cached forever (only failures re-run)",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "    if (ageMs >= (this.livePreArm.ok ? LIVE_PRE_ARM_OK_TTL_MS : LIVE_PRE_ARM_RETRY_MS)) {",
+    "replace": "    if (!this.livePreArm.ok && ageMs >= LIVE_PRE_ARM_RETRY_MS) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#51 a passing pre-arm is re-checked after its 10 min TTL"
+    ]
+  },
+  {
+    "id": "M01",
+    "finding": "reviews#51",
+    "description": "LIVE pre-arm withdrawal check fails open when apiRestrictions omits enableWithdrawals",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "        if (r.enableWithdrawals !== false) reasons.push(",
+    "replace": "        if (r.enableWithdrawals === true) reasons.push(",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses a LIVE BUY without sending it when apiRestrictions omits enableWithdrawals"
+    ]
+  },
+  {
+    "id": "M23",
+    "finding": "reviews#51",
+    "description": "LIVE BUY USD cap measured at the reference price instead of the LIMIT price sent",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "      const notional = new Decimal(req.quantityBtc).mul(limitPriceUsd ?? req.referenceBookPriceUsd);",
+    "replace": "      const notional = new Decimal(req.quantityBtc).mul(req.referenceBookPriceUsd);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#51 the USD cap is measured at the LIMIT price sent"
+    ]
+  },
+  {
+    "id": "M14",
+    "finding": "reviews#67",
+    "description": "failed ratchet re-protect places a RESTORE_SL beside the single still-live old SL",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (inspection.live.length > 0) {",
+    "replace": "    if (inspection.live.length > 1) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#67 a failed ratchet whose cancel throws keeps the old SL live"
+    ]
+  },
+  {
+    "id": "M52w",
+    "finding": "reviews#52",
+    "description": "dust write-off returns the dust's margin to BOT_FREE at cost instead of moving it to BTC_DUST",
+    "file": "src/trading/trading.service.ts",
+    "find": "      const dustThb = Decimal.min(margin, margin.mul(dust).div(heldQty)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);",
+    "replace": "      const dustThb = new Decimal(0);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "partial exit leaving 0.00005 BTC"
     ]
   },
   {

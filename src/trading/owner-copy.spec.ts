@@ -617,11 +617,16 @@ describe('TradingService owner-facing copy', () => {
     ];
     const prisma = {
       paperAccount: { findUnique: jest.fn(async () => makeAccount()) },
-      position: { findMany: jest.fn(async () => closed), count: fakeTable([...closed, ...closedRows()]).count },
+      position: {
+        findMany: jest.fn(async () => closed),
+        count: fakeTable([...closed, ...closedRows()]).count,
+        aggregate: jest.fn(async () => ({ _sum: { marginUsedThb: null } })),
+      },
       shadowTrade: { findMany: jest.fn(async () => []) },
       ledgerEntry: {
         findMany: jest.fn(async () => []),
         aggregate: jest.fn(async () => ({ _sum: { amountThb: null }, _count: { id: 0 } })),
+        groupBy: jest.fn(async () => []),
       },
     } as unknown as PrismaService;
     const svc = new TradingService(prisma, makeMarket(), new EventEmitter2(), makeExec('BINANCE_TESTNET'));

@@ -10,7 +10,7 @@ import { TradingService } from './trading.service';
  * analytics must report the real average commission in R (reviews#40 shadow-cost and stats nits).
  */
 function makeService(costModel: CostModel, prismaExtra: Record<string, unknown>) {
-  const account = { id: 'personal', costModel, createdAt: new Date('2026-12-04T00:00:00Z') };
+  const account = { id: 'personal', costModel, createdAt: new Date('2026-12-04T00:00:00Z'), botBalanceThb: '0', vaultBalanceThb: '0' };
   const prisma = {
     paperAccount: { findUnique: jest.fn(async () => account) },
     position: { findMany: jest.fn(async () => []) },
@@ -102,11 +102,16 @@ describe('getJournalAndAnalytics avgCostR', () => {
       { id: 'p1', rMultiple: '2.1', costUsd: '10', initialRiskUsd: '100', isSimulated: false },
     ];
     const svc = makeService('BINANCE_SPOT', {
-      position: { findMany: jest.fn(async () => closed), count: jest.fn(async () => closed.length) },
+      position: {
+        findMany: jest.fn(async () => closed),
+        count: jest.fn(async () => closed.length),
+        aggregate: jest.fn(async () => ({ _sum: { marginUsedThb: null } })),
+      },
       shadowTrade: { findMany: jest.fn(async () => []) },
       ledgerEntry: {
         findMany: jest.fn(async () => []),
         aggregate: jest.fn(async () => ({ _sum: { amountThb: null }, _count: { id: 0 } })),
+        groupBy: jest.fn(async () => []),
       },
     });
     const res = await svc.getJournalAndAnalytics('live');
