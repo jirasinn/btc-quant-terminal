@@ -1110,5 +1110,17 @@
     "tests": [
       "a failed close logs the stage and the real error"
     ]
+  },
+  {
+    "id": "M87i",
+    "finding": "reviews#87",
+    "description": "one failed close sends two CIRCUIT_BREAKER alerts (inline recovery and closePosition)",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (txRes && !params.skipAlert) {",
+    "replace": "    if (txRes) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "sends one CIRCUIT_BREAKER alert with both the cause and the restored SL"
+    ]
   }
 ]

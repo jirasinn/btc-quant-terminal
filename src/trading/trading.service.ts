@@ -2732,12 +2732,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (!fresh || fresh.status !== 'CLOSING') {
         return { resolved: true, reopened: false, note: `สถานะล่าสุด ${fresh?.status ?? 'ไม่พบ'}` };
       }
-      const res = await this.resolveClosingPosition(fresh, activeMode);
+      // closePosition alerts right after this with the cause and the note below: one failure, one alert (reviews#87)
+      const res = await this.resolveClosingPosition(fresh, activeMode, true);
       if (res.resolved) {
         return {
           resolved: true,
           reopened: !res.closed,
-          note: res.closed ? 'ปิดไม้จากยอดที่ fill จริงแล้ว' : 'มี SL บน Binance แล้ว (กลับเป็น OPEN)',
+          note: res.closed ? 'ปิดไม้จากยอดที่ fill จริงแล้ว' : `มี SL บน Binance แล้ว (กลับเป็น OPEN)${res.detail ? ` · ${res.detail}` : ''}`,
         };
       }
       return { resolved: false, reopened: false, note: `ยังไม่มี SL บน Binance (${res.reason ?? 'unknown'}) — ระบบจะลองใหม่อัตโนมัติ` };
@@ -2928,6 +2929,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     restoreStopPrice: string;
     restoreSlId: string;
     markBookedOrders?: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
+    /** The caller sends its own CIRCUIT_BREAKER alert carrying this outcome (reviews#87). */
+    skipAlert?: boolean;
   }) {
     const {
       pos,
@@ -3100,7 +3103,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       return updatedAcc;
     }, MONEY_TX_OPTIONS);
 
-    if (txRes) {
+    if (txRes && !params.skipAlert) {
       this.dispatchAlert(txRes, {
         event: 'CIRCUIT_BREAKER',
         title: slRestored ? '⚠️ ปิดไม้ไม่สำเร็จ — วาง SL คืนและล็อกบอทแล้ว' : '🚨 ปิดไม้ไม่สำเร็จ และวาง SL คืนไม่ได้!',
@@ -5834,10 +5837,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private async resolveClosingPosition(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
-  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
+    callerAlerts = false,
+  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string; detail?: string }> {
     const waiting = this.restoreRetryWait(pos.id);
     if (waiting) return { resolved: false, closed: false, needsRetry: false, tripBreaker: true, reason: waiting };
-    const res = await this.resolveClosingPositionOnce(pos, activeMode);
+    const res = await this.resolveClosingPositionOnce(pos, activeMode, callerAlerts);
     if (res.resolved) this.restoreRetry.delete(pos.id);
     return res;
   }
@@ -5845,7 +5849,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private async resolveClosingPositionOnce(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
-  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string }> {
+    callerAlerts = false,
+  ): Promise<{ resolved: boolean; closed: boolean; needsRetry: boolean; tripBreaker: boolean; reason?: string; detail?: string }> {
     const orders = await this.prisma.exchangeOrder.findMany({
       where: { positionId: pos.id },
       orderBy: { createdAt: 'asc' },
@@ -5971,6 +5976,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           restoreStopPrice: pos.stopLoss ? new Decimal(pos.stopLoss.toString()).toFixed(2) : pos.entryPrice.toString(),
           restoreSlId: liveSlClientId,
           markBookedOrders,
+          skipAlert: callerAlerts,
         });
       } else {
         await this.prisma.position.updateMany({
@@ -5978,7 +5984,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           data: { status: 'OPEN' },
         });
       }
-      return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
+      const detail = `ขายได้ ${unbookedQty.toFixed(5)} BTC เหลือ ${remainingQty.toFixed(5)} BTC · SL ${liveSlClientId}`;
+      return { resolved: true, closed: false, needsRetry: false, tripBreaker: false, detail };
     }
 
     if (hasLiveExit) {
@@ -6019,8 +6026,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           restoreStopPrice: restoreStop,
           restoreSlId: placed.clientOrderId,
           markBookedOrders,
+          skipAlert: callerAlerts,
         });
-        return { resolved: true, closed: false, needsRetry: false, tripBreaker: false };
+        const detail = `ขายได้ ${unbookedQty.toFixed(5)} BTC เหลือ ${remainingQty.toFixed(5)} BTC · SL ${placed.clientOrderId} @ $${restoreStop}`;
+        return { resolved: true, closed: false, needsRetry: false, tripBreaker: false, detail };
       } catch (restoreErr) {
         // Bounded: the next attempt waits on the backoff schedule (its own timer), or the position is parked
         const reason = await this.noteRestoreFailure(pos.id, pos.venue, restoreErr);

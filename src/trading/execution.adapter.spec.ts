@@ -7621,5 +7621,20 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       expect(lines).toContain(`closePosition(${posId}, MANUAL) failed at query_and_cancel_sl: SL order ${cid} ยังเปิดอยู่หลัง cancel`);
       trading.onModuleDestroy();
     });
+
+    it('a failed close whose SL is restored inline sends one CIRCUIT_BREAKER alert with both the cause and the restored SL', async () => {
+      const { posId, prisma, trading, breakerAlerts } = setup87([{ status: 'NEW' }, { status: 'NEW' }, { status: 'NEW' }, { status: 'NEW' }, { status: 'CANCELED' }]);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      const st = prisma.__getState();
+      const rsl = st.exchangeOrders.find((eo: any) => eo.role === 'RESTORE_SL');
+      expect(rsl?.status).toBe('NEW');
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+      const alerts = breakerAlerts();
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0].description).toContain('ยังเปิดอยู่หลัง cancel');
+      expect(alerts[0].description).toContain(`${rsl.clientOrderId} @ $95000.00`);
+      trading.onModuleDestroy();
+    });
   });
 });
