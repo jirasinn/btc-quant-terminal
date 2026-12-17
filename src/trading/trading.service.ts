@@ -374,6 +374,10 @@ export interface DailySummaryBotContext {
   state: BotUiState;
   plainStatusTh: string;
   d1RegimeLineTh: string;
+  /** reviews#57: bars the bot evaluated are stale: the card title and colour are flagged. */
+  stale?: boolean;
+  /** reviews#57: data freshness and execution mode lines appended to the card. */
+  fields?: Array<{ name: string; value: string }>;
 }
 
 /**
@@ -4716,10 +4720,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     const res = await this.dispatchAlert(account, {
       event: 'DAILY_SUMMARY',
-      title: `สรุปบอท BTC · ${bkkDate}`,
+      title: `${botCtx?.stale ? '⚠️ ข้อมูลตลาดค้าง · ' : ''}สรุปบอท BTC · ${bkkDate}`,
       description,
-      color: (botCtx?.state ?? fallbackState) === 'CIRCUIT_BREAKER' ? 'bad' : 'blue',
-      fields,
+      color: botCtx?.stale || (botCtx?.state ?? fallbackState) === 'CIRCUIT_BREAKER' ? 'bad' : 'blue',
+      fields: [...fields, ...(botCtx?.fields ?? [])],
     });
     return { ok: res.ok, error: res.error };
   }

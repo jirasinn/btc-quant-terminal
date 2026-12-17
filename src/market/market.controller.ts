@@ -15,6 +15,8 @@ export class MarketController {
   getOverview() {
     return {
       connected: this.market.isConnected(),
+      // Lets the dashboard age tick.updatedAt without trusting the browser clock (reviews#85).
+      serverTime: new Date().toISOString(),
       assets: ACTIVE_ASSETS,
       setupTags: SETUP_TAGS,
       tick: this.market.getLatest(),

@@ -102,6 +102,11 @@ function createHarness(
       keys.add(key);
       return true;
     }),
+    claimOnce: jest.fn(async (key: string) => {
+      if (keys.has(key)) return 'ALREADY_CLAIMED';
+      keys.add(key);
+      return 'ACQUIRED';
+    }),
     releaseKey: jest.fn(async (key: string) => {
       keys.delete(key);
     }),
@@ -133,6 +138,7 @@ function createHarness(
       await trading.reconcileExchangeState();
     }),
     sendDailySummary: jest.fn(async () => opts.sendSummaryResult ?? { ok: true }),
+    dispatchAlert: jest.fn(async () => ({ ok: true })),
   };
 
   const events = new EventEmitter2();

@@ -232,7 +232,9 @@ MAX_SLIPPAGE_BPS=35
 ## 7. สิ่งที่ต้องเช็ก
 
 **วันแรกหลัง arm** และทุกวันหลังจากนั้น
-- `/api/health` เป็น `ok`
+- `/api/health` เป็น `ok` และ `bars.status` = `fresh` (ถ้า `stale` = บอทไม่ได้ประเมินแท่งใหม่ ห้ามถือว่าบอท "เฝ้าตลาด" อยู่)
+- healthchecks.io (dead-man) เป็นสีเขียว ถ้าตั้ง `DEADMAN_PING_URL` ไว้
+- `GET /api/trading/bot/decisions?limit=10` (ใส่ `x-api-key`) ต้องมีแถวของแท่ง 4 ชม. ล่าสุดทุกแท่ง แต่ละแถวบอกเหตุผลว่าทำไมเข้า/ไม่เข้าไม้ (`REDIS_DOWN`, `IOC_EXPIRED`, `STALE_DATA`, ...)
 - reconcile ผ่านทุกรอบ
 - open orders บน Binance UI ตรงกับในแอป
 - ไม่มี Circuit Breaker

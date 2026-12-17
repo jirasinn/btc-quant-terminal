@@ -296,3 +296,30 @@ model ShadowTrade {
   @@index([accountId, closedAt(sort: Desc)])
   @@map("shadow_trades")
 }
+
+/// reviews#64: one row per evaluated closed strategy bar (entered, no signal, or skipped with the reason),
+/// so a missed signal leaves a trace that can be compared with the replay. Pruned in-process after 400 days.
+model BotDecision {
+  id                String         @id @default(cuid())
+  venue             ExecutionVenue
+  timeframe         String
+  barTime           DateTime       @map("bar_time")
+  evaluatedAt       DateTime       @default(now()) @map("evaluated_at")
+  macroRegime       String         @map("macro_regime")
+  macroGuardEnabled Boolean        @map("macro_guard_enabled")
+  signal            Side?
+  outcome           String
+  reason            String
+  detail            String?
+  closePrice        Decimal?       @map("close_price") @db.Decimal(18, 8)
+  donchianHigh20    Decimal?       @map("donchian_high20") @db.Decimal(18, 8)
+  donchianLow20     Decimal?       @map("donchian_low20") @db.Decimal(18, 8)
+  atr14             Decimal?       @map("atr14") @db.Decimal(18, 8)
+  attempts          Int            @default(1)
+  decisionDelaySec  Int?           @map("decision_delay_sec")
+  positionId        String?        @map("position_id")
+
+  @@unique([venue, timeframe, barTime])
+  @@index([barTime])
+  @@map("bot_decisions")
+}
