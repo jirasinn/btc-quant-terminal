@@ -59,6 +59,80 @@ export function stampVenueTitle(title: string, venue: VenueLabel): string {
   return clean.startsWith(venue.tag) ? clean : `${venue.tag} ${clean}`;
 }
 
+// ---------------------------------------------------------------------------
+// Vault / profit skim (reviews#72): the vault is a ledger bucket, never a separate account.
+// ---------------------------------------------------------------------------
+
+/** Runbook step that tells the owner how to move vault money off the exchange by hand. */
+export const VAULT_WITHDRAW_STEP_TH = 'LIVE-RUNBOOK หัวข้อ 9';
+
+export interface VaultCopy {
+  mode: VenueMode | 'UNKNOWN';
+  /** True when the vault is only a number in the app's ledger while the money sits on one Binance account. */
+  ledgerOnly: boolean;
+  /** Vault name in LINE fields and summaries. */
+  labelTh: string;
+  /** Pill on the dashboard vault card. */
+  badgeTh: string;
+  /** One-sentence explanation: vault card hint, tooltip, guide-page notes. */
+  noteTh: string;
+  /** Hint above the vault <-> bot transfer / deposit form. */
+  walletHintTh: string;
+  /** Label above the hero total (vault + bot). */
+  totalLabelTh: string;
+}
+
+const PAPER_VAULT_COPY: VaultCopy = {
+  mode: 'PAPER',
+  ledgerOnly: false,
+  labelTh: 'ตู้เซฟ',
+  badgeTh: 'บอทไม่ใช้',
+  noteTh: 'โหมด Paper: ตู้เซฟเป็นตัวเลขจำลอง ไม่มีเงินจริง',
+  walletHintTh: 'โหมด Paper: เงินทั้งหมดเป็นตัวเลขจำลอง',
+  totalLabelTh: 'เงินรวมพอร์ต (ตู้เซฟ + บอท)',
+};
+
+const LEDGER_VAULT_BASE = {
+  ledgerOnly: true,
+  labelTh: 'ตู้เซฟในสมุดบัญชี',
+  badgeTh: 'บัญชีภายใน',
+  walletHintTh: 'ตัวเลขในสมุดบัญชีบอทเท่านั้น — ไม่ได้ย้ายเงินจริงบน Binance',
+  totalLabelTh: 'เงินรวมในสมุดบัญชี (ตู้เซฟ + บอท)',
+} as const;
+
+const LIVE_VAULT_NOTE_TH =
+  'เป็นแค่ตัวเลขในสมุดบัญชีของแอป เงินจริงยังอยู่ในบัญชี Binance เดียวกับพอร์ตบอท ' +
+  `บอทไม่ถอนเงินให้ ถ้าจะเก็บให้ปลอดภัยต้องถอนออกเอง (${VAULT_WITHDRAW_STEP_TH})`;
+
+const VAULT_COPY: Record<VenueMode, VaultCopy> = {
+  PAPER: PAPER_VAULT_COPY,
+  BINANCE_TESTNET: {
+    mode: 'BINANCE_TESTNET',
+    ...LEDGER_VAULT_BASE,
+    noteTh:
+      'เป็นแค่ตัวเลขในสมุดบัญชีของแอป เงินทดสอบยังอยู่ในบัญชี Binance Testnet เดียวกับพอร์ตบอท ' +
+      `ตอน LIVE บอทไม่ถอนเงินให้ ต้องถอนออกเอง (${VAULT_WITHDRAW_STEP_TH})`,
+  },
+  BINANCE_LIVE: { mode: 'BINANCE_LIVE', ...LEDGER_VAULT_BASE, noteTh: LIVE_VAULT_NOTE_TH },
+};
+
+/** Unknown modes get the exchange wording: calling the vault "simulated" would understate the risk. */
+const UNKNOWN_VAULT_COPY: VaultCopy = { mode: 'UNKNOWN', ...LEDGER_VAULT_BASE, noteTh: LIVE_VAULT_NOTE_TH };
+
+export function getVaultCopy(mode: string | null | undefined): VaultCopy {
+  const venue = getVenueLabel(mode).mode;
+  return venue === 'UNKNOWN' ? UNKNOWN_VAULT_COPY : VAULT_COPY[venue];
+}
+
+/** LINE note for a profit skim on a closed trade; `mode` is the venue of the closed position. */
+export function skimAlertNoteTh(amountThb: string | number, mode: string | null | undefined): string {
+  const head = `ตัดกำไรเข้าตู้เซฟ ฿${fmtMoney(amountThb, 2)}`;
+  const venue = getVenueLabel(mode).mode;
+  if (venue === 'PAPER') return `${head} (จำลอง)`;
+  if (venue === 'BINANCE_TESTNET') return `${head} (ย้ายแค่ในสมุดบัญชี เงินทดสอบยังอยู่บน Binance Testnet · ตอน LIVE ต้องถอนออกเอง: ${VAULT_WITHDRAW_STEP_TH})`;
+  return `${head} (ย้ายแค่ในสมุดบัญชี เงินยังอยู่บน Binance · ถ้าจะเก็บจริงต้องถอนออกเอง: ${VAULT_WITHDRAW_STEP_TH})`;
+}
+
 const CLOSE_REASON_TH: Record<CloseReason, string> = {
   TRAILING_EXIT: 'ออกตามจุดเลื่อนกำไร',
   STOP_LOSS: 'ชนจุดตัดขาดทุน',

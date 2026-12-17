@@ -516,6 +516,130 @@ describe('ExecutionAdapter & WS Kline Close', () => {
     });
   });
 
+  it('reviews#72: the TESTNET close alert says a profit skim stays on Binance and is withdrawn by hand', async () => {
+    const mockAccount = {
+      id: 'personal',
+      vaultBalanceThb: new Decimal('1000'),
+      botBalanceThb: new Decimal('500'),
+      initialVaultThb: new Decimal('1000'),
+      initialBotThb: new Decimal('1000'),
+      botHighWaterMarkThb: new Decimal('1000'),
+      botPeakEquityThb: new Decimal('1000'),
+      skimTriggerPct: new Decimal('5'),
+      skimMode: 'HYBRID_50_50',
+      riskPerTradePct: new Decimal('1'),
+      maxDrawdownPct: new Decimal('15'),
+      costModel: 'BINANCE_SPOT',
+      botEnabled: true,
+      turtleEnabled: true,
+      macroGuardEnabled: true,
+      strategyTimeframe: '4h',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      notifyChannel: 'LINE_BRIDGE',
+      notifyOnClose: true,
+      notifyOnCircuitBreaker: false,
+    };
+    const mockPos = {
+      id: 'pos-skim-1',
+      accountId: 'personal',
+      symbol: 'BTCUSDT',
+      venue: 'BINANCE_TESTNET',
+      rule: 'TURTLE_H4',
+      isSimulated: false,
+      side: 'LONG',
+      status: 'OPEN',
+      entryPrice: new Decimal('90000.00'),
+      quantity: new Decimal('0.00150'),
+      marginUsedThb: new Decimal('4590.0000'),
+      initialRiskUsd: new Decimal('3.00'),
+      initialRiskThb: new Decimal('102.00'),
+      fxRateAtEntry: new Decimal('34.00'),
+      initialStopLoss: new Decimal('88000.00'),
+      stopLoss: new Decimal('88000.00'),
+      takeProfit: null,
+      trailLocked: false,
+    };
+    const ledgerRows: Array<{ type: string; wallet: string }> = [];
+    const exchangeOrder = {
+      findMany: jest.fn().mockResolvedValue([]),
+      create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'eo-mock', ...data })),
+      update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => data),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      upsert: jest.fn(async ({ create }: { create: Record<string, unknown> }) => create),
+    };
+    const txMock = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      position: {
+        // settlePositionInDb re-reads the row after the CLOSING claim.
+        findUnique: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSING' }),
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn().mockResolvedValue({ ...mockPos, status: 'CLOSED', exitPrice: new Decimal('91000.00'), closeReason: 'MANUAL' }),
+      },
+      paperAccount: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue(mockAccount),
+        update: jest.fn().mockResolvedValue(mockAccount),
+      },
+      ledgerEntry: {
+        createMany: jest.fn(async ({ data }: { data: Array<{ type: string; wallet: string }> }) => {
+          ledgerRows.push(...data);
+          return { count: data.length };
+        }),
+      },
+      exchangeOrder,
+    };
+    const prismaMock = {
+      position: {
+        findUnique: jest.fn().mockResolvedValue(mockPos),
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      positionStopEvent: { findMany: jest.fn().mockResolvedValue([]) },
+      exchangeOrder,
+      paperAccount: { findUnique: jest.fn().mockResolvedValue(mockAccount) },
+      $transaction: jest.fn(async (fn: (tx: typeof txMock) => Promise<unknown>) => fn(txMock)),
+    } as unknown as PrismaService;
+    const marketMock = {
+      getLatest: jest.fn().mockReturnValue({ symbol: 'BTCUSDT', bestBid: '91000.00', bestAsk: '91001.00', hasBook: true, usdThb: '34.00', updatedAt: new Date().toISOString() }),
+      getUsdThb: jest.fn().mockReturnValue('34.00'),
+    } as unknown as MarketService;
+    const executionMock = {
+      isExchangeMode: jest.fn().mockReturnValue(true),
+      getMode: jest.fn().mockReturnValue('BINANCE_TESTNET'),
+      queryOrderByClientId: jest.fn(async () => ({ kind: 'not_found' })),
+      getOpenOrders: jest.fn(async () => []),
+      cancelOrderByClientId: jest.fn(async () => ({ canceled: true })),
+      cancelOpenOrders: jest.fn(async () => ({ canceledCount: 0 })),
+      executeSpotOrder: jest.fn(async () => ({
+        mode: 'BINANCE_TESTNET',
+        exchangeOrderId: '778',
+        clientOrderId: 'cls_pos-skim-1_S',
+        status: 'FILLED',
+        executedQtyBtc: '0.00150',
+        avgFillPriceUsd: '91000.00',
+        commissionUsd: '0.1365',
+        signalPriceUsd: '91000.00',
+        slippageBps: '0.00',
+        latencyMs: 25,
+        rawFillsCount: 1,
+        executedAt: new Date().toISOString(),
+      })),
+    } as unknown as ExecutionAdapterService;
+
+    const trading = new TradingService(prismaMock, marketMock, new EventEmitter2(), executionMock);
+    const alertSpy = jest.spyOn(trading, 'dispatchAlert').mockResolvedValue({ ok: true });
+    await trading.closePosition('pos-skim-1', 'MANUAL');
+
+    // The skim really fired (ledger BOT_FREE -> VAULT only, no exchange call for it).
+    expect(ledgerRows.filter((r) => r.type === 'PROFIT_SKIM').map((r) => r.wallet)).toEqual(['BOT_FREE', 'VAULT']);
+    const closed = alertSpy.mock.calls.map((c) => c[1]).find((a) => a.event === 'POSITION_CLOSED');
+    expect(closed?.description).toContain('ตัดกำไรเข้าตู้เซฟ');
+    expect(closed?.description).toContain('ย้ายแค่ในสมุดบัญชี');
+    expect(closed?.description).toContain('Binance Testnet');
+    expect(closed?.description).toContain('LIVE-RUNBOOK หัวข้อ 9');
+    trading.onModuleDestroy();
+  });
+
   it('rejects cross-mode BINANCE_BASE_URL mismatches and non-JSON HTML error pages cleanly', async () => {
     const liveWithTestnet = new ExecutionAdapterService(
       makeConfig({

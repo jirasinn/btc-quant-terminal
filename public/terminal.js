@@ -36,11 +36,23 @@
       if ($(id)) $(id).textContent = label;
     });
     $('liveBanner').hidden = !a?.venueIsRealMoney;
-    if ($('walletVenueHint')) {
-      $('walletVenueHint').textContent = a?.venueMode === 'PAPER'
-        ? 'โหมด Paper: เงินทั้งหมดเป็นตัวเลขจำลอง'
-        : 'ตัวเลขในสมุดบัญชีบอทเท่านั้น — ไม่ได้ย้ายเงินจริงบน Binance';
+    applyVaultCopy(a?.vaultCopy);
+  }
+
+  // reviews#72: every vault / skim wording comes from the backend's vaultCopy for the active mode
+  // (owner-copy.util getVaultCopy). Without it, the static HTML keeps its exchange-mode fallback.
+  function applyVaultCopy(vc) {
+    if (!vc) return;
+    if ($('walletVenueHint')) $('walletVenueHint').textContent = vc.walletHintTh;
+    if ($('heroTotalLabel')) $('heroTotalLabel').textContent = vc.totalLabelTh;
+    if ($('vaultBadge')) {
+      $('vaultBadge').textContent = vc.badgeTh;
+      $('vaultBadge').className = `pill ${vc.ledgerOnly ? 'pill-amber' : 'pill-good'}`;
     }
+    if ($('vaultCard')) $('vaultCard').title = vc.noteTh;
+    document.querySelectorAll('[data-vault-note]').forEach((el) => {
+      el.textContent = vc.noteTh;
+    });
   }
 
   function escHtml(v) {
@@ -983,7 +995,7 @@
     const dirLabel = dir === 'VAULT_TO_BOT' ? 'ตู้เซฟ → พอร์ตบอท' : 'พอร์ตบอท → ตู้เซฟ';
     const ok = await confirmAction({
       title: 'ยืนยันการโอนเงินระหว่างกระเป๋า?',
-      desc: `ทิศทาง: ${dirLabel}\nจำนวนเงิน: ฿${fmtNum(amt, 2)}`,
+      desc: `ทิศทาง: ${dirLabel}\nจำนวนเงิน: ฿${fmtNum(amt, 2)}${accountState?.account?.vaultCopy ? `\n${accountState.account.vaultCopy.walletHintTh}` : ''}`,
       tone: 'info',
       confirmText: 'ยืนยันโอนเงิน',
     });

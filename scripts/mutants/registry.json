@@ -927,5 +927,41 @@
     "tests": [
       "partial exit leaving 0.00005 BTC"
     ]
+  },
+  {
+    "id": "M72a",
+    "finding": "reviews#72",
+    "description": "close alert reverts to the bare skim literal: LINE implies the profit left the exchange",
+    "file": "src/trading/trading.service.ts",
+    "find": "` · ${skimAlertNoteTh(result.skimmedThb.toFixed(2), result.closedPos.venue)}`",
+    "replace": "` · ตัดกำไรเข้าตู้เซฟ ฿${fmtMoney(result.skimmedThb.toFixed(2), 2)}`",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reviews#72: the TESTNET close alert"
+    ]
+  },
+  {
+    "id": "M72b",
+    "finding": "reviews#72",
+    "description": "account state ships the PAPER vault copy whatever the active mode",
+    "file": "src/trading/trading.service.ts",
+    "find": "        vaultCopy: getVaultCopy(activeVenue.mode),",
+    "replace": "        vaultCopy: getVaultCopy('PAPER'),",
+    "spec": "src/trading/owner-copy.spec.ts",
+    "tests": [
+      "reviews#72: account state carries the vault copy"
+    ]
+  },
+  {
+    "id": "M72c",
+    "finding": "reviews#72",
+    "description": "unknown mode falls back to the simulated (PAPER) vault wording",
+    "file": "src/trading/owner-copy.util.ts",
+    "find": "return venue === 'UNKNOWN' ? UNKNOWN_VAULT_COPY : VAULT_COPY[venue];",
+    "replace": "return venue === 'UNKNOWN' ? PAPER_VAULT_COPY : VAULT_COPY[venue];",
+    "spec": "src/trading/vault-copy.spec.ts",
+    "tests": [
+      "reviews#72: an unknown mode never gets the PAPER wording"
+    ]
   }
 ]
