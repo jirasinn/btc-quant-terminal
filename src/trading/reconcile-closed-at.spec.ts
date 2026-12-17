@@ -88,7 +88,15 @@ function makeHarness(opts: {
     position: {
       findUnique: jest.fn(async ({ where }: any) => positions.find((p) => p.id === where.id) ?? null),
       findMany: jest.fn(async () => positions.filter((p) => p.status === 'OPEN' || p.status === 'CLOSING')),
-      updateMany: jest.fn(async () => ({ count: 1 })),
+      updateMany: jest.fn(async (args?: any) => {
+        if (args?.where?.id && args?.data?.status) {
+          const pos = positions.find((p) => p.id === args.where.id);
+          if (!pos || (args.where.status && pos.status !== args.where.status)) return { count: 0 };
+          pos.status = args.data.status;
+          return { count: 1 };
+        }
+        return { count: 1 };
+      }),
     },
     positionStopEvent: {
       findMany: jest.fn(async ({ where }: any) => {
@@ -434,5 +442,96 @@ describe('reviews#84: closedAt reflects fill time during reconciliation', () => 
       'BINANCE_TESTNET',
     );
     expect(parsed.executedAt).toBe(new Date(T0).toISOString());
+  });
+
+  it('Exchange ratchetTrailingStops settles already-FILLED SL with updateTime (T0), not sync time', async () => {
+    jest.useFakeTimers().setSystemTime(T_SYNC);
+    const pos = makeOpenPosition({
+      id: 'pos-ex-ratchet-sl',
+      venue: 'BINANCE_TESTNET',
+      rule: 'TURTLE_H4',
+      entryPrice: new Decimal('90000.00'),
+      stopLoss: new Decimal('88000.00'),
+      trailLocked: false,
+    });
+    const ord: BinanceSpotOrderRaw = {
+      symbol: 'BTCUSDT',
+      orderId: 501,
+      clientOrderId: 'sl_pos-1_S',
+      updateTime: T0,
+      origQty: '0.00100',
+      executedQty: '0.00100',
+      cummulativeQuoteQty: '88.00',
+      status: 'FILLED',
+    };
+    const { svc, execution, positionUpdateCalls } = makeHarness({
+      mode: 'BINANCE_TESTNET',
+      positions: [pos],
+      queryOrderByClientId: jest.fn(async () => ({ kind: 'found', order: ord })),
+    });
+
+    try {
+      await svc.ratchetTrailingStops(95000, 90500);
+      expect((execution!.queryOrderByClientId as jest.Mock)).toHaveBeenCalled();
+      expect(positionUpdateCalls).toHaveLength(1);
+      expect(positionUpdateCalls[0].data.closedAt).toEqual(new Date(T0));
+      expect(positionUpdateCalls[0].data.closedAt.getTime()).not.toBe(T_SYNC);
+    } finally {
+      svc.onModuleDestroy();
+    }
+  });
+
+  it('Exchange closePosition settles already-FILLED SL via syncAndCancelPositionStopOrders with updateTime (T0), and falls back to sync time when absent', async () => {
+    jest.useFakeTimers().setSystemTime(T_SYNC);
+
+    // 1. updateTime present -> T0
+    const pos1 = makeOpenPosition({ id: 'pos-ex-close-sl', venue: 'BINANCE_TESTNET' });
+    const ord1: BinanceSpotOrderRaw = {
+      symbol: 'BTCUSDT',
+      orderId: 601,
+      clientOrderId: 'sl_pos-1_S',
+      updateTime: T0,
+      origQty: '0.00100',
+      executedQty: '0.00100',
+      cummulativeQuoteQty: '88.00',
+      status: 'FILLED',
+    };
+    const h1 = makeHarness({
+      mode: 'BINANCE_TESTNET',
+      positions: [pos1],
+      queryOrderByClientId: jest.fn(async () => ({ kind: 'found', order: ord1 })),
+    });
+    try {
+      await h1.svc.closePosition('pos-ex-close-sl', 'MANUAL');
+      expect((h1.execution!.queryOrderByClientId as jest.Mock)).toHaveBeenCalled();
+      expect(h1.positionUpdateCalls).toHaveLength(1);
+      expect(h1.positionUpdateCalls[0].data.closedAt).toEqual(new Date(T0));
+    } finally {
+      h1.svc.onModuleDestroy();
+    }
+
+    // 2. Control: neither updateTime nor transactTime -> T_SYNC
+    const pos2 = makeOpenPosition({ id: 'pos-ex-close-sl-ctrl', venue: 'BINANCE_TESTNET' });
+    const ord2: BinanceSpotOrderRaw = {
+      symbol: 'BTCUSDT',
+      orderId: 602,
+      clientOrderId: 'sl_pos-1_S',
+      origQty: '0.00100',
+      executedQty: '0.00100',
+      cummulativeQuoteQty: '88.00',
+      status: 'FILLED',
+    };
+    const h2 = makeHarness({
+      mode: 'BINANCE_TESTNET',
+      positions: [pos2],
+      queryOrderByClientId: jest.fn(async () => ({ kind: 'found', order: ord2 })),
+    });
+    try {
+      await h2.svc.closePosition('pos-ex-close-sl-ctrl', 'MANUAL');
+      expect(h2.positionUpdateCalls).toHaveLength(1);
+      expect(h2.positionUpdateCalls[0].data.closedAt).toEqual(new Date(T_SYNC));
+    } finally {
+      h2.svc.onModuleDestroy();
+    }
   });
 });

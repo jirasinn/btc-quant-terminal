@@ -1001,5 +1001,18 @@
       "Exchange reconcileMissedStops uses SL updateTime, falls back to transactTime, and falls back to sync time when both absent",
       "Exchange reconcileExchangeState settles filled SL with updateTime (T0), not sync time"
     ]
+  },
+  {
+    "id": "M84d",
+    "finding": "reviews#84",
+    "description": "syncAndCancelPositionStopOrders drops latestFillAt when an SL order already filled",
+    "file": "src/trading/trading.service.ts",
+    "find": "      latestFillAt: latestFillMs !== null ? new Date(latestFillMs) : undefined,",
+    "replace": "      latestFillAt: undefined,",
+    "spec": "src/trading/reconcile-closed-at.spec.ts",
+    "tests": [
+      "Exchange ratchetTrailingStops settles already-FILLED SL with updateTime (T0), not sync time",
+      "Exchange closePosition settles already-FILLED SL via syncAndCancelPositionStopOrders with updateTime (T0), and falls back to sync time when absent"
+    ]
   }
 ]
