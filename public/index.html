@@ -76,7 +76,7 @@
       <div id="statusBanner" class="card hero-card watching">
         <div class="hero-top">
           <div class="hero-equity-block">
-            <span class="eyebrow">เงินรวมพอร์ต (ตู้เซฟ + บอท)</span>
+            <span id="heroTotalLabel" class="eyebrow">เงินรวมในสมุดบัญชี (ตู้เซฟ + บอท)</span>
             <div class="hero-money-row">
               <span id="kpiTotal" class="hero-thb mono">฿—</span>
               <span id="kpiUnrealized" class="pill mono">ยังไม่ปิด: ฿0</span>
@@ -239,19 +239,19 @@
       <div class="bottom-grid">
         <div class="stack-col">
           <div class="wallet-pair">
-            <div class="card card-vault">
+            <div id="vaultCard" class="card card-vault">
               <div class="card-head">
                 <div>
                   <span class="eyebrow">กระเป๋า 1 · ตู้เซฟ</span>
                   <h3>Safe Vault</h3>
                 </div>
-                <span class="pill pill-good">บอทไม่ใช้</span>
+                <span id="vaultBadge" class="pill pill-amber">บัญชีภายใน</span>
               </div>
               <div class="money-row">
                 <span id="kpiVault" class="money-thb mono">฿—</span>
                 <span id="kpiVaultUsd" class="money-usd mono">≈ $—</span>
               </div>
-              <p class="hint hide-xs">ทุนสำรอง + กำไรที่ตัดเก็บ · แยกแค่ในสมุดบัญชี (ไม่ได้แยกเงินบน Binance)</p>
+              <p class="hint hide-xs">ทุนสำรอง + กำไรที่ตัดเก็บ · <span data-vault-note>แยกแค่ในสมุดบัญชี เงินจริงยังอยู่บน Binance บอทไม่ถอนเงินให้</span></p>
             </div>
 
             <div class="card card-bot">
@@ -444,8 +444,8 @@
           <div class="field">
             <span>โหมดแบ่งกำไรเมื่อครบเป้า</span>
             <select id="cfgSkimMode">
-              <option value="HYBRID_50_50">ครึ่ง-ครึ่ง (เก็บ 50% เข้าเซฟ + ทบต้น 50%)</option>
-              <option value="SKIM_100">เข้าเซฟหมด 100% (Safe Vault)</option>
+              <option value="HYBRID_50_50">ครึ่ง-ครึ่ง (เก็บ 50% เข้าเซฟในสมุดบัญชี + ทบต้น 50%)</option>
+              <option value="SKIM_100">เข้าเซฟหมด 100% (Safe Vault ในสมุดบัญชี)</option>
               <option value="COMPOUND">ทบต้นทั้งหมด 100% (ปั้นพอร์ตโตเร็ว)</option>
             </select>
           </div>
@@ -527,7 +527,7 @@
           <div class="step-card"><div class="step-num">ขั้นที่ 1</div><h4>ดูลมใหญ่รายวัน (D1 EMA50)</h4><p class="hint">เหนือเส้น 50 วัน = ขาขึ้น (หาจุดซื้อ) · ใต้เส้น = ขาลง (Spot: งดซื้อ รอจนกลับขึ้น · Futures: หาจุดขาย) ไม่ฝืนเทรนด์ใหญ่</p></div>
           <div class="step-card"><div class="step-num">ขั้นที่ 2</div><h4>รอปิดแท่งทะลุกรอบ (Donchian 20)</h4><p class="hint">ปิดเหนือจุดสูงสุด 20 แท่ง = ซื้อ · ปิดต่ำกว่าจุดต่ำสุด 20 แท่ง = ขาย (เฉพาะ Futures) ไม่เข้ากลางทาง</p></div>
           <div class="step-card"><div class="step-num">ขั้นที่ 3</div><h4>ตั้งขนาดไม้ให้เสียราว 1R + SL ตาม ATR</h4><p class="hint">ตั้ง SL อัตโนมัติที่ 2×ATR และคิดขนาดไม้ให้เสียราว 1R (% ที่ตั้งไว้) ถ้าโดน SL — ของจริงอาจเสียเกินเล็กน้อยจากค่าธรรมเนียม/ราคาไหล และมากกว่านั้นถ้าราคากระโดด</p></div>
-          <div class="step-card"><div class="step-num">ขั้นที่ 4</div><h4>ปล่อยไม้กำไรไปต่อ + เก็บใส่ตู้เซฟ</h4><p class="hint">เลื่อนจุดออกตามราคา (Donchian 10) และเมื่อพอร์ตบอทบวกถึงเป้า (+5% ค่าเริ่มต้น) จะตัดกำไรเก็บเข้าตู้เซฟ</p></div>
+          <div class="step-card"><div class="step-num">ขั้นที่ 4</div><h4>ปล่อยไม้กำไรไปต่อ + เก็บใส่ตู้เซฟ</h4><p class="hint">เลื่อนจุดออกตามราคา (Donchian 10) และเมื่อพอร์ตบอทบวกถึงเป้า (+5% ค่าเริ่มต้น) จะตัดกำไรเก็บเข้าตู้เซฟ · <span data-vault-note>แยกแค่ในสมุดบัญชี เงินจริงยังอยู่บน Binance บอทไม่ถอนเงินให้</span></p></div>
         </div>
       </div>
 
@@ -538,7 +538,7 @@
             <thead><tr><th>คำศัพท์</th><th>แปลเป็นภาษาคน</th><th>แบบไหนดี?</th></tr></thead>
             <tbody>
               <tr><td data-label="คำศัพท์"><b>1R / R-Multiple</b></td><td data-label="แปลเป็นภาษาคน">หน่วยวัดความเสี่ยง (1R = เงินที่ยอมเสียต่อไม้)</td><td data-label="แบบไหนดี?">แพ้ −1R · ชนะ +3R = ได้ 3 เท่าของที่ตั้งใจเสีย</td></tr>
-              <tr><td data-label="คำศัพท์"><b>Safe Vault</b></td><td data-label="แปลเป็นภาษาคน">ส่วนที่บอทไม่เอาไปคิดขนาดไม้ (แยกแค่ในสมุดบัญชี เงินจริงยังอยู่บัญชี Binance เดียวกัน)</td><td data-label="แบบไหนดี?">ค่อยๆ โตขึ้นเรื่อยๆ</td></tr>
+              <tr><td data-label="คำศัพท์"><b>Safe Vault</b></td><td data-label="แปลเป็นภาษาคน">ส่วนที่บอทไม่เอาไปคิดขนาดไม้ · <span data-vault-note>แยกแค่ในสมุดบัญชี เงินจริงยังอยู่บน Binance บอทไม่ถอนเงินให้</span></td><td data-label="แบบไหนดี?">ค่อยๆ โตขึ้นเรื่อยๆ</td></tr>
               <tr><td data-label="คำศัพท์"><b>Drawdown (DD)</b></td><td data-label="แปลเป็นภาษาคน">ยอดลดลงจากจุดสูงสุดที่เคยทำได้</td><td data-label="แบบไหนดี?">ยิ่งต่ำยิ่งดี · บอทหยุดเองเมื่อถึงเพดานที่ตั้งไว้ (ค่าเริ่มต้น 15%)</td></tr>
               <tr><td data-label="คำศัพท์"><b>Donchian 20 / 10</b></td><td data-label="แปลเป็นภาษาคน">กรอบเข้า (20 แท่ง) / จุดเลื่อนออก (10 แท่ง)</td><td data-label="แบบไหนดี?">เส้นส้มเข้า · เส้นฟ้าออก</td></tr>
               <tr><td data-label="คำศัพท์"><b>Shadow Trade</b></td><td data-label="แปลเป็นภาษาคน">ไม้จำลองเปิดสวนทางบอทไว้ดูเปรียบเทียบในเวลานั้น</td><td data-label="แบบไหนดี?">ไว้ดูประกอบ ไม่ใช่บทพิสูจน์ (บอทกำไร = ไม้สวนทางขาดทุนเกือบเสมอ)</td></tr>
