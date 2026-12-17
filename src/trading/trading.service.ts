@@ -391,6 +391,8 @@ const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTO
 const DUST_PRICE_MAX_DEVIATION_BPS = 200;
 
 /** Order statuses Binance reports as final: the order can no longer fill. */
+/** Raw Binance order states after which the order can no longer fill. */
+const FINAL_BINANCE_ORDER_STATUSES: ReadonlySet<string> = new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);
 const TERMINAL_ORDER_STATUSES: ReadonlySet<ExchangeOrderStatus> = new Set(['REJECTED', 'CANCELED', 'FILLED', 'EXPIRED']);
 
 /**
@@ -423,6 +425,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private readonly serializedCtx = new AsyncLocalStorage<boolean>();
   private readonly unknownOrderPollDelaysMs = [1_000, 3_000, 6_000];
   private slPlacementPollDelaysMs = [1_000, 3_000, 6_000];
+  /** Waits before each state check of an SL that was just sent a cancel (reviews#87); the serialized lock is held. */
+  private slCancelConfirmDelaysMs = [0, 250, 500, 1_000, 1_500];
+  /** No further check starts this long after the first cancel, so hanging queries cannot hold the lock for long. */
+  private slCancelConfirmBudgetMs = 8_000;
   private gapPending = false;
   private gapGen = 0;
   private recoveryRunning = false;
@@ -5413,6 +5419,39 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Re-queries an SL after its cancel was sent until Binance reports a final state: the first answer can still be
+   * the old NEW, or the query can fail once (reviews#87). Anything but a final state means the SL may still fill.
+   */
+  private async confirmStopOrderFinal(
+    symbol: string,
+    clientOrderId: string,
+    deadlineMs: number,
+  ): Promise<{ order: BinanceSpotOrderRaw } | { order: null; lastStatus: string; lastError: unknown }> {
+    let lastStatus = 'not_found';
+    let lastError: unknown = null;
+    for (const [i, delayMs] of this.slCancelConfirmDelaysMs.entries()) {
+      // Every order gets at least one check, also when earlier orders used up the budget
+      if (i > 0 && Date.now() + delayMs > deadlineMs) break;
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+      try {
+        const lookup = await this.execution!.queryOrderByClientId(symbol, clientOrderId);
+        lastError = null;
+        if (lookup.kind === 'found' && FINAL_BINANCE_ORDER_STATUSES.has(lookup.order.status)) {
+          return { order: lookup.order };
+        }
+        lastStatus = lookup.kind === 'found' ? lookup.order.status : 'not_found';
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    return { order: null, lastStatus, lastError };
+  }
+
+  /**
+   * Cancels every open SL of the position and reports what filled. Each canceled SL is either confirmed final or
+   * listed in stillOpenClientIds; throws when its state stays unknown. Callers must not sell in the last two cases.
+   */
   private async syncAndCancelPositionStopOrders(
     pos: {
       id: string;
@@ -5480,19 +5519,31 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    const confirmDeadlineMs = Date.now() + this.slCancelConfirmBudgetMs;
     for (const cid of openSlIds) {
       if (progress) progress.cancelSent = true;
-      const cancelRes = await this.execution!.cancelOrderByClientId(pos.symbol, cid);
-      if (cancelRes.canceled) {
+      let cancelAccepted = false;
+      let cancelErr: unknown = null;
+      try {
+        cancelAccepted = (await this.execution!.cancelOrderByClientId(pos.symbol, cid)).canceled;
+      } catch (err) {
+        // The cancel may have reached Binance even though its reply was lost: the order state decides
+        cancelErr = err;
+        this.logger.warn(`Cancel of SL ${cid} failed, checking its state: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const recheck = await this.confirmStopOrderFinal(pos.symbol, cid, confirmDeadlineMs);
+      if (cancelAccepted || recheck.order?.status === 'CANCELED') {
         canceledAny = true;
         progress?.canceledClientIds.push(cid);
       }
-      const recheck = await this.execution!.queryOrderByClientId(pos.symbol, cid);
-      if (recheck.kind === 'found') {
-        if (recheck.order.status === 'NEW' || recheck.order.status === 'PARTIALLY_FILLED') {
-          stillOpenClientIds.push(cid);
-          continue;
+      if (!recheck.order) {
+        const unknownErr = cancelErr ?? recheck.lastError;
+        if (unknownErr) throw unknownErr;
+        if (recheck.lastStatus === 'not_found') {
+          throw new ConflictException(`SL order ${cid} ไม่พบบน Binance หลัง cancel — ยืนยันไม่ได้ว่าจบแล้ว`);
         }
+        stillOpenClientIds.push(cid);
+      } else {
         const prev = seenOrderByCid.get(cid) ?? { execQty: new Decimal(0), cumQuote: new Decimal(0), avgPrice: new Decimal(0) };
         const nowEq = new Decimal(recheck.order.executedQty || '0');
         const nowCq = new Decimal(recheck.order.cummulativeQuoteQty || '0');

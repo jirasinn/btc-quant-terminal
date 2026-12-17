@@ -1014,5 +1014,89 @@
       "Exchange ratchetTrailingStops settles already-FILLED SL with updateTime (T0), not sync time",
       "Exchange closePosition settles already-FILLED SL via syncAndCancelPositionStopOrders with updateTime (T0), and falls back to sync time when absent"
     ]
+  },
+  {
+    "id": "M87a",
+    "finding": "reviews#87",
+    "description": "the SL state is checked only once after its cancel, so one stale NEW fails the close",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (i > 0 && Date.now() + delayMs > deadlineMs) break;",
+    "replace": "      if (i > 0) break;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "closes normally when the first check after the cancel is a stale NEW"
+    ]
+  },
+  {
+    "id": "M87b",
+    "finding": "reviews#87",
+    "description": "one failed state query after the cancel aborts the close",
+    "file": "src/trading/trading.service.ts",
+    "find": "        lastStatus = lookup.kind === 'found' ? lookup.order.status : 'not_found';\n      } catch (err) {\n        lastError = err;\n      }",
+    "replace": "        lastStatus = lookup.kind === 'found' ? lookup.order.status : 'not_found';\n      } catch (err) {\n        lastError = err;\n        break;\n      }",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "closes normally when the first check after the cancel is one failed query"
+    ]
+  },
+  {
+    "id": "M87c",
+    "finding": "reviews#87",
+    "description": "an SL that never left NEW is not reported as still open, so the close sells next to it",
+    "file": "src/trading/trading.service.ts",
+    "find": "        stillOpenClientIds.push(cid);\n      } else {",
+    "replace": "      } else {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "never sells while every check still says NEW"
+    ]
+  },
+  {
+    "id": "M87d",
+    "finding": "reviews#87",
+    "description": "PARTIALLY_FILLED counts as final, so a fill that lands after it is sold twice",
+    "file": "src/trading/trading.service.ts",
+    "find": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);",
+    "replace": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED', 'PARTIALLY_FILLED']);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "an SL that fills partly while waiting"
+    ]
+  },
+  {
+    "id": "M87e",
+    "finding": "reviews#87",
+    "description": "not_found after the cancel is treated as finished and the full quantity is sold",
+    "file": "src/trading/trading.service.ts",
+    "find": "        if (recheck.lastStatus === 'not_found') {",
+    "replace": "        if (recheck.lastStatus === 'not_found') continue;\n        if (recheck.lastStatus === '') {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "never sells when the SL is not found after its cancel"
+    ]
+  },
+  {
+    "id": "M87f",
+    "finding": "reviews#87",
+    "description": "the confirmation poll ignores its time budget while the serialized lock is held",
+    "file": "src/trading/trading.service.ts",
+    "find": "this.slCancelConfirmBudgetMs;\n    for (const cid of openSlIds) {",
+    "replace": "Number.MAX_SAFE_INTEGER / 2;\n    for (const cid of openSlIds) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "starts no further check once the time budget is used up"
+    ]
+  },
+  {
+    "id": "M87g",
+    "finding": "reviews#87",
+    "description": "a lost cancel reply fails the close although the SL is confirmed CANCELED",
+    "file": "src/trading/trading.service.ts",
+    "find": "        cancelErr = err;\n",
+    "replace": "        cancelErr = err;\n        if (cancelErr) throw err;\n",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "closes normally when the cancel reply is lost"
+    ]
   }
 ]
