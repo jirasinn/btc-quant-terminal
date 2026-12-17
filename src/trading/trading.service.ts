@@ -75,6 +75,7 @@ import {
   parseBinanceSpotOrderResponse,
   QueryOrderResult,
   ReconciliationReport,
+  resolveBinanceOrderFillDate,
   SL_LIMIT_BUFFER_FALLBACK_BPS,
   SPOT_TAKER_FEE_RATE,
   SpotOrderExecutionResult,
@@ -2066,6 +2067,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 null,
                 'OPEN',
                 slSync.markBookedOrders,
+                slSync.latestFillAt,
               );
               continue;
             }
@@ -2317,7 +2319,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     positionId: string,
     reason: CloseReason,
     explicitExitPrice?: string,
-    opts?: { overrideQuote?: BtcTick },
+    opts?: { overrideQuote?: BtcTick; closedAt?: Date },
   ) {
     const getEffectiveLatest = () => opts?.overrideQuote ?? this.market.getLatest();
     const latest = getEffectiveLatest();
@@ -2416,6 +2418,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 latest,
                 'CLOSING',
                 markBookedOrders,
+                slSync.latestFillAt,
               );
             }
 
@@ -2704,6 +2707,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       fx,
       latest,
       expectedSettleStatus,
+      [],
+      opts?.closedAt,
     );
   }
 
@@ -3148,6 +3153,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       null,
       expectedStatus,
       booked,
+      resolveBinanceOrderFillDate(filledOrder),
     );
   }
 
@@ -3159,6 +3165,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     latest: BtcTick | null,
     expectedStatus: PositionStatus = 'OPEN',
     markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [],
+    closedAt?: Date,
   ) {
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -3224,7 +3231,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           altSpotRMultiple: new Prisma.Decimal(altSpotR.toFixed(4)),
           costModelAtClose: acc.costModel,
           closeReason: finalReason,
-          closedAt: new Date(),
+          closedAt: closedAt && Number.isFinite(closedAt.getTime()) ? closedAt : new Date(),
         },
       });
 
@@ -3872,13 +3879,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 const sl = Number(activeStop.stopLoss.toString());
                 if (pos.side === 'LONG' && bar.low <= sl) {
                   const fill = bar.open <= sl ? bar.open : sl;
-                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2), { closedAt: new Date(barOpenMs) });
                   closedCount++;
                   break;
                 }
                 if (pos.side === 'SHORT' && bar.high >= sl) {
                   const fill = bar.open >= sl ? bar.open : sl;
-                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2));
+                  await this.closePosition(pos.id, 'STOP_LOSS', fill.toFixed(2), { closedAt: new Date(barOpenMs) });
                   closedCount++;
                   break;
                 }
@@ -5426,6 +5433,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     canceledAny: boolean;
     stillOpenClientIds: string[];
     markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }>;
+    latestFillAt?: Date;
   }> {
     const slClientIds = await this.getPositionStopOrderClientIds(pos);
     const existingRows = await this.prisma.exchangeOrder.findMany({
@@ -5443,6 +5451,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     const openSlIds: string[] = [];
     const stillOpenClientIds: string[] = [];
     let canceledAny = false;
+    let latestFillMs: number | null = null;
     const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
 
     for (const cid of slClientIds) {
@@ -5458,6 +5467,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (unbooked.gt(0)) {
         totalUnbookedQty = totalUnbookedQty.plus(unbooked);
         totalUnbookedQuote = totalUnbookedQuote.plus(unbooked.mul(avgPrice));
+        const fillDate = resolveBinanceOrderFillDate(ord);
+        if (fillDate && (latestFillMs === null || fillDate.getTime() > latestFillMs)) {
+          latestFillMs = fillDate.getTime();
+        }
         markBookedOrders.push({
           clientOrderId: cid,
           executedQty: eq.toFixed(8),
@@ -5494,6 +5507,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           totalUnbookedQuote = totalUnbookedQuote.plus(
             deltaCq.gt(0) ? deltaCq : deltaEq.mul(prev.avgPrice),
           );
+          const fillDate = resolveBinanceOrderFillDate(recheck.order);
+          if (fillDate && (latestFillMs === null || fillDate.getTime() > latestFillMs)) {
+            latestFillMs = fillDate.getTime();
+          }
           const item = {
             clientOrderId: cid,
             executedQty: nowEq.toFixed(8),
@@ -5532,6 +5549,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       canceledAny,
       stillOpenClientIds,
       markBookedOrders,
+      latestFillAt: latestFillMs !== null ? new Date(latestFillMs) : undefined,
     };
   }
 
@@ -5812,6 +5830,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     let hasLiveSl = false;
     let liveSlClientId = '';
     let hasLiveExit = false;
+    let latestFillMs: number | null = null;
     const markBookedOrders: Array<{ clientOrderId: string; executedQty: string; role?: ExchangeOrderRole; status?: ExchangeOrderStatus }> = [];
     let unresolvedExitCid: string | null = null;
 
@@ -5843,6 +5862,10 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         const avgPrice = eq.gt(0) && cq.gt(0) ? cq.div(eq) : new Decimal(pos.stopLoss?.toString() ?? pos.entryPrice.toString());
         unbookedQty = unbookedQty.plus(delta);
         unbookedQuote = unbookedQuote.plus(delta.mul(avgPrice));
+        const fillDate = resolveBinanceOrderFillDate(ord);
+        if (fillDate && (latestFillMs === null || fillDate.getTime() > latestFillMs)) {
+          latestFillMs = fillDate.getTime();
+        }
         markBookedOrders.push({
           clientOrderId: item.clientOrderId,
           executedQty: eq.toFixed(8),
@@ -5865,7 +5888,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
     if (remainingQty.lte(0) && unbookedQty.gt(0)) {
       const avgExit = unbookedQuote.div(unbookedQty).toFixed(2);
-      await this.settlePositionInDb(pos.id, 'STOP_LOSS', avgExit, fx, null, 'CLOSING', markBookedOrders);
+      await this.settlePositionInDb(
+        pos.id,
+        'STOP_LOSS',
+        avgExit,
+        fx,
+        null,
+        'CLOSING',
+        markBookedOrders,
+        latestFillMs !== null ? new Date(latestFillMs) : undefined,
+      );
       return { resolved: true, closed: true, needsRetry: false, tripBreaker: false };
     }
 

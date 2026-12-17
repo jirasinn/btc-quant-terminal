@@ -579,7 +579,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
 
     const closedCount = await svc.reconcileMissedStops();
     expect(closedCount).toBe(1);
-    expect(closeSpy).toHaveBeenCalledWith('pos-missed-sl', 'STOP_LOSS', '88000.00');
+    expect(closeSpy).toHaveBeenCalledWith('pos-missed-sl', 'STOP_LOSS', '88000.00', {
+      closedAt: new Date((Math.floor(openedAt.getTime() / 1000) + 120) * 1000),
+    });
   });
 
   it('rejects BINANCE_PERP entry when botFree is 0 or insufficient for margin', async () => {
@@ -759,7 +761,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       { time: Math.floor((t2 + 60_000) / 1000), open: 96000, high: 96200, low: 94000, close: 94500, volume: 1 },
     ]);
     expect(await svc5.reconcileMissedStops()).toBe(1);
-    expect(close5).toHaveBeenCalledWith('pos-t5', 'STOP_LOSS', '95000.00');
+    expect(close5).toHaveBeenCalledWith('pos-t5', 'STOP_LOSS', '95000.00', {
+      closedAt: new Date(Math.floor((t2 + 60_000) / 1000) * 1000),
+    });
 
     // Test 4: Spanning bar 10:00:00 (low 91k) while stop moved 88k->95k at 10:00:30 -> must use 88k (NO close)
     const { svc: svc4 } = makeTradingMock();
@@ -798,7 +802,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       { time: bar1001Sec, open: 95500, high: 95600, low: 91000, close: 92000, volume: 1 },
     ]);
     expect(await svc4.reconcileMissedStops()).toBe(1);
-    expect(close4).toHaveBeenCalledWith('pos-t4', 'STOP_LOSS', '95000.00');
+    expect(close4).toHaveBeenCalledWith('pos-t4', 'STOP_LOSS', '95000.00', {
+      closedAt: new Date(bar1001Sec * 1000),
+    });
   });
 
   it('writes position_stop_events in the same tx when opening a MANUAL position (P0-1)', async () => {
@@ -914,7 +920,9 @@ describe('TradingService safety guards (Spot 1x/No-Short, strict margin guard, C
       { time: Math.floor((t1 + 60_000) / 1000), open: 92000, high: 92100, low: 90500, close: 90800, volume: 1 },
     ]);
     expect(await svc.reconcileMissedStops()).toBe(1);
-    expect(closeSpy).toHaveBeenCalledWith('pos-multi', 'STOP_LOSS', '91000.00');
+    expect(closeSpy).toHaveBeenCalledWith('pos-multi', 'STOP_LOSS', '91000.00', {
+      closedAt: new Date(Math.floor((t1 + 60_000) / 1000) * 1000),
+    });
   });
 
   it('advances tick watermark from happy path (>=30s), blocks on position.findMany throw, uses gapGen counter, and enforces monotonic watermark (#3)', async () => {
