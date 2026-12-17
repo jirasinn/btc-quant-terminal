@@ -54,6 +54,7 @@ import {
   fmtBkkDateTime,
   noSignalReason,
   PendingDecision,
+  OWN_CLAIM_FAILURES,
   QUIET_SKIP_REASONS,
 } from './bot-decision.util';
 
@@ -73,6 +74,8 @@ const MAX_ALLOWED_SPREAD_BPS = 15; // 0.15% max BTC spread guard
 const TICK_REFRESH_MIN_INTERVAL_MS = 30_000;
 // reviews#57: reconcile by wall time, not every 5th refresh (tick-driven refreshes made it run ~2x/s).
 const RECONCILE_INTERVAL_MS = 5 * 60_000;
+/** An undelivered stale-data alert is sent again at most this often (reviews#85). */
+const STALE_ALERT_RETRY_MS = 5 * 60_000;
 
 type BotAccount = Awaited<ReturnType<TradingService['ensureAccount']>>;
 
@@ -124,6 +127,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   private lastD1ClosedBarTime: number | null = null;
   private freshnessReport: FreshnessReport | null = null;
   private staleSinceMs: number | null = null;
+  private staleAlertSent = false;
+  private staleAlertRetryAtMs = 0;
   private lastStalePlaceholderBar: number | null = null;
   private pendingDecision: PendingDecision | null = null;
   private lastMacroGuardEnabled = true;
@@ -245,9 +250,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async maybeSendDailySummary(
-    status?: { stale: boolean; fields: Array<{ name: string; value: string }> },
-  ): Promise<void> {
+  private async maybeSendDailySummary(): Promise<void> {
     const now = new Date();
     const bkkNow = new Date(now.getTime() + 7 * 3600 * 1000);
     if (bkkNow.getUTCHours() < 21) return;
@@ -267,7 +270,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // In-memory claim before send prevents 180x/night spam when Redis fails closed under STRICT_REDIS_LOCKS
     this.dailySummarySentDate = bkkDateKey;
     const doneKey = `${DAILY_SUMMARY_KEY_PREFIX}${bkkDateKey}`;
-    const res = await this.trading.sendDailySummary(false, { ...(await this.buildDailySummaryContext()), ...status });
+    const res = await this.trading.sendDailySummary(false, await this.buildDailySummaryContext());
     if (res.ok) {
       await this.redis.acquireOnceKey(doneKey, 36 * 3600);
       this.pushLog(
@@ -319,9 +322,9 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         ivSec,
         account.costModel !== 'BINANCE_SPOT',
       );
-      const report = this.trackFreshness(account, tf, tfBars, d1Bars);
+      this.trackFreshness(account, tf, tfBars, d1Bars);
 
-      await this.maybeSendDailySummary(this.summaryStatus(account, tf, report));
+      await this.maybeSendDailySummary();
 
       // reviews#63: mark-to-market drawdown check every loop, before any entry decision of this tick.
       try {
@@ -399,6 +402,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     const account = await this.trading.ensureAccount();
     const signal = this.snapshot.signal;
     const atr = this.snapshot.atr14;
+    this.closeSupersededDecision(account, tf, barTime);
     // reviews#64: every return below notes why this bar did / did not enter (finalized at the watermark).
     if (!signal) {
       this.noteDecision(tf, barTime, 'NO_SIGNAL', noSignalReason(this.snapshot, account.costModel !== 'BINANCE_SPOT'));
@@ -450,22 +454,24 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
 
     const claimKey = `${TURTLE_BAR_KEY_PREFIX}${tf}:bar:${barTime}`;
-    const claimed = await this.redis.acquireOnceKey(claimKey, 12 * 3600);
-    if (!claimed) {
-      const ready = typeof this.redis.isReady === 'function' ? this.redis.isReady() : true;
-      if (ready) {
-        this.noteDecision(tf, barTime, 'SKIPPED', 'CLAIM_NOT_ACQUIRED');
-      } else {
-        // reviews#64: was a silent skip; now visible in the log, the ledger and the missed-signal alert.
-        this.noteDecision(tf, barTime, 'SKIPPED', 'REDIS_DOWN');
-        this.pushLog(
-          'TURTLE_H4',
-          'WARN',
-          `พบสัญญาณ ${signal} แต่ Redis ไม่พร้อม (ล็อกแท่งไม่สำเร็จ) — ข้ามรอบนี้ รอลองใหม่`,
-          `Skipped ${signal} [REDIS_DOWN]: once-key claim failed closed while Redis is not ready`,
-        );
-      }
-      return ready;
+    const claim = await this.redis.claimOnce(claimKey, 12 * 3600);
+    if (claim === 'ALREADY_CLAIMED') {
+      const prev = this.pendingDecision;
+      const ownFailure = prev?.timeframe === tf && prev.barTimeSec === barTime && OWN_CLAIM_FAILURES.has(prev.reason) ? prev : null;
+      this.noteDecision(tf, barTime, 'SKIPPED', ownFailure?.reason ?? 'CLAIM_NOT_ACQUIRED', ownFailure?.detail ?? null);
+      return true;
+    }
+    if (claim === 'ERROR') {
+      // reviews#64 / reviews#85: no claim, no order. Retried while the bar is fresh, then alerted.
+      const reason: DecisionReason = this.redis.isReady() ? 'REDIS_ERROR' : 'REDIS_DOWN';
+      this.noteDecision(tf, barTime, 'SKIPPED', reason);
+      this.pushLog(
+        'TURTLE_H4',
+        'WARN',
+        `พบสัญญาณ ${signal} แต่ล็อกแท่งใน Redis ไม่สำเร็จ — ข้ามรอบนี้ รอลองใหม่`,
+        `Skipped ${signal} [${reason}]: once-key claim failed closed`,
+      );
+      return false;
     }
 
     const entryPrice = fmtUsd(signal === 'LONG' ? tick.bestAsk : tick.bestBid);
@@ -496,7 +502,8 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       // 409 = a permanent refusal for this bar (CB, guards, cross-venue): keep the claim. Anything else,
       // e.g. 503 stale FX / balance read (reviews#70), is retry-later: release it so the next loop retries
       // while the bar is still fresh.
-      if (!(err instanceof ConflictException)) {
+      const finalForBar = err instanceof ConflictException;
+      if (!finalForBar) {
         await this.redis.releaseKey(claimKey);
       }
       this.noteDecision(tf, barTime, 'SKIPPED', 'ENTRY_ERROR', err instanceof Error ? err.message : String(err));
@@ -506,7 +513,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         `เปิดไม้ ${signal} ไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`,
         `Failed to open ${signal} [ENTRY_ERROR]: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return false;
+      return finalForBar; // reviews#85: retrying a 409 only met our own claim, which hid the reason
     }
 
     if (!opened) {
@@ -537,7 +544,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
    * start logs one WARN, alerts once, sends the dead-man /fail once (reviews#59) and writes one
    * STALE_DATA ledger placeholder per expected-but-missing bar (reviews#64).
    */
-  private trackFreshness(account: BotAccount, tf: '1h' | '4h', tfBars: ReadonlyArray<{ time: number }>, d1Bars: ReadonlyArray<{ time: number }>): FreshnessReport {
+  private trackFreshness(account: BotAccount, tf: '1h' | '4h', tfBars: ReadonlyArray<{ time: number }>, d1Bars: ReadonlyArray<{ time: number }>): void {
     const ivSec = this.intervalSec(tf);
     const nowMs = Date.now();
     this.lastEvalAtMs = nowMs;
@@ -564,12 +571,20 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
           `ข้อมูลตลาดค้าง — บอทไม่ได้ประเมินแท่งใหม่ (${detailTh})`,
           `Market data stale (${report.reasons.join(', ')}): no fresh closed bar evaluated`,
         );
-        this.sendSystemAlert(account, {
+        this.staleAlertSent = false;
+        this.staleAlertRetryAtMs = 0;
+        this.pingDeadman('fail');
+      }
+      if (!this.staleAlertSent && nowMs >= this.staleAlertRetryAtMs) {
+        this.staleAlertRetryAtMs = nowMs + STALE_ALERT_RETRY_MS;
+        const episode = this.staleSinceMs;
+        void this.sendSystemAlert(account, {
           title: '⚠️ ข้อมูลตลาดค้าง — บอทไม่ได้ประเมินแท่งใหม่',
           description: detailTh,
           color: 'bad',
+        }).then((ok) => {
+          if (ok && this.staleSinceMs === episode) this.staleAlertSent = true;
         });
-        this.pingDeadman('fail');
       }
       if (report.reasons.includes('TF_BAR_STALE') || report.reasons.includes('NO_BARS')) {
         const nowSec = Math.floor(nowMs / 1000);
@@ -595,38 +610,22 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       const staleMin = Math.round((nowMs - this.staleSinceMs) / 60_000);
       this.staleSinceMs = null;
       this.pushLog('SYSTEM', 'INFO', `ข้อมูลตลาดกลับมาปกติ (${detailTh})`, `Market data fresh again after ${staleMin} min`);
-      this.sendSystemAlert(account, {
+      void this.sendSystemAlert(account, {
         title: '✅ ข้อมูลตลาดกลับมาปกติ',
         description: `ค้างนาน ${staleMin} นาที · ${detailTh}`,
         color: 'good',
       });
+      // The last bar was already evaluated, so no watermark advance will clear the /fail sent above.
+      if (this.lastProcessedBarTime !== null && this.snapshot.closedBarTime === this.lastProcessedBarTime) {
+        this.pingDeadman('success');
+      }
     }
-    return report;
   }
 
-  /** reviews#57: the 21:00 summary carries the bot's real state, so stale bars cannot look normal. */
-  private summaryStatus(account: BotAccount, tf: '1h' | '4h', report: FreshnessReport) {
-    const state = account.circuitBreakerTripped
-      ? 'หยุด (Circuit Breaker)'
-      : report.stale
-        ? '⚠️ ข้อมูลค้าง (ไม่ได้ประเมินแท่งใหม่)'
-        : !account.botEnabled || !account.turtleEnabled
-          ? 'พักชั่วคราว'
-          : 'เฝ้าตลาด';
-    return {
-      stale: report.stale,
-      fields: [
-        { name: 'ข้อมูลแท่ง', value: barFreshnessTh(report, this.tfLabelTh(tf), this.lastTfClosedBarTime, this.intervalSec(tf)) },
-        { name: 'โหมด', value: `${this.decisions?.venue() ?? '—'} · ${tf}` },
-        { name: 'บอท', value: state },
-        { name: 'เทรนด์ D1', value: this.d1Macro.regime },
-      ],
-    };
-  }
-
+  /** Judged on the timeframe of the bars last evaluated: a just-saved switch applies on the next refresh. */
   private freshnessNow(tf: '1h' | '4h'): FreshnessReport {
     return assessFreshness({
-      timeframe: tf,
+      timeframe: this.freshnessReport?.timeframe ?? tf,
       tfClosedBarOpenSec: this.lastTfClosedBarTime,
       d1ClosedBarOpenSec: this.lastD1ClosedBarTime,
       lastEvalAtMs: this.lastEvalAtMs,
@@ -646,6 +645,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       donchianLow20: this.snapshot.donchianLow20,
       atr14: this.snapshot.atr14,
       ivSec: this.intervalSec(tf),
+      decisionDelaySec: Math.max(0, Math.floor(Date.now() / 1000) - (barTime + this.intervalSec(tf))),
     };
   }
 
@@ -654,7 +654,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
    * not gated: blocking entries on stale D1 would change the frozen strategy (owner follow-up).
    */
   private withD1Note(detail: string | null): string | null {
-    if (!this.freshnessReport?.reasons.includes('D1_BAR_STALE')) return detail;
+    if (!this.freshnessReport?.reasons.includes('D1_BAR_STALE') || detail?.includes('D1_BAR_STALE')) return detail;
     return detail ? `${detail}; D1_BAR_STALE` : 'D1_BAR_STALE';
   }
 
@@ -669,7 +669,6 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
   ): void {
     const prev = this.pendingDecision;
     const sameBar = prev !== null && prev.timeframe === tf && prev.barTimeSec === barTime;
-    if (prev && !sameBar) this.recordDecision(prev); // an earlier bar never reached its watermark
     this.pendingDecision = {
       ...this.decisionBase(tf, barTime),
       outcome,
@@ -685,13 +684,13 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
    * seen but not taken (reviews#64) and pings the dead-man only for fresh data (reviews#59).
    */
   private finalizeDecision(account: BotAccount, tf: '1h' | '4h', barTime: number, bootSync: boolean): void {
+    this.closeSupersededDecision(account, tf, barTime);
     const prev = this.pendingDecision;
     this.pendingDecision = null;
     let d: PendingDecision;
-    if (prev && prev.timeframe === tf && prev.barTimeSec === barTime) {
+    if (prev) {
       d = prev;
     } else {
-      if (prev) this.recordDecision(prev);
       const signal = this.snapshot.signal;
       d = {
         ...this.decisionBase(tf, barTime),
@@ -706,26 +705,35 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         attempts: 1,
       };
     }
-    this.recordDecision(d);
+    this.closeDecision(account, d);
+    // Not on boot sync: a restart loop would keep re-arming the dead-man with the same old bar (reviews#85).
+    if (!bootSync && this.freshnessReport?.status === 'fresh') this.pingDeadman('success');
+  }
 
+  /** A bar that was still being retried when the bot moved on (timeframe switch, outage) ends here. */
+  private closeSupersededDecision(account: BotAccount, tf: '1h' | '4h', barTime: number): void {
+    const prev = this.pendingDecision;
+    if (!prev || (prev.timeframe === tf && prev.barTimeSec === barTime)) return;
+    this.pendingDecision = null;
+    this.closeDecision(account, prev);
+  }
+
+  /** The only way a decision becomes final: ledger row, plus an alert for a signal that was not taken. */
+  private closeDecision(account: BotAccount, d: PendingDecision): void {
+    this.recordDecision(d);
     if (d.signal && d.outcome === 'SKIPPED' && !QUIET_SKIP_REASONS.has(d.reason)) {
-      this.sendSystemAlert(account, {
+      void this.sendSystemAlert(account, {
         title: `⚠️ พบสัญญาณ ${d.signal} แต่ไม่ได้เปิดไม้`,
-        description: `แท่ง ${this.tfLabelTh(tf)} ปิด ${fmtBkkDateTime(barTime + d.ivSec)} น. · เหตุผล ${d.reason}${d.detail ? ` (${d.detail})` : ''} · ลองแล้ว ${d.attempts} ครั้ง`,
+        description: `แท่ง ${this.tfLabelTh(d.timeframe)} ปิด ${fmtBkkDateTime(d.barTimeSec + d.ivSec)} น. · เหตุผล ${d.reason}${d.detail ? ` (${d.detail})` : ''} · ลองแล้ว ${d.attempts} ครั้ง`,
         color: 'bad',
       });
     }
-    if (this.freshnessReport?.status === 'fresh') this.pingDeadman('success');
   }
 
   /** Fire-and-forget: a ledger failure must never block or fail the evaluation (reviews#64). */
   private recordDecision(d: PendingDecision): void {
     if (!this.decisions) return;
-    const { ivSec, ...rest } = d;
-    const input: DecisionInput = {
-      ...rest,
-      decisionDelaySec: Math.max(0, Math.floor(Date.now() / 1000) - (d.barTimeSec + ivSec)),
-    };
+    const { ivSec: _ivSec, ...input } = d;
     try {
       void this.decisions.record(input).catch((err: unknown) =>
         this.logger.warn(`Decision ledger write failed: ${err instanceof Error ? err.message : String(err)}`),
@@ -735,16 +743,15 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private sendSystemAlert(account: BotAccount, a: Pick<WebhookAlertPayload, 'title' | 'description' | 'color'>): void {
-    if (typeof this.trading.dispatchAlert !== 'function') return;
+  /** Resolves true only when the channel accepted the alert; never rejects. Callers must not await it on the tick path. */
+  private async sendSystemAlert(account: BotAccount, a: Pick<WebhookAlertPayload, 'title' | 'description' | 'color'>): Promise<boolean> {
     try {
-      void this.trading
-        .dispatchAlert(account, { event: 'SYSTEM_WARNING', ...a })
-        .catch((err: unknown) =>
-          this.logger.warn(`System alert failed: ${err instanceof Error ? err.message : String(err)}`),
-        );
+      const res = await this.trading.dispatchAlert(account, { event: 'SYSTEM_WARNING', ...a });
+      if (!res.ok) this.logger.warn(`System alert not delivered: ${res.error ?? 'unknown error'}`);
+      return res.ok;
     } catch (err) {
       this.logger.warn(`System alert failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
     }
   }
 
@@ -818,13 +825,18 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     return { ...result, expectancyCi: computeExpectancyCi(result.trades.map((t) => t.rMultiple)) };
   }
 
-  /** Bot state + D1 regime for the LINE daily summary, from the same copy builder as /bot/status. */
+  /** Everything the LINE daily summary (21:00 and manual) says about the bot, from the same source as /bot/status. */
   async buildDailySummaryContext(): Promise<DailySummaryBotContext> {
     const status = await this.getBotStatus();
     return {
       state: status.turtle.state,
       plainStatusTh: status.plainStatusTh,
       d1RegimeLineTh: d1RegimeLineTh(status.macro.regime, status.macro.lastClosedClose, status.macro.ema50),
+      stale: status.freshness.stale,
+      fields: [
+        { name: 'ข้อมูลแท่ง', value: status.freshness.lineTh },
+        { name: 'โหมด', value: `${this.decisions?.venue() ?? '—'} · ${status.strategyTimeframe}` },
+      ],
     };
   }
 
@@ -851,6 +863,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // the stream disabled there is nothing to judge, so it is not reported stale.
     const streamEnabled = this.config.get<string>('MARKET_STREAM_ENABLED', 'true') !== 'false';
     const fr = this.freshnessNow(tf);
+    const frLineTh = barFreshnessTh(fr, this.tfLabelTh(fr.timeframe), this.lastTfClosedBarTime, this.intervalSec(fr.timeframe));
     const dataStale = fr.stale && (streamEnabled || this.lastEvalAtMs !== null);
     const curPrice = tick ? Number(tick.price) : this.snapshot.closedBarClose;
     const hi20 = this.snapshot.donchianHigh20;
@@ -886,7 +899,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
     // reviews#57: stale bars override every state except the circuit breaker (WATCHING must mean fresh).
     const turtleState: BotUiState = dataStale && copy.state !== 'CIRCUIT_BREAKER' ? 'STALE_DATA' : copy.state;
     const plainStatusTh = turtleState === 'STALE_DATA'
-      ? `⚠️ ข้อมูลแท่งค้าง — ${barFreshnessTh(fr, tfTh, this.lastTfClosedBarTime, ivSec)}${fr.reasons.includes('TF_BAR_STALE') || fr.reasons.includes('NO_BARS') ? ' · บอทไม่ได้ประเมินแท่งใหม่' : ''}${fr.reasons.includes('D1_BAR_STALE') ? ' · เทรนด์ D1 คำนวณจากแท่งวันที่ค้าง' : ''} — ดู /api/health และ log`
+      ? `⚠️ ข้อมูลแท่งค้าง — ${frLineTh}${openLiveCount > 0 ? ` · ยังถือไม้อยู่ ${openLiveCount} ไม้` : ''}${fr.reasons.includes('TF_BAR_STALE') || fr.reasons.includes('NO_BARS') ? ' · บอทไม่ได้ประเมินแท่งใหม่' : ''}${fr.reasons.includes('D1_BAR_STALE') ? ' · เทรนด์ D1 คำนวณจากแท่งวันที่ค้าง' : ''} — ดู /api/health และ log`
       : copy.plainStatusTh;
 
     const distToLongPct =
@@ -918,6 +931,7 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         d1LastClosedBarOpenAt: fr.d1Bar.barOpenTime,
         d1LastClosedBarAgeSec: fr.d1Bar.closedAgeSec,
         lastEvalAgeSec: fr.lastEvalAgeSec,
+        lineTh: fr.stale && !dataStale ? 'ไม่ได้รับข้อมูลตลาด (ปิดสตรีม)' : frLineTh,
       },
       macro: this.d1Macro,
       turtle: {

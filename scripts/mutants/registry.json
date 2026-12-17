@@ -1111,10 +1111,10 @@
   {
     "id": "M57f",
     "finding": "reviews#57",
-    "description": "daily summary sent without the bot status (looks normal on stale bars)",
+    "description": "daily summary context never flagged stale (looks normal on stale bars)",
     "file": "src/trading/bot.service.ts",
-    "find": "    const res = await this.trading.sendDailySummary(false, { ...(await this.buildDailySummaryContext()), ...status });",
-    "replace": "    const res = await this.trading.sendDailySummary(false, await this.buildDailySummaryContext());",
+    "find": "      stale: status.freshness.stale,\n      fields: [",
+    "replace": "      stale: false,\n      fields: [",
     "spec": "src/trading/bot.freshness.spec.ts",
     "tests": [
       "daily summary at 21:30 BKK with stale bars is sent flagged stale"
@@ -1123,13 +1123,13 @@
   {
     "id": "M59a",
     "finding": "reviews#59",
-    "description": "dead-man success ping not gated on fresh data (boot sync of a stale bar pings success)",
+    "description": "dead-man success ping not gated on fresh data",
     "file": "src/trading/bot.service.ts",
-    "find": "    if (this.freshnessReport?.status === 'fresh') this.pingDeadman('success');",
-    "replace": "    this.pingDeadman('success');",
+    "find": "    if (!bootSync && this.freshnessReport?.status === 'fresh') this.pingDeadman('success');",
+    "replace": "    if (!bootSync) this.pingDeadman('success');",
     "spec": "src/trading/bot.freshness.spec.ts",
     "tests": [
-      "never pings success on stale bars"
+      "D1 bars stale while H4 is fresh: entry path unchanged"
     ]
   },
   {
@@ -1159,7 +1159,7 @@
   {
     "id": "M64a",
     "finding": "reviews#64",
-    "description": "ledger insert without skipDuplicates: a retry/restart duplicate throws instead of first-decision-wins",
+    "description": "ledger insert without skipDuplicates (the mock checks the option; the Postgres behaviour is covered by the bot_decisions integration test)",
     "file": "src/trading/decision-ledger.service.ts",
     "find": "{ data: [data], skipDuplicates: true }",
     "replace": "{ data: [data], skipDuplicates: false }",
@@ -1185,8 +1185,8 @@
     "finding": "reviews#64",
     "description": "Redis-down skip recorded as an ordinary claim miss (silent again)",
     "file": "src/trading/bot.service.ts",
-    "find": "        this.noteDecision(tf, barTime, 'SKIPPED', 'REDIS_DOWN');",
-    "replace": "        this.noteDecision(tf, barTime, 'SKIPPED', 'CLAIM_NOT_ACQUIRED');",
+    "find": "const reason: DecisionReason = this.redis.isReady() ? 'REDIS_ERROR' : 'REDIS_DOWN';",
+    "replace": "const reason: DecisionReason = 'CLAIM_NOT_ACQUIRED';",
     "spec": "src/trading/bot.freshness.spec.ts",
     "tests": [
       "Redis down (strict claim fails closed)"
@@ -1214,6 +1214,126 @@
     "spec": "src/trading/bot.wiring.spec.ts",
     "tests": [
       "the real module graph injects all three"
+    ]
+  },
+  {
+    "id": "M85a",
+    "finding": "reviews#85",
+    "description": "live-price badge aged by the poll instead of the tick timestamp: a frozen price stays LIVE",
+    "file": "public/terminal.js",
+    "find": "    lastTickUpdatedAt = Date.parse(t.updatedAt);",
+    "replace": "    lastTickUpdatedAt = Date.now() + serverClockOffsetMs;",
+    "spec": "src/common/dashboard-feed-badge.spec.ts",
+    "tests": [
+      "a frozen server tick turns the badge stale"
+    ]
+  },
+  {
+    "id": "M85b",
+    "finding": "reviews#85",
+    "description": "409 refusal retried instead of final: the next loop meets our own claim and the alert is lost or late",
+    "file": "src/trading/bot.service.ts",
+    "find": "      return finalForBar; // reviews#85: retrying a 409 only met our own claim, which hid the reason",
+    "replace": "      return false;",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "a 409 refusal is final for the bar"
+    ]
+  },
+  {
+    "id": "M85c",
+    "finding": "reviews#85",
+    "description": "breakout while already holding a position raises a red missed-signal alert",
+    "file": "src/trading/bot-decision.util.ts",
+    "find": "  'POSITION_GUARD', // already holding the one position the strategy allows (reviews#85)\n",
+    "replace": "",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "a breakout while the bot already holds its one position"
+    ]
+  },
+  {
+    "id": "M85d",
+    "finding": "reviews#85",
+    "description": "Redis SET error under strict locks reported as \"already claimed\": silent missed signal",
+    "file": "src/redis/redis.service.ts",
+    "find": "          return 'ERROR';\n        }\n        this.noteFallback(err);",
+    "replace": "          return 'ALREADY_CLAIMED';\n        }\n        this.noteFallback(err);",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "Redis ready but SET errors (OOM / MISCONF)"
+    ]
+  },
+  {
+    "id": "M85e",
+    "finding": "reviews#85",
+    "description": "our own failed attempt hidden behind the quiet \"already claimed\" reason on the retry",
+    "file": "src/trading/bot.service.ts",
+    "find": "ownFailure?.reason ?? 'CLAIM_NOT_ACQUIRED'",
+    "replace": "'CLAIM_NOT_ACQUIRED'",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "a SET that errored but was applied"
+    ]
+  },
+  {
+    "id": "M85f",
+    "finding": "reviews#85",
+    "description": "a Redis claim error falls through to the entry: order sent without a claim",
+    "file": "src/trading/bot.service.ts",
+    "find": "    if (claim === 'ERROR') {",
+    "replace": "    if (claim === 'ERROR' && !this.redis.isReady()) {",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "Redis ready but SET errors (OOM / MISCONF)"
+    ]
+  },
+  {
+    "id": "M85g",
+    "finding": "reviews#85",
+    "description": "dead-man re-armed by every boot sync (restart loop looks alive)",
+    "file": "src/trading/bot.service.ts",
+    "find": "    if (!bootSync && this.freshnessReport?.status === 'fresh') this.pingDeadman('success');",
+    "replace": "    if (this.freshnessReport?.status === 'fresh') this.pingDeadman('success');",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "boot sync of a fresh bar does not ping"
+    ]
+  },
+  {
+    "id": "M85h",
+    "finding": "reviews#85",
+    "description": "stale-data alert marked as sent although the channel refused it",
+    "file": "src/trading/bot.service.ts",
+    "find": "          if (ok && this.staleSinceMs === episode) this.staleAlertSent = true;",
+    "replace": "          if (this.staleSinceMs === episode) this.staleAlertSent = true;",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "an undelivered stale alert is sent again"
+    ]
+  },
+  {
+    "id": "M85i",
+    "finding": "reviews#85",
+    "description": "STALE_DATA text hides that a position is open",
+    "file": "src/trading/bot.service.ts",
+    "find": "${openLiveCount > 0 ? ` · ยังถือไม้อยู่ ${openLiveCount} ไม้` : ''}",
+    "replace": "",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "stale bars while holding a position"
+    ]
+  },
+  {
+    "id": "M85j",
+    "finding": "reviews#85",
+    "description": "security headers dropped from the bootstrap",
+    "file": "src/main.ts",
+    "find": "  applySecurityHeaders(app); // reviews#81",
+    "replace": "  void applySecurityHeaders; // reviews#81",
+    "spec": "src/common/security-headers.spec.ts",
+    "tests": [
+      "main.ts registers the headers before it starts listening"
     ]
   }
 ]

@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DEADMAN_TIMEOUT_MS, DeadmanService } from './deadman.service';
 
-const TOKEN = '0f9a7c2e-1111-4222-8333-944455556666';
+const TOKEN = 'fake-token-for-tests';
 const URL_OK = `https://hc-ping.com/${TOKEN}`;
 
 function svc(url: string | undefined) {

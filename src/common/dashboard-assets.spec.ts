@@ -42,6 +42,7 @@ describe('Dashboard assets: no third-party script, no long-lived API key (review
     const js = read('terminal.js');
     expect(js).not.toMatch(/localStorage\.setItem\(\s*API_KEY_STORAGE/);
     expect(js).toMatch(/sessionStorage\.setItem\(\s*API_KEY_STORAGE/);
+    expect(js).toMatch(/function getApiKey\(\) \{\s*return sessionStorage\.getItem\(API_KEY_STORAGE\)/);
     expect(js).toMatch(/localStorage\.removeItem\(\s*API_KEY_STORAGE\s*\)/);
   });
 });

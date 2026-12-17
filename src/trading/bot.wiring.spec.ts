@@ -13,6 +13,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { BotService } from './bot.service';
 import { DecisionLedgerService } from './decision-ledger.service';
+import { ExecutionAdapterService } from './execution.adapter';
 import { TradingModule } from './trading.module';
 
 // The bot's freshness / ledger / dead-man collaborators are @Optional(): a wiring mistake would not fail
@@ -37,7 +38,11 @@ describe('BotService DI wiring (reviews#57 / #59 / #64)', () => {
   it('the real module graph injects all three, and the bot publishes to the same FreshnessService health reads', async () => {
     const moduleRef = await Test.createTestingModule({
       imports: [
-        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true }),
+        ConfigModule.forRoot({
+          isGlobal: true,
+          ignoreEnvFile: true,
+          load: [() => ({ DEADMAN_PING_URL: 'https://monitor.invalid/fake-token-for-tests' })],
+        }),
         EventEmitterModule.forRoot(),
         FakeInfraModule,
         TradingModule,
@@ -57,6 +62,10 @@ describe('BotService DI wiring (reviews#57 / #59 / #64)', () => {
     expect(bot.deadman).toBeInstanceOf(DeadmanService);
     expect(bot.freshness).toBeInstanceOf(FreshnessService);
     expect(bot.freshness).toBe(health.freshness);
+    // Their own optional dependencies too: without them the ledger would label every row PAPER and the
+    // dead-man would stay disabled (reviews#85).
+    expect((bot.decisions as Record<string, unknown>).execution).toBeInstanceOf(ExecutionAdapterService);
+    expect((bot.deadman as DeadmanService).isEnabled()).toBe(true);
     await moduleRef.close();
   });
 });

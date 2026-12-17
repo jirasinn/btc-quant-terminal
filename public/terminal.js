@@ -17,7 +17,10 @@
   let don10LoSeries = null;
   let replayChart = null;
   let socket = null;
-  let lastTickAt = 0;
+  let lastTickUpdatedAt = null; // server time of the newest price, ms
+  let lastTickHasBook = false;
+  let serverClockOffsetMs = 0; // server clock - browser clock
+  let socketDown = false;
   let lastBotStatus = null;
   let ema50PriceLine = null;
   let lastLiveClosedTrades = null;
@@ -410,10 +413,9 @@
     ch.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
     ch.className = `pill mono ${pct >= 0 ? 'pill-good' : 'pill-bad'}`;
 
-    lastTickAt = Date.now();
-    const ws = $('wsBadge');
-    ws.textContent = t.hasBook ? '● LIVE' : 'SYNC';
-    ws.className = `status-pill ${t.hasBook ? 'live' : ''}`;
+    lastTickUpdatedAt = Date.parse(t.updatedAt);
+    lastTickHasBook = Boolean(t.hasBook);
+    syncFeedBadge();
 
     if (candleSeries && lastCandleBar && Number.isFinite(px)) {
       lastCandleBar.close = px;
@@ -426,6 +428,10 @@
   function updateCountdown() {
     if (!nextH4CloseIso) return;
     const diffMs = new Date(nextH4CloseIso).getTime() - Date.now();
+    if (lastBotStatus?.turtle?.state === 'STALE_DATA') {
+      $('countdownBadge').textContent = 'ข้อมูลแท่งค้าง';
+      return;
+    }
     if (diffMs <= 0) {
       $('countdownBadge').textContent = 'กำลังปิดแท่ง...';
       return;
@@ -526,6 +532,7 @@
     if (st === 'WAITING_D1_DATA') return 'ยังไม่มีไม้ — รอข้อมูลกราฟรายวันให้ครบก่อน (ระหว่างนี้ไม่เข้าไม้)';
     if (st === 'IDLE_SPOT_BEAR') return 'ยังไม่มีไม้ — บอทพักรอขาขึ้นตามแผน (Spot ซื้อได้อย่างเดียว ตลาดใหญ่ยังขาลง)';
     if (st === 'PAUSED') return 'ยังไม่มีไม้ — บอทพักอยู่ จะไม่เปิดไม้ใหม่';
+    if (st === 'STALE_DATA') return 'ยังไม่มีไม้ — ข้อมูลแท่งค้าง สัญญาณอาจไม่เป็นปัจจุบัน';
     if (st === 'CIRCUIT_BREAKER') return 'ยังไม่มีไม้ — บอทหยุดฉุกเฉินอยู่';
     return 'ยังไม่มีไม้ที่เปิดอยู่ — บอทรอแท่งปิดทะลุกรอบตามแผน';
   }
@@ -698,7 +705,10 @@
     $('hi20').textContent = s.turtle.donchianHigh20 ? `$${fmtNum(s.turtle.donchianHigh20)}` : '—';
     $('lo20').textContent = s.turtle.donchianLow20 ? `$${fmtNum(s.turtle.donchianLow20)}` : '—';
 
-    if ($('distLongPill') && s.turtle.state === 'WAITING_D1_DATA') {
+    if ($('distLongPill') && s.turtle.state === 'STALE_DATA') {
+      $('distLongPill').textContent = 'ข้อมูลแท่งค้าง';
+      $('distLongPill').className = 'pill pill-bad mono';
+    } else if ($('distLongPill') && s.turtle.state === 'WAITING_D1_DATA') {
       $('distLongPill').textContent = 'รอข้อมูล D1';
       $('distLongPill').className = 'pill pill-amber mono';
     } else if ($('distLongPill') && idle) {
@@ -1350,30 +1360,43 @@
     if (socket) socket.disconnect();
     if (!window.io) return;
     socket = window.io({ auth: { apiKey: getApiKey() } });
-    socket.on('btc:tick', (t) => renderTick(t));
+    socket.on('btc:tick', (t) => {
+      socketDown = false;
+      renderTick(t);
+    });
     socket.on('position:closed', () => void refreshAll());
     socket.on('bot:activity', () => void loadBotStatus());
     // reviews#40: a wrong/missing key is now rejected in the handshake -> connect_error (not a later event)
     socket.on('connect_error', (err) => {
-      markFeedDown('⚠️ หลุดการเชื่อมต่อ');
+      socketDown = true;
+      syncFeedBadge();
       if (err && err.message === 'Invalid or missing API key') { if ($('apiKeyModal').hidden) openApiKeyModal(); }
     });
-    socket.on('disconnect', () => markFeedDown('⚠️ หลุดการเชื่อมต่อ'));
+    socket.on('disconnect', () => {
+      socketDown = true;
+      syncFeedBadge();
+    });
     socket.on('auth:error', () => { if ($('apiKeyModal').hidden) openApiKeyModal(); });
   }
 
-  // reviews#57: the LIVE badge must not stay green when the feed is gone or frozen
-  function markFeedDown(label) {
+  // reviews#57 / reviews#85: LIVE means a recent price over a working socket. The age comes from the tick's
+  // own server time: the 15 s poll returns the last cached tick even when the feed is frozen.
+  function syncFeedBadge() {
     const ws = $('wsBadge');
-    ws.textContent = label;
     ws.className = 'status-pill';
-  }
-  setInterval(() => {
-    if (lastTickAt && Date.now() - lastTickAt > 20_000) {
-      const at = new Date(lastTickAt).toLocaleTimeString('th-TH', { hour12: false });
-      markFeedDown(`⚠️ ราคาค้าง (อัปเดตล่าสุด ${at})`);
+    if (socketDown) {
+      ws.textContent = '⚠️ หลุดการเชื่อมต่อ';
+    } else if (lastTickUpdatedAt === null) {
+      return;
+    } else if (!(Date.now() + serverClockOffsetMs - lastTickUpdatedAt <= 20_000)) {
+      const at = new Date(lastTickUpdatedAt).toLocaleTimeString('th-TH', { hour12: false });
+      ws.textContent = `⚠️ ราคาค้าง (อัปเดตล่าสุด ${at})`;
+    } else {
+      ws.textContent = lastTickHasBook ? '● LIVE' : 'SYNC';
+      if (lastTickHasBook) ws.className = 'status-pill live';
     }
-  }, 5_000);
+  }
+  setInterval(syncFeedBadge, 5_000);
 
   async function refreshAll() {
     const [overview] = await Promise.all([
@@ -1382,6 +1405,8 @@
       loadBotStatus(),
       loadExecutionPanel(),
     ]);
+    const serverNow = Date.parse(overview?.serverTime);
+    if (Number.isFinite(serverNow)) serverClockOffsetMs = serverNow - Date.now();
     if (overview?.tick) renderTick(overview.tick);
   }
 

@@ -29,7 +29,8 @@ export type DecisionReason =
   | 'STALE_TICK'
   | 'SPREAD_TOO_WIDE'
   | 'REDIS_DOWN' // strict once-key claim failed closed while Redis was not ready
-  | 'CLAIM_NOT_ACQUIRED' // Redis ready but the claim failed: already claimed, or SET errored under strict locks
+  | 'REDIS_ERROR' // Redis ready but the claim SET failed (OOM, MISCONF, timeout) under strict locks
+  | 'CLAIM_NOT_ACQUIRED' // the bar was already claimed elsewhere (e.g. before a restart)
   | 'ENTRY_ERROR' // openBotPosition threw
   | 'IOC_EXPIRED'
   | 'ORDER_REJECTED'
@@ -122,14 +123,14 @@ export class DecisionLedgerService {
 
   /**
    * Read-only diagnosis of an openBotPosition() that returned null (it does not say why). An ENTRY_BUY
-   * row created during the attempt gives the exchange outcome; without one, nothing was sent, so the
+   * row without a position (so not a manual entry that filled meanwhile) created during the attempt gives the exchange outcome; without one, nothing was sent, so the
    * skip was a pre-send guard: open-position guard, bot paused / CB tripped mid-flight, or (by
    * elimination) the venue minimum-size filters.
    */
   async classifyNullEntry(attemptStartedAtMs: number): Promise<{ reason: DecisionReason; detail: string }> {
     try {
       const order = await this.prisma.exchangeOrder.findFirst({
-        where: { venue: this.venue(), role: 'ENTRY_BUY', createdAt: { gte: new Date(attemptStartedAtMs) } },
+        where: { venue: this.venue(), role: 'ENTRY_BUY', positionId: null, createdAt: { gte: new Date(attemptStartedAtMs) } },
         orderBy: { createdAt: 'desc' },
         select: { clientOrderId: true, status: true, rejectReason: true },
       });

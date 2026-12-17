@@ -167,7 +167,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod logs --tail 100 b
 `/api/health` มีช่อง `bars` บอกอายุแท่ง 4 ชม. / D1 ล่าสุดที่บอทประเมินจริง
 - `ok` = แท่งสด · `warming` = เพิ่งเปิด ยังไม่ได้ประเมินแท่งแรก (ไม่เกิน 15 นาที) · ทั้งสองแบบตอบ 200
 - `stale` = แท่งค้าง (ปิดนานเกินรอบแท่ง + 15 นาที) หรือบอทไม่ได้ประเมินเกิน 10 นาที → ตอบ **503** container จะขึ้น `unhealthy`
-- ถ้า btc-terminal `unhealthy` เพราะ `stale` ตอน `up -d` ตัว `line-bot` จะยังไม่ start (รอ healthy) ให้ดู `bars.reasons` และ log ก่อน
+- ถ้า btc-terminal `unhealthy` เพราะ `stale` ให้ดู `bars.reasons` และ log ก่อน · `line-bot` ยัง start ได้ปกติ (รอแค่ btc-terminal เริ่มทำงาน ไม่รอ healthy) จึงยังส่งแจ้งเตือนและรับ `/kill` ได้
 
 ### 3.2 Dead-man switch (ไม่บังคับ แต่แนะนำ · reviews#59)
 บอทที่ค้างเงียบ ๆ ไม่มีใครเตือน จึงให้บริการนอกเครื่องคอยจับเวลาแทน

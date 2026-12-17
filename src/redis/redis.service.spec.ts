@@ -67,4 +67,17 @@ describe('RedisService.acquireOnceKey', () => {
     expect(await lenient.acquireOnceKey('bar:6', 60)).toBe(true);
     expect(await lenient.acquireOnceKey('bar:6', 60)).toBe(false);
   });
+
+  it('claimOnce tells "already claimed" apart from "could not ask Redis" (reviews#85)', async () => {
+    const set = jest.fn().mockResolvedValueOnce('OK').mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('OOM'));
+    const svc = makeService(true, { status: 'ready', set });
+    expect(await svc.claimOnce('bar:7', 60)).toBe('ACQUIRED');
+    expect(await svc.claimOnce('bar:7', 60)).toBe('ALREADY_CLAIMED');
+    expect(await svc.claimOnce('bar:7', 60)).toBe('ERROR');
+    expect(await makeService(true, { status: 'reconnecting' }).claimOnce('bar:7', 60)).toBe('ERROR');
+
+    const memory = makeService(false);
+    expect(await memory.claimOnce('bar:7', 60)).toBe('ACQUIRED');
+    expect(await memory.claimOnce('bar:7', 60)).toBe('ALREADY_CLAIMED');
+  });
 });

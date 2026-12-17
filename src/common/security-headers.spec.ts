@@ -1,6 +1,7 @@
 import { INestApplication, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ServeStaticModule } from '@nestjs/serve-static';
+import { readFileSync } from 'fs';
 import { AddressInfo } from 'net';
 import { join } from 'path';
 import { applySecurityHeaders, CONTENT_SECURITY_POLICY } from './security-headers';
@@ -32,6 +33,13 @@ describe('Security headers on the dashboard (reviews#81)', () => {
 
   afterAll(async () => {
     await app?.close();
+  });
+
+  it('main.ts registers the headers before it starts listening (reviews#85)', () => {
+    const main = readFileSync(join(__dirname, '..', 'main.ts'), 'utf8');
+    const call = main.search(/^ {2}applySecurityHeaders\(app\);/m);
+    expect(call).toBeGreaterThan(0);
+    expect(call).toBeLessThan(main.indexOf('app.listen('));
   });
 
   it('CSP only allows same-origin scripts: no CDN, no inline script, no eval', () => {

@@ -30,4 +30,4 @@ Rules:
 - Pick the mutant a real regression would look like: a removed `await`, a swallowed error (`.catch(() => undefined)`), `>=` → `>`, a dropped clause, a fallback to the old behaviour.
 - One finding can have several entries (one per invariant).
 - Never write a mutant into `src/` by hand to "check a test": CI's `check:guards` rejects leftovers like `&& false`. Use this runner.
-- CI runs the whole registry inside the required `test` job on every PR that changes `src/` or `scripts/mutants/` (a refactor that makes an entry STALE goes red there: re-anchor it in the same PR), plus nightly (`.github/workflows/mutants.yml`). Locally, `--files=<a,b>` runs only the entries whose `file` or `spec` is listed, for a quick check while editing; it is not a gate.
+- CI runs the whole registry inside the required `test` job on every PR that changes `src/`, `public/` or `scripts/mutants/` (a refactor that makes an entry STALE goes red there: re-anchor it in the same PR), plus nightly (`.github/workflows/mutants.yml`). Locally, `--files=<a,b>` runs only the entries whose `file` or `spec` is listed, for a quick check while editing; it is not a gate.

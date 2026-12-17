@@ -23,21 +23,32 @@ export function noSignalReason(s: TurtleH4Snapshot, allowShort: boolean): Decisi
 }
 
 /**
- * Skips that are by design (operator paused / circuit breaker / bar already claimed / boot no-chase) are
- * recorded in the ledger but are not pushed as "missed signal" alerts (reviews#64).
+ * Skips that are by design (operator paused / circuit breaker / bar already claimed / boot no-chase /
+ * already in a position) are recorded in the ledger but are not pushed as "missed signal" alerts (reviews#64).
  */
 export const QUIET_SKIP_REASONS: ReadonlySet<DecisionReason> = new Set<DecisionReason>([
   'CIRCUIT_BREAKER',
   'BOT_PAUSED',
   'CLAIM_NOT_ACQUIRED',
   'BOOT_SYNC_NO_CHASE',
+  'POSITION_GUARD', // already holding the one position the strategy allows (reviews#85)
+]);
+
+/**
+ * Our own failed attempts that may have left the bar's claim set (the SET errored after it was applied,
+ * or the release failed). A later "already claimed" on the same bar must not hide them (reviews#85).
+ */
+export const OWN_CLAIM_FAILURES: ReadonlySet<DecisionReason> = new Set<DecisionReason>([
+  'REDIS_DOWN',
+  'REDIS_ERROR',
+  'ENTRY_ERROR',
 ]);
 
 /**
  * The latest decision for the bar being evaluated; it is written to the ledger only when the bar's
  * watermark advances (retries within the 15 min window only bump `attempts`).
  */
-export type PendingDecision = Omit<DecisionInput, 'decisionDelaySec'> & {
+export type PendingDecision = DecisionInput & {
   outcome: DecisionOutcome;
   reason: DecisionReason;
   ivSec: number;

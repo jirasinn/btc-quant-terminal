@@ -107,8 +107,10 @@ services:
       GOLD_API_KEY: ${BTC_API_KEY:?Set BTC_API_KEY in .env.prod}
       BOT_BRAND_NAME: "BTC QUANT BOT"
     depends_on:
+      # Started, not healthy: stale market data makes btc-terminal unhealthy, and that is exactly when
+      # its alerts and the LINE kill switch need this container (reviews#85).
       btc-terminal:
-        condition: service_healthy
+        condition: service_started
       redis:
         condition: service_healthy
 

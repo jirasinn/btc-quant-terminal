@@ -1,8 +1,8 @@
+import { ConflictException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { CandleBar } from '../market/indicators';
 import { BtcTick, MarketService } from '../market/market.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { BotService } from './bot.service';
 
@@ -71,9 +71,11 @@ function createHarness(
     account?: Record<string, unknown>;
     tfBars?: CandleBar[];
     d1Bars?: CandleBar[];
-    acquireOnceResult?: boolean;
     redisReady?: boolean;
+    /** Replaces the fake Redis SET: (key) => 'OK' | null, or throws like a server error reply. */
+    redisSet?: (key: string) => Promise<'OK' | null>;
     openResult?: unknown;
+    streamEnabled?: boolean;
   } = {},
 ) {
   const account: Record<string, unknown> = {
@@ -91,21 +93,26 @@ function createHarness(
   const bars = { tf: opts.tfBars ?? [], d1: opts.d1Bars ?? [] };
   const keys = new Set<string>();
 
-  const config = { get: jest.fn((_k: string, def?: string) => (def === 'true' ? 'false' : def)) } as unknown as ConfigService;
-  const prisma = { position: { count: jest.fn().mockResolvedValue(0) } } as unknown as PrismaService;
-  const redis = {
-    acquireOnceKey: jest.fn(async (key: string) => {
-      if (opts.acquireOnceResult !== undefined) return opts.acquireOnceResult;
-      if (keys.has(key)) return false;
-      keys.add(key);
-      return true;
-    }),
-    releaseKey: jest.fn(async (key: string) => {
-      keys.delete(key);
-    }),
-    hasKey: jest.fn(async (key: string) => keys.has(key)),
-    isReady: jest.fn(() => opts.redisReady ?? true),
-  } as unknown as RedisService;
+  const config = {
+    get: jest.fn((k: string, def?: string) => (k === 'MARKET_STREAM_ENABLED' ? String(opts.streamEnabled ?? false) : def)),
+  } as unknown as ConfigService;
+  const prisma = { position: { count: jest.fn().mockResolvedValue(0) } };
+  // The real RedisService in production mode (strict locks) over a fake ioredis client.
+  const redis = new RedisService({ get: (k: string, def?: string) => (k === 'STRICT_REDIS_LOCKS' ? 'true' : def) } as unknown as ConfigService);
+  const redisClient = {
+    status: (opts.redisReady ?? true) ? 'ready' : 'reconnecting',
+    set: jest.fn(
+      opts.redisSet ??
+        (async (key: string) => {
+          if (keys.has(key)) return null;
+          keys.add(key);
+          return 'OK';
+        }),
+    ),
+    exists: jest.fn(async (key: string) => (keys.has(key) ? 1 : 0)),
+    del: jest.fn(async (key: string) => (keys.delete(key) ? 1 : 0)),
+  };
+  (redis as unknown as { client: unknown }).client = redisClient;
   const market = {
     getLatest: jest.fn(() => makeTick({ updatedAt: new Date().toISOString() })),
     getUsdThb: jest.fn(() => '34.00'),
@@ -139,7 +146,7 @@ function createHarness(
     bars.tf = tf;
     bars.d1 = d1;
   };
-  return { bot, account, redis, market, trading, freshness, ledger, deadman, setBars };
+  return { bot, prisma, account, keys, redisClient, market, trading, freshness, ledger, deadman, setBars };
 }
 
 const flush = () => new Promise<void>((r) => setImmediate(r));
@@ -149,6 +156,22 @@ const alerts = (h: ReturnType<typeof createHarness>) =>
   h.trading.dispatchAlert.mock.calls.map((c: unknown[]) => c[1] as { event: string; title: string; description: string });
 const recorded = (h: ReturnType<typeof createHarness>) =>
   h.ledger.record.mock.calls.map((c: unknown[]) => c[0] as Record<string, unknown>);
+
+/** Evaluates one flat bar normally, then moves the clock 4 h to 2 min after a breakout bar closed. */
+async function closeBreakoutBarAfterAProcessedBar(h: ReturnType<typeof createHarness>) {
+  useClock(SUMMARY_TIME_MS - 8 * 3600_000);
+  const flat = flatBars(Math.floor(Date.now() / 1000), 120);
+  h.setBars(flat.tfBars, flat.d1Bars);
+  await h.bot.refreshAndEvaluate();
+  jest.setSystemTime(Date.now() + H4 * 1000);
+  const next = breakoutBars(Math.floor(Date.now() / 1000));
+  h.setBars(next.tfBars, next.d1Bars);
+  h.ledger.record.mockClear();
+  h.trading.dispatchAlert.mockClear();
+  h.deadman.ping.mockClear();
+  const barTimeSec = next.tfBars[next.tfBars.length - 1].time;
+  return { barTimeSec, claimKey: `btcqt:turtle:4h:bar:${barTimeSec}` };
+}
 
 function useClock(ms: number) {
   jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] }).setSystemTime(ms);
@@ -209,6 +232,23 @@ describe('BotService stale-bar heartbeat (reviews#57)', () => {
     expect(text).toMatch(/30 พ\.ย\./);
   });
 
+  it.each([
+    ['stale', 107 * 3600],
+    ['fresh', 120],
+  ])('the manual "send now" summary carries the same context as the 21:00 one: %s bars (reviews#85)', async (kind, ageSec) => {
+    useClock(SUMMARY_TIME_MS);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), ageSec);
+    const h = createHarness({ tfBars, d1Bars });
+
+    await h.bot.refreshAndEvaluate();
+    await h.bot.sendDailySummaryNow();
+
+    const [scheduled, manual] = h.trading.sendDailySummary.mock.calls as Array<[boolean, { stale: boolean }]>;
+    expect([scheduled[0], manual[0]]).toEqual([false, true]);
+    expect(manual[1]).toEqual(scheduled[1]);
+    expect(manual[1].stale).toBe(kind === 'stale');
+  });
+
   it('daily summary with fresh bars carries mode, bot state, D1 regime and last bar time (reviews#57)', async () => {
     useClock(SUMMARY_TIME_MS);
     const nowSec = Math.floor(Date.now() / 1000);
@@ -217,11 +257,18 @@ describe('BotService stale-bar heartbeat (reviews#57)', () => {
 
     await h.bot.refreshAndEvaluate();
 
-    const status = h.trading.sendDailySummary.mock.calls[0][1] as { stale: boolean; fields: Array<{ name: string; value: string }> };
+    const status = h.trading.sendDailySummary.mock.calls[0][1] as {
+      state: string;
+      d1RegimeLineTh: string;
+      stale: boolean;
+      fields: Array<{ name: string; value: string }>;
+    };
     expect(status.stale).toBe(false);
+    expect(status.state).toBe('WATCHING');
+    expect(status.d1RegimeLineTh).toContain('ขาขึ้น');
+    expect(status.fields.map((f) => f.name)).toEqual(['ข้อมูลแท่ง', 'โหมด']); // state and D1 are already in the card
     const text = status.fields.map((f) => `${f.name}: ${f.value}`).join('\n');
     expect(text).toContain('BINANCE_TESTNET');
-    expect(text).toContain('BULL');
     expect(text).toContain('4 ธ.ค.');
   });
 
@@ -306,6 +353,72 @@ describe('BotService stale-bar heartbeat (reviews#57)', () => {
     expect(all[1].title).toContain('กลับมา');
   });
 
+  it('stale bars while holding a position: STALE_DATA still says a position is open (reviews#85)', async () => {
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), 107 * 3600);
+    const h = createHarness({ tfBars, d1Bars });
+    await h.bot.refreshAndEvaluate();
+    expect((await h.bot.getBotStatus()).plainStatusTh).not.toContain('ถือไม้');
+
+    h.prisma.position.count.mockResolvedValue(1);
+    const status = await h.bot.getBotStatus();
+    expect(status.turtle.state).toBe('STALE_DATA');
+    expect(status.turtle.openLivePositions).toBe(1);
+    expect(status.plainStatusTh).toContain('ยังถือไม้อยู่ 1 ไม้');
+  });
+
+  it('circuit breaker takes precedence over STALE_DATA, and freshness still reports stale (reviews#85)', async () => {
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), 107 * 3600);
+    const h = createHarness({ tfBars, d1Bars, account: { circuitBreakerTripped: true, circuitBreakerReason: 'DD' } });
+    await h.bot.refreshAndEvaluate();
+    const status = await h.bot.getBotStatus();
+    expect(status.turtle.state).toBe('CIRCUIT_BREAKER');
+    expect(status.freshness.stale).toBe(true);
+  });
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])('no bar evaluated 16 min after boot: stale only when the stream is enabled (%s) (reviews#85)', async (streamEnabled, stale) => {
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const h = createHarness({ streamEnabled });
+    jest.setSystemTime(Date.now() + 16 * 60_000);
+    const status = await h.bot.getBotStatus();
+    expect(status.freshness.stale).toBe(stale);
+    expect(status.turtle.state === 'STALE_DATA').toBe(stale);
+  });
+
+  it('a timeframe switch saved but not evaluated yet is not reported as stale data (reviews#85)', async () => {
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), 3 * 3600); // fresh for 4h, stale if read as 1h
+    const h = createHarness({ tfBars, d1Bars });
+    await h.bot.refreshAndEvaluate();
+    h.account.strategyTimeframe = '1h';
+    expect((await h.bot.getBotStatus()).freshness.stale).toBe(false);
+
+    await h.bot.refreshAndEvaluate(); // the 1h evaluation itself is judged as 1h
+    expect((await h.bot.getBotStatus()).freshness.stale).toBe(true);
+  });
+
+  it('an undelivered stale alert is sent again after 5 min until the channel accepts it, then not repeated (reviews#85)', async () => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), 107 * 3600);
+    const h = createHarness({ tfBars, d1Bars });
+    h.trading.dispatchAlert.mockResolvedValueOnce({ ok: false, error: 'bridge down' });
+
+    const counts: number[] = [];
+    for (let min = 0; min < 12; min += 1) {
+      await h.bot.refreshAndEvaluate();
+      await flush();
+      counts.push(h.trading.dispatchAlert.mock.calls.length);
+      jest.setSystemTime(Date.now() + 60_000);
+    }
+    expect(counts).toEqual([1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]);
+    expect(pings(h, 'fail')).toBe(1);
+  });
+
   it('publishes the evaluated bar times to the health freshness service (reviews#57)', async () => {
     useClock(SUMMARY_TIME_MS - 3 * 3600_000);
     const nowSec = Math.floor(Date.now() / 1000);
@@ -356,6 +469,32 @@ describe('BotService dead-man ping only on real progress (reviews#59)', () => {
 
     expect(pings(h, 'success')).toBe(0);
     expect(pings(h, 'fail')).toBe(1);
+  });
+
+  it('D1 bars recover on an already evaluated 4h bar: the fail ping is cleared by one success ping (reviews#85)', async () => {
+    const h = createHarness();
+    await closeBreakoutBarAfterAProcessedBar(h);
+    await h.bot.refreshAndEvaluate();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fresh = breakoutBars(nowSec);
+    h.deadman.ping.mockClear();
+
+    h.setBars(fresh.tfBars, breakoutBars(nowSec, 120, 3 * D1).d1Bars);
+    await h.bot.refreshAndEvaluate();
+    h.setBars(fresh.tfBars, fresh.d1Bars);
+    await h.bot.refreshAndEvaluate();
+    await h.bot.refreshAndEvaluate();
+
+    expect(h.deadman.ping.mock.calls).toEqual([['fail'], ['success']]);
+  });
+
+  it('boot sync of a fresh bar does not ping: a restart loop must not keep the dead-man green (reviews#85)', async () => {
+    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
+    const { tfBars, d1Bars } = flatBars(Math.floor(Date.now() / 1000), 30 * 60);
+    const h = createHarness({ tfBars, d1Bars });
+    await h.bot.refreshAndEvaluate();
+    expect(recorded(h)).toHaveLength(1); // the bar was synced
+    expect(h.deadman.ping).not.toHaveBeenCalled();
   });
 
   it('a dead-man ping that never resolves does not block refreshAndEvaluate (reviews#59)', async () => {
@@ -422,39 +561,163 @@ describe('BotService decision ledger: one row per evaluated closed bar (reviews#
   });
 
   it('Redis down (strict claim fails closed): retries, then records SKIPPED REDIS_DOWN with attempts, warns and alerts (reviews#64)', async () => {
-    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const { tfBars, d1Bars } = breakoutBars(nowSec);
-    const h = createHarness({ tfBars, d1Bars, acquireOnceResult: false, redisReady: false });
+    const h = createHarness({ redisReady: false });
+    const { barTimeSec } = await closeBreakoutBarAfterAProcessedBar(h);
 
     await h.bot.refreshAndEvaluate();
-    expect(recorded(h)).toHaveLength(0); // not final yet: retried within 15 min
     jest.setSystemTime(Date.now() + 60_000); // the 60 s loop retries
     await h.bot.refreshAndEvaluate();
-    expect(recorded(h)).toHaveLength(0);
+    expect(recorded(h)).toHaveLength(0); // not final yet: retried within 15 min
 
-    // past the 15 min no-chase window the watermark advances and the decision becomes final
+    // past 15 min the last retry still fails, so the watermark advances and the decision becomes final
     jest.setSystemTime(Date.now() + 16 * 60_000);
     await h.bot.refreshAndEvaluate();
 
     const rows = recorded(h);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toEqual(expect.objectContaining({ signal: 'LONG', outcome: 'SKIPPED', reason: 'REDIS_DOWN', attempts: 2 }));
+    // 3 attempts: the third ran past 15 min, so this is the retry timeout and not the boot sync (which adds none)
+    expect(rows[0]).toEqual(expect.objectContaining({ barTimeSec, signal: 'LONG', outcome: 'SKIPPED', reason: 'REDIS_DOWN', attempts: 3 }));
     expect(h.trading.openBotPosition).not.toHaveBeenCalled();
     const status = (await h.bot.getBotStatus()) as unknown as Record<string, any>;
     expect(status.logs.some((l: { level: string; messageEn: string }) => l.level === 'WARN' && /REDIS_DOWN/.test(l.messageEn))).toBe(true);
-    expect(alerts(h).some((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_DOWN'))).toBe(true);
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_DOWN'))).toHaveLength(1);
   });
 
-  it('Redis ready but the claim fails (SET error under strict locks): records SKIPPED CLAIM_NOT_ACQUIRED instead of a silent skip (reviews#64)', async () => {
-    useClock(SUMMARY_TIME_MS - 3 * 3600_000);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const { tfBars, d1Bars } = breakoutBars(nowSec);
-    const h = createHarness({ tfBars, d1Bars, acquireOnceResult: false, redisReady: true });
+  it('Redis ready but SET errors (OOM / MISCONF) under strict locks: retried, logged and alerted as REDIS_ERROR, no order sent (reviews#85)', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const h = createHarness({
+      redisSet: async () => {
+        throw new Error('OOM command not allowed');
+      },
+    });
+    await closeBreakoutBarAfterAProcessedBar(h);
+
+    await h.bot.refreshAndEvaluate();
+    expect(recorded(h)).toHaveLength(0); // not final: an error is not "someone else took the bar"
+    jest.setSystemTime(Date.now() + 16 * 60_000);
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'REDIS_ERROR', attempts: 2 })]);
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_ERROR'))).toHaveLength(1);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('OOM command not allowed'))).toBe(true);
+  });
+
+  it('a SET that errored but was applied: the retry finds the bar claimed, sends nothing and still alerts (reviews#85)', async () => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const set = jest.fn<Promise<'OK' | null>, [string]>().mockRejectedValueOnce(new Error('Command timed out')).mockResolvedValue(null);
+    const h = createHarness({ redisSet: set });
+    await closeBreakoutBarAfterAProcessedBar(h);
+
+    await h.bot.refreshAndEvaluate();
+    jest.setSystemTime(Date.now() + 60_000);
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'REDIS_ERROR', attempts: 2 })]);
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_ERROR'))).toHaveLength(1);
+  });
+
+  it('a transient SET error recovers: the next loop claims the bar and enters exactly once (reviews#85)', async () => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const set = jest.fn<Promise<'OK' | null>, [string]>().mockRejectedValueOnce(new Error('LOADING')).mockResolvedValueOnce('OK').mockResolvedValue(null);
+    const h = createHarness({ redisSet: set });
+    await closeBreakoutBarAfterAProcessedBar(h);
+
+    for (let i = 0; i < 4; i += 1) {
+      await h.bot.refreshAndEvaluate();
+      jest.setSystemTime(Date.now() + 60_000);
+    }
+
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'ENTERED', attempts: 2 })]);
+  });
+
+  it('control: a bar already claimed by someone else is recorded as CLAIM_NOT_ACQUIRED, without an order or an alert (reviews#64)', async () => {
+    const h = createHarness({ redisSet: async () => null });
+    await closeBreakoutBarAfterAProcessedBar(h);
 
     await h.bot.refreshAndEvaluate();
 
-    expect(recorded(h)[0]).toEqual(expect.objectContaining({ outcome: 'SKIPPED', reason: 'CLAIM_NOT_ACQUIRED' }));
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'CLAIM_NOT_ACQUIRED' })]);
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(alerts(h)).toHaveLength(0);
+  });
+
+  it('a 409 refusal is final for the bar: one attempt, ENTRY_ERROR with its message, one alert (reviews#85)', async () => {
+    const h = createHarness();
+    const { claimKey } = await closeBreakoutBarAfterAProcessedBar(h);
+    h.trading.openBotPosition.mockRejectedValue(new ConflictException('venue filters UNVERIFIED'));
+
+    for (let i = 0; i < 3; i += 1) {
+      await h.bot.refreshAndEvaluate();
+      jest.setSystemTime(Date.now() + 60_000);
+    }
+
+    expect(recorded(h)).toEqual([
+      expect.objectContaining({ outcome: 'SKIPPED', reason: 'ENTRY_ERROR', detail: 'venue filters UNVERIFIED', attempts: 1 }),
+    ]);
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('venue filters UNVERIFIED'))).toHaveLength(1);
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    expect(h.keys.has(claimKey)).toBe(true); // the claim stays, so a restart cannot retry the bar either
+  });
+
+  it('control: a 503 releases the claim and the same bar is retried within its window (reviews#70)', async () => {
+    const h = createHarness();
+    await closeBreakoutBarAfterAProcessedBar(h);
+    h.trading.openBotPosition.mockRejectedValueOnce(new ServiceUnavailableException('stale FX'));
+
+    await h.bot.refreshAndEvaluate();
+    expect(recorded(h)).toHaveLength(0);
+    jest.setSystemTime(Date.now() + 60_000);
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'ENTERED', attempts: 2 })]);
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(2);
+  });
+
+  it('a 503 whose claim could not be released keeps its ENTRY_ERROR reason and alert (reviews#85)', async () => {
+    const h = createHarness();
+    await closeBreakoutBarAfterAProcessedBar(h);
+    h.trading.openBotPosition.mockRejectedValue(new ServiceUnavailableException('stale FX'));
+    h.redisClient.del.mockRejectedValue(new Error('ECONNRESET'));
+
+    await h.bot.refreshAndEvaluate();
+    jest.setSystemTime(Date.now() + 60_000);
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)).toEqual([expect.objectContaining({ reason: 'ENTRY_ERROR', detail: 'stale FX', attempts: 2 })]);
+    expect(alerts(h).filter((a) => a.description.includes('ENTRY_ERROR'))).toHaveLength(1);
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+  });
+
+  it('a breakout while the bot already holds its one position is recorded as POSITION_GUARD without an alert (reviews#85)', async () => {
+    const h = createHarness({ openResult: null });
+    await closeBreakoutBarAfterAProcessedBar(h);
+    h.ledger.classifyNullEntry.mockResolvedValue({ reason: 'POSITION_GUARD', detail: '1 open bot position(s)' });
+
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'POSITION_GUARD' })]);
+    expect(alerts(h)).toHaveLength(0);
+  });
+
+  it('a signal still being retried when the timeframe is switched is closed with its own alert and delay (reviews#85)', async () => {
+    const h = createHarness({ redisReady: false });
+    const { barTimeSec } = await closeBreakoutBarAfterAProcessedBar(h);
+    await h.bot.refreshAndEvaluate();
+    expect(recorded(h)).toHaveLength(0);
+
+    jest.setSystemTime(Date.now() + 10 * 60_000);
+    h.account.strategyTimeframe = '1h';
+    const nowSec = Math.floor(Date.now() / 1000);
+    h.setBars(makeClosedBars(30, nowSec - 120, 3600, () => 90_000), breakoutBars(nowSec).d1Bars);
+    await h.bot.refreshAndEvaluate();
+
+    expect(recorded(h)[0]).toEqual(
+      expect.objectContaining({ timeframe: '4h', barTimeSec, reason: 'REDIS_DOWN', attempts: 1, decisionDelaySec: 120 }),
+    );
+    expect(alerts(h).filter((a) => a.description.includes('REDIS_DOWN') && a.description.includes('4 ชม.'))).toHaveLength(1);
   });
 
   it('openBotPosition returns null (IOC expired): records the classified reason and alerts the missed signal (reviews#64)', async () => {

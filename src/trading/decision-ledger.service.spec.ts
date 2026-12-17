@@ -79,7 +79,7 @@ describe('DecisionLedgerService: persistent per-bar decision ledger (reviews#64)
     });
   });
 
-  it('a real decision replaces a STALE_DATA placeholder for the same bar but never overwrites a real decision', async () => {
+  it('after a duplicate insert, only a real decision updates, and only a row whose reason is STALE_DATA', async () => {
     const { prisma, ledger } = makeLedger();
     prisma.botDecision.createMany.mockResolvedValue({ count: 0 });
 
@@ -129,7 +129,7 @@ describe('DecisionLedgerService: persistent per-bar decision ledger (reviews#64)
     await expect(ledger.classifyNullEntry(since)).resolves.toEqual({ reason: 'IOC_EXPIRED', detail: 'ENTRY_BUY eb-1 EXPIRED' });
     expect(prisma.exchangeOrder.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { venue: 'BINANCE_TESTNET', role: 'ENTRY_BUY', createdAt: { gte: new Date(since) } },
+        where: { venue: 'BINANCE_TESTNET', role: 'ENTRY_BUY', positionId: null, createdAt: { gte: new Date(since) } },
         orderBy: { createdAt: 'desc' },
       }),
     );
