@@ -1,0 +1,2 @@
+# Vendored third-party files are pinned by hash (src/common/dashboard-assets.spec.ts): no EOL conversion
+public/vendor/** -text

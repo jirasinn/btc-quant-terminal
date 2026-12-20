@@ -182,6 +182,8 @@ export type BotUiState =
   | 'IN_POSITION'
   | 'WAITING_D1_DATA'
   | 'IDLE_SPOT_BEAR'
+  // reviews#57: set by BotService (not resolveBotUiState) when the evaluated bars are stale
+  | 'STALE_DATA'
   | 'WATCHING';
 
 export interface BotStatusCopyInput {
@@ -304,6 +306,8 @@ export function botStateHeadlineTh(state: BotUiState, cbReason?: string | null):
       return '📈 กำลังถือไม้';
     case 'WAITING_D1_DATA':
       return '⏳ รอข้อมูลรายวัน (ยังไม่เข้าไม้)';
+    case 'STALE_DATA':
+      return '⚠️ ข้อมูลตลาดค้าง (บอทไม่ได้ประเมินแท่งใหม่)';
     case 'IDLE_SPOT_BEAR':
       return '⏸ พักรอขาขึ้น (Spot ซื้อได้อย่างเดียว)';
     default:

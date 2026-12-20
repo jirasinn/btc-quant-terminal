@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { configuredApiKey, isProduction, productionApiKeyProblem } from './common/api-key.guard';
 import { resolveAllowedOrigins } from './common/cors.config';
+import { applySecurityHeaders } from './common/security-headers';
 import { GLOBAL_VALIDATION_PIPE_OPTIONS } from './common/validation.config';
 
 async function bootstrap() {
@@ -20,6 +21,7 @@ async function bootstrap() {
   }
 
   const port = Number(process.env.PORT ?? 3006);
+  applySecurityHeaders(app); // reviews#81: CSP script-src 'self' (+ nosniff, no framing)
   app.setGlobalPrefix('api');
   app.enableCors({
     origin: resolveAllowedOrigins(),

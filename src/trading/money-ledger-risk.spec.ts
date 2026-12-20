@@ -428,10 +428,10 @@ describe('#70 FX basis and stale-FX entry block', () => {
     const svc = newService(prisma, market);
     const keys = new Set<string>();
     const redis = {
-      acquireOnceKey: jest.fn(async (k: string) => {
-        if (keys.has(k)) return false;
+      claimOnce: jest.fn(async (k: string) => {
+        if (keys.has(k)) return 'ALREADY_CLAIMED';
         keys.add(k);
-        return true;
+        return 'ACQUIRED';
       }),
       releaseKey: jest.fn(async (k: string) => {
         keys.delete(k);

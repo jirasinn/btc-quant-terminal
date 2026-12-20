@@ -1,7 +1,7 @@
 name: Regression mutants
 
 # Re-introduces the shape of every fixed review finding (scripts/mutants/registry.json) in a
-# temp copy and requires the guarding tests to fail. PRs that touch src/ or the registry run it
+# temp copy and requires the guarding tests to fail. PRs that touch src/, public/ or the registry run it
 # inside the required `test` job (ci.yml); this workflow is the nightly backstop. A red run means a test that used to
 # guard a fixed bug no longer does (or an entry needs re-anchoring after a refactor).
 on:

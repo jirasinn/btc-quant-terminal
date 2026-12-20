@@ -2,6 +2,9 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 
+/** ERROR: strict locks and the claim could not be decided (Redis down, or SET failed). Never a claim. */
+export type OnceClaim = 'ACQUIRED' | 'ALREADY_CLAIMED' | 'ERROR';
+
 /**
  * Redis is used only for coordination state that is safe to lose or rebuild:
  *  - one-time claims (daily-summary dedupe / retry back-off)
@@ -79,23 +82,31 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
    * Redis down: strict mode → false (fail closed); otherwise an in-process claim.
    */
   async acquireOnceKey(key: string, ttlSeconds = 129_600): Promise<boolean> {
+    return (await this.claimOnce(key, ttlSeconds)) === 'ACQUIRED';
+  }
+
+  /** acquireOnceKey that tells "someone else holds it" apart from "could not ask Redis" (reviews#85). */
+  async claimOnce(key: string, ttlSeconds = 129_600): Promise<OnceClaim> {
     if (this.isReady()) {
       try {
         const res = await this.client!.set(key, '1', 'EX', ttlSeconds, 'NX');
-        return res === 'OK';
+        return res === 'OK' ? 'ACQUIRED' : 'ALREADY_CLAIMED';
       } catch (err) {
-        if (this.strictLocks) return false;
+        if (this.strictLocks) {
+          this.logger.warn(`Redis SET failed for one-time claim ${key}: ${err instanceof Error ? err.message : String(err)}`);
+          return 'ERROR';
+        }
         this.noteFallback(err);
       }
     } else if (this.strictLocks) {
-      return false;
+      return 'ERROR';
     }
 
     const now = Date.now();
     const item = this.memoryStore.get(key);
-    if (item && item.expiresAt > now) return false;
+    if (item && item.expiresAt > now) return 'ALREADY_CLAIMED';
     this.memoryStore.set(key, { value: '1', expiresAt: now + ttlSeconds * 1000 });
-    return true;
+    return 'ACQUIRED';
   }
 
   /** Whether a key is currently set (Redis, or the in-memory fallback when Redis is down). */

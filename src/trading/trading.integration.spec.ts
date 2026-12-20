@@ -3,6 +3,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import Decimal from 'decimal.js';
 import { MarketService } from '../market/market.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { DecisionInput, DecisionLedgerService } from './decision-ledger.service';
 import { buildDeterministicClientOrderId, ExecutionAdapterService } from './execution.adapter';
 import { PERSONAL_ACCOUNT_ID, TradingService } from './trading.service';
 
@@ -79,6 +80,38 @@ describeIfDb('BTC TradingService Integration (Real PostgreSQL 16 + Triggers)', (
       _sum: { amountThb: true },
     });
     expect(new Decimal(sumRow._sum.amountThb?.toString() ?? '0').toFixed(4)).toBe('0.0000');
+  });
+
+  it('bot_decisions: the first real decision wins, and only a STALE_DATA placeholder is replaced (reviews#85)', async () => {
+    await prisma.botDecision.deleteMany({});
+    const ledger = new DecisionLedgerService(prisma, { getMode: () => 'BINANCE_TESTNET' } as unknown as ExecutionAdapterService);
+    const barTimeSec = Math.floor(Date.now() / 1000 / 14_400) * 14_400 - 14_400;
+    const row = (over: Partial<DecisionInput>): DecisionInput => ({
+      timeframe: '4h',
+      barTimeSec,
+      macroRegime: 'BULL',
+      macroGuardEnabled: true,
+      signal: 'LONG',
+      outcome: 'SKIPPED',
+      reason: 'STALE_DATA',
+      closePrice: 91_200.12,
+      attempts: 1,
+      ...over,
+    });
+
+    expect(await ledger.record(row({ signal: null, closePrice: null }))).toBe(true);
+    expect(await ledger.record(row({ outcome: 'ENTERED', reason: 'ENTERED', positionId: 'pos-1' }))).toBe(true);
+    expect(await ledger.record(row({ reason: 'REDIS_ERROR' }))).toBe(true); // a real duplicate, e.g. after a restart
+    expect(await ledger.record(row({ signal: null, closePrice: null }))).toBe(true);
+    expect(await ledger.record(row({ timeframe: '1h', reason: 'IOC_EXPIRED' }))).toBe(true); // another key
+
+    const rows = await prisma.botDecision.findMany({ where: { barTime: new Date(barTimeSec * 1000) }, orderBy: { timeframe: 'desc' } });
+    expect(rows.map((r) => [r.venue, r.timeframe, r.outcome, r.reason, r.positionId])).toEqual([
+      ['BINANCE_TESTNET', '4h', 'ENTERED', 'ENTERED', 'pos-1'],
+      ['BINANCE_TESTNET', '1h', 'SKIPPED', 'IOC_EXPIRED', null],
+    ]);
+    expect(rows[0].closePrice?.toFixed(2)).toBe('91200.12');
+    await prisma.botDecision.deleteMany({});
   });
 
   it('isolates SIM positions completely from real balances and ledger', async () => {

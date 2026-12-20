@@ -4,7 +4,9 @@ export type WebhookEventKind =
   | 'TRAIL_LOCKED'
   | 'POSITION_CLOSED'
   | 'CIRCUIT_BREAKER'
-  | 'DAILY_SUMMARY';
+  | 'DAILY_SUMMARY'
+  // reviews#57/#64: stale bar data, recovery, and signals that were seen but not taken
+  | 'SYSTEM_WARNING';
 
 export interface WebhookField {
   name: string;

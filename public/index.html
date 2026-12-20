@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bai+Jamjuree:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/terminal.css" />
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/vendor/lightweight-charts/4.2.1/lightweight-charts.standalone.production.js"></script>
   <script src="/socket.io/socket.io.js"></script>
 </head>
 <body>
@@ -106,7 +106,7 @@
           <span id="heroTfBadge" class="pill mono">🛡️ 4 ชม. นิ่ง</span>
           <span id="heroSkimBadge" class="pill mono">แบ่งกำไร: ครึ่ง-ครึ่ง</span>
           <span id="execModeBadge" class="pill mono">โหมด: —</span>
-          <button type="button" class="link-pill" onclick="window.__goPage('settings')">ปรับในตั้งค่า →</button>
+          <button type="button" class="link-pill" data-go-page="settings">ปรับในตั้งค่า →</button>
         </div>
       </div>
 
@@ -575,7 +575,7 @@
   <div id="apiKeyModal" class="modal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="apiKeyTitle">
       <h3 id="apiKeyTitle">กรอกรหัสเข้าใช้งาน (API Key)</h3>
-      <p class="hint">ตรงกับค่า <code>BTC_API_KEY</code> บน Server (บันทึกไว้ในเบราว์เซอร์ครั้งเดียว)</p>
+      <p class="hint">ตรงกับค่า <code>BTC_API_KEY</code> บน Server · จำไว้เฉพาะแท็บนี้ ปิดแท็บหรือปิดเบราว์เซอร์แล้วต้องกรอกใหม่ (ไม่เก็บถาวรในเครื่อง)</p>
       <input id="apiKeyInput" type="password" class="mono" aria-labelledby="apiKeyTitle" placeholder="วาง API_KEY ที่นี่..." />
       <div class="btn-row" style="justify-content:flex-end;margin-top:8px">
         <button id="closeApiKeyBtn" class="btn btn-outline btn-sm">ปิด</button>
