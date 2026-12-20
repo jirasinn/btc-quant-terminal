@@ -1494,5 +1494,17 @@
     "tests": [
       "sends one CIRCUIT_BREAKER alert with both the cause and the restored SL"
     ]
+  },
+  {
+    "id": "M86a",
+    "finding": "reviews#86",
+    "description": "running-bot 15-min no-chase guard disabled: enters on hours-old breakout bar after an outage",
+    "file": "src/trading/bot.service.ts",
+    "find": "      if (preEntryAgeSec > 15 * 60) {",
+    "replace": "      if (preEntryAgeSec > 1e9) {",
+    "spec": "src/trading/bot.freshness.spec.ts",
+    "tests": [
+      "after a data outage, skips a breakout bar already >15 min old without entering while ratcheting trailing stops (reviews#86)"
+    ]
   }
 ]

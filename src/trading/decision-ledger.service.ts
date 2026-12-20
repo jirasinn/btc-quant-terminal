@@ -23,6 +23,7 @@ export type DecisionReason =
   | 'NO_ATR'
   // a signal existed but no position was opened
   | 'BOOT_SYNC_NO_CHASE' // first bar after boot / timeframe switch was older than 15 min: not chased
+  | 'STALE_BAR_NO_CHASE' // running bot saw a closed bar already older than 15 min (e.g. after data outage): not chased
   | 'CIRCUIT_BREAKER' // circuit breaker tripped (the kill switch trips it too)
   | 'BOT_PAUSED' // botEnabled / turtleEnabled off
   | 'NO_BOOK'
