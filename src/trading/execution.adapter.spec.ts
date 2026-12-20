@@ -6068,6 +6068,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
 
   const fastPolls = (svc: TradingService) => {
     (svc as any).slPlacementPollDelaysMs = [0, 0, 0];
+    (svc as any).slCancelConfirmDelaysMs = [0, 0, 0];
     (svc as any).unknownOrderPollDelaysMs.splice(0, 3, 0, 0, 0);
     (svc as any).retryBaseDelayMs = 60_000;
   };
@@ -6325,7 +6326,8 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         queryOrderByClientId: jest.fn(async (_s: string, qcid: string) => {
           if (qcid !== cid) return { kind: 'not_found' };
           slQueries++;
-          if (slQueries === 2) throw new BadRequestException('Binance 503 on re-query');
+          // every check after the cancel fails (reviews#87 tolerates fewer); the recovery query after them works
+          if (slQueries >= 2 && slQueries <= 4) throw new BadRequestException('Binance 503 on re-query');
           return { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 501, clientOrderId: cid, status: slQueries === 1 ? 'NEW' : 'CANCELED', origQty: '0.00200', executedQty: '0' } };
         }),
         cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
@@ -6370,7 +6372,8 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         queryOrderByClientId: jest.fn(async (_s: string, qcid: string) => {
           if (qcid !== cid) return { kind: 'not_found' };
           slQueries++;
-          if (slQueries === 2) throw new BadRequestException('Binance 503 on re-query');
+          // every check after the cancel fails (reviews#87 tolerates fewer); the recovery query after them works
+          if (slQueries >= 2 && slQueries <= 4) throw new BadRequestException('Binance 503 on re-query');
           return { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 502, clientOrderId: cid, status: slQueries === 1 ? 'NEW' : 'CANCELED', origQty: '0.00200', executedQty: '0' } };
         }),
         cancelOrderByClientId: jest.fn().mockResolvedValue({ canceled: true }),
@@ -7471,5 +7474,167 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
     const texts = alertSpy.mock.calls.map((c: any) => `${c[1]?.title ?? ''} | ${c[1]?.description ?? ''}`);
     expect(texts.some((t) => t.includes('ยังมี SL บน Binance') && t.includes(`มี SL บน Binance: ${SL}`))).toBe(true);
     trading.onModuleDestroy();
+  });
+
+  describe('reviews#87 a close waits for the canceled SL to be confirmed final before it sells', () => {
+    type SlState = { status: string; executedQty?: string; cumQuote?: string } | Error | 'not_found';
+    /** states[0] answers the query before the cancel, states[1..] the checks after it; the last one repeats. */
+    function setup87(states: SlState[], opts: { cancel?: jest.Mock } = {}) {
+      const posId = 'pos-87';
+      const cid = `sl_${posId}_S`;
+      const prisma = makeB5Prisma({
+        positions: [makeLivePosB5(posId)],
+        exchangeOrders: [{
+          id: 'eo-sl-87', positionId: posId, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'INITIAL_SL', side: 'SELL',
+          clientOrderId: cid, status: 'NEW', origQty: new Decimal('0.00200'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+          createdAt: new Date('2026-12-10T00:00:01.000Z'),
+        }],
+        stopEvents: [{ id: 'se-87', positionId: posId, stopLoss: new Decimal('95000.00'), stopClientOrderId: cid, effectiveFrom: new Date('2026-12-10T00:00:00.000Z'), createdAt: new Date('2026-12-10T00:00:00.000Z') }],
+      });
+      const market = { getLatest: jest.fn(() => makeTickB5('96500.00', '96501.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+      const trace: string[] = [];
+      let n = 0;
+      const exec = {
+        ...execBase(),
+        queryOrderByClientId: jest.fn(async (_s: string, qcid: string) => {
+          if (qcid !== cid) return { kind: 'not_found' };
+          const st = states[Math.min(n++, states.length - 1)];
+          trace.push(st instanceof Error ? 'error' : st === 'not_found' ? st : st.status);
+          if (st instanceof Error) throw st;
+          if (st === 'not_found') return { kind: 'not_found' };
+          return { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 870, clientOrderId: cid, status: st.status, origQty: '0.00200', executedQty: st.executedQty ?? '0', cummulativeQuoteQty: st.cumQuote ?? '0' } };
+        }),
+        cancelOrderByClientId: opts.cancel ?? jest.fn(async () => ({ canceled: true })),
+        executeSpotOrder: jest.fn(async (req: any) => {
+          trace.push('SELL');
+          return {
+            mode: 'BINANCE_TESTNET', exchangeOrderId: '871', clientOrderId: req.clientOrderId, status: 'FILLED',
+            executedQtyBtc: req.quantityBtc, netReceivedQtyBtc: req.quantityBtc, avgFillPriceUsd: '96500.00',
+            cumQuoteUsd: new Decimal(req.quantityBtc).mul('96500').toFixed(2), commissionUsd: '0.19', signalPriceUsd: req.signalPriceUsd,
+            slippageBps: '0.00', latencyMs: 5, rawFillsCount: 1, executedAt: new Date().toISOString(),
+          };
+        }),
+        placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+          mode: 'BINANCE_TESTNET', exchangeOrderId: '872', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '0', status: 'NEW',
+        })),
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      fastPolls(trading);
+      const alertSpy = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const breakerAlerts = () => alertSpy.mock.calls.map((c: any) => c[1]).filter((a: any) => a.event === 'CIRCUIT_BREAKER');
+      return { posId, cid, prisma, exec, trading, trace, breakerAlerts };
+    }
+
+    it.each<[string, SlState[], string[]]>([
+      ['a stale NEW', [{ status: 'NEW' }, { status: 'NEW' }, { status: 'CANCELED' }], ['NEW', 'NEW', 'CANCELED', 'SELL']],
+      ['one failed query', [{ status: 'NEW' }, new BadRequestException('query 503'), { status: 'CANCELED' }], ['NEW', 'error', 'CANCELED', 'SELL']],
+    ])('closes normally when the first check after the cancel is %s and the next says CANCELED', async (_label, states, expectedTrace) => {
+      const { posId, prisma, exec, trading, trace } = setup87(states);
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(trace).toEqual(expectedTrace);
+      expect((exec.executeSpotOrder as jest.Mock).mock.calls[0][0].quantityBtc).toBe('0.00200');
+      expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+      const st = prisma.__getState();
+      expect(st.positions[0].closeReason).toBe('MANUAL');
+      expect(st.acc.circuitBreakerTripped).toBe(false);
+      trading.onModuleDestroy();
+    });
+
+    it('closes normally when the cancel reply is lost but the SL is confirmed CANCELED', async () => {
+      const { posId, prisma, trading, trace } = setup87([{ status: 'NEW' }, { status: 'CANCELED' }], {
+        cancel: jest.fn(async () => { throw new BadRequestException('Binance cancelOrder error (504 / code=non-json): Gateway Timeout'); }),
+      });
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(trace).toEqual(['NEW', 'CANCELED', 'SELL']);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(false);
+      trading.onModuleDestroy();
+    });
+
+    it('never sells while every check still says NEW: the close fails, the CB trips and the SL is kept without a second one', async () => {
+      const { posId, cid, prisma, exec, trading } = setup87([{ status: 'NEW' }]);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow(`SL order ${cid} ยังเปิดอยู่หลัง cancel`);
+      // 1 before the cancel + 3 bounded checks + 1 in the inline recovery
+      expect(exec.queryOrderByClientId).toHaveBeenCalledTimes(5);
+      expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+      expect(exec.placeSpotStopLossOrder).not.toHaveBeenCalled();
+      const st = prisma.__getState();
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(st.exchangeOrders.find((eo: any) => eo.clientOrderId === cid)?.status).toBe('NEW');
+      trading.onModuleDestroy();
+    });
+
+    it('never sells when the SL is not found after its cancel: that does not prove it did not fill', async () => {
+      const { posId, prisma, exec, trading } = setup87([{ status: 'NEW' }, 'not_found']);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow(/ยืนยันไม่ได้ว่าจบแล้ว/);
+      expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+
+    it('starts no further check once the time budget is used up', async () => {
+      const { posId, exec, trading } = setup87([{ status: 'NEW' }]);
+      (trading as any).slCancelConfirmBudgetMs = -1;
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      // 1 before the cancel + 1 check + 1 in the inline recovery
+      expect(exec.queryOrderByClientId).toHaveBeenCalledTimes(3);
+      trading.onModuleDestroy();
+    });
+
+    it('an SL that fills completely while waiting closes the position at the SL fill price without a second sell', async () => {
+      const { posId, prisma, exec, trading } = setup87([{ status: 'NEW' }, { status: 'NEW' }, { status: 'FILLED', executedQty: '0.00200', cumQuote: '189.80' }]);
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+      const st = prisma.__getState();
+      expect(st.positions[0].closeReason).toBe('STOP_LOSS');
+      expect(new Decimal(st.positions[0].exitPrice.toString()).toFixed(2)).toBe('94900.00');
+      expect(st.acc.circuitBreakerTripped).toBe(false);
+      trading.onModuleDestroy();
+    });
+
+    it('an SL that fills partly while waiting: only the rest is sold and both fills are booked', async () => {
+      const { posId, cid, prisma, exec, trading } = setup87([
+        { status: 'NEW' },
+        { status: 'PARTIALLY_FILLED', executedQty: '0.00050', cumQuote: '47.45' },
+        { status: 'CANCELED', executedQty: '0.00080', cumQuote: '75.92' },
+      ]);
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(exec.executeSpotOrder).toHaveBeenCalledTimes(1);
+      expect((exec.executeSpotOrder as jest.Mock).mock.calls[0][0].quantityBtc).toBe('0.00120');
+      const st = prisma.__getState();
+      // (75.92 + 0.00120 x 96500) / 0.00200
+      expect(new Decimal(st.positions[0].exitPrice.toString()).toFixed(2)).toBe('95860.00');
+      const sl = st.exchangeOrders.find((eo: any) => eo.clientOrderId === cid);
+      expect(new Decimal(sl.bookedQty.toString()).toFixed(5)).toBe('0.00080');
+      trading.onModuleDestroy();
+    });
+
+    it('a failed close logs the stage and the real error, not only the LINE alert', async () => {
+      const { posId, cid, trading } = setup87([{ status: 'NEW' }]);
+      const errorSpy = jest.spyOn((trading as any).logger, 'error').mockImplementation(() => undefined);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      const lines = errorSpy.mock.calls.map((c: any) => String(c[0]));
+      expect(lines).toContain(`closePosition(${posId}, MANUAL) failed at query_and_cancel_sl: SL order ${cid} ยังเปิดอยู่หลัง cancel`);
+      trading.onModuleDestroy();
+    });
+
+    it('a failed close whose SL is restored inline sends one CIRCUIT_BREAKER alert with both the cause and the restored SL', async () => {
+      const { posId, prisma, trading, breakerAlerts } = setup87([{ status: 'NEW' }, { status: 'NEW' }, { status: 'NEW' }, { status: 'NEW' }, { status: 'CANCELED' }]);
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      const st = prisma.__getState();
+      const rsl = st.exchangeOrders.find((eo: any) => eo.role === 'RESTORE_SL');
+      expect(rsl?.status).toBe('NEW');
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+      const alerts = breakerAlerts();
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0].description).toContain('ยังเปิดอยู่หลัง cancel');
+      expect(alerts[0].description).toContain(`${rsl.clientOrderId} @ $95000.00`);
+      trading.onModuleDestroy();
+    });
   });
 });
