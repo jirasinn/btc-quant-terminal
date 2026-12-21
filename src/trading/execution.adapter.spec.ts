@@ -7637,4 +7637,73 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
   });
+
+  describe('reviews#89 a filled BUY whose booking failed is never bought a second time', () => {
+    function setup89() {
+      const prisma = makeB5Prisma({ acc: { botPeakEquityThb: new Decimal('10000') } });
+      const market = {
+        getLatest: jest.fn(() => makeTickB5('95000.00', '95001.00')), getUsdThb: jest.fn().mockReturnValue('34.00'),
+        isFxStale: jest.fn(() => false), getFxUpdatedAt: jest.fn(() => new Date().toISOString()),
+      } as unknown as MarketService;
+      const exec = {
+        ...execBase(),
+        getSpotSymbolFilters: jest.fn().mockResolvedValue(SPOT_FILTERS_OK),
+        getExchangeBalances: jest.fn().mockResolvedValue({ mode: 'BINANCE_TESTNET', balances: [{ asset: 'USDT', free: '100000', locked: '0' }] }),
+        executeSpotOrder: jest.fn(async (req: any) => ({
+          mode: 'BINANCE_TESTNET', exchangeOrderId: '8901', clientOrderId: req.clientOrderId, status: 'FILLED',
+          executedQtyBtc: req.quantityBtc, netReceivedQtyBtc: req.quantityBtc, avgFillPriceUsd: '95001.00',
+          cumQuoteUsd: new Decimal(req.quantityBtc).mul('95001').toFixed(2), commissionUsd: '0', commission: '0', commissionAsset: 'USDT',
+          signalPriceUsd: req.signalPriceUsd, slippageBps: '0.00', latencyMs: 5, rawFillsCount: 1, executedAt: new Date().toISOString(),
+        })),
+        placeSpotStopLossOrder: jest.fn(async (req: any) => ({
+          mode: 'BINANCE_TESTNET', exchangeOrderId: '8902', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '0', status: 'NEW',
+        })),
+      } as unknown as ExecutionAdapterService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), exec);
+      fastPolls(trading);
+      jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const enter = () =>
+        trading.openBotPosition({ rule: 'TURTLE_H4', side: 'LONG', entryPrice: '95001.00', slDistanceUsd: 2000, setupTag: 't89', entryNote: 'n89' });
+      const buys = () => (exec.executeSpotOrder as jest.Mock).mock.calls.filter((c: any) => c[0].side === 'BUY').length;
+      /** Postgres drops out right after the fill: the booking and the circuit-breaker write both fail once. */
+      const failBookingAndBreaker = () => {
+        prisma.$transaction.mockRejectedValueOnce(new Error('server closed the connection'));
+        prisma.paperAccount.update.mockRejectedValueOnce(new Error('server closed the connection'));
+      };
+      return { prisma, trading, enter, buys, failBookingAndBreaker };
+    }
+
+    it('reports the failed booking as a final 409, so the bot keeps its bar claim', async () => {
+      const { trading, enter, buys, failBookingAndBreaker } = setup89();
+      failBookingAndBreaker();
+      const err = await enter().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect((err as Error).message).toContain('server closed the connection');
+      expect(buys()).toBe(1);
+      trading.onModuleDestroy();
+    });
+
+    it('refuses the next entry and trips the CB while a filled BUY has no position, even if the first CB write failed', async () => {
+      const { prisma, trading, enter, buys, failBookingAndBreaker } = setup89();
+      failBookingAndBreaker();
+      await enter().catch(() => undefined);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(false);
+      await expect(enter()).rejects.toBeInstanceOf(ConflictException);
+      expect(buys()).toBe(1);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+
+    it('control: an expired BUY with no fill does not block the next entry', async () => {
+      const { prisma, trading, enter, buys } = setup89();
+      prisma.__getState().exchangeOrders.push({
+        id: 'eo-old', positionId: null, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'ENTRY_BUY', side: 'BUY', clientOrderId: 'eb_old',
+        status: 'EXPIRED', origQty: new Decimal('0.001'), executedQty: new Decimal(0), bookedQty: new Decimal(0), createdAt: new Date(),
+      });
+      prisma.$transaction.mockRejectedValueOnce(new Error('stop after the BUY')); // only the BUY matters here
+      await enter().catch(() => undefined);
+      expect(buys()).toBe(1);
+      trading.onModuleDestroy();
+    });
+  });
 });
