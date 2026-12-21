@@ -1663,6 +1663,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           }).catch((alertErr) =>
             this.logger.warn(`Orphan fill alert failed: ${alertErr instanceof Error ? alertErr.message : String(alertErr)}`),
           );
+          // 409 = final for this bar: any other error makes the bot release its claim and buy again (reviews#89)
+          throw new ConflictException(
+            `ซื้อ ${preExecuted.netReceivedQtyBtc} BTC สำเร็จแต่บันทึก DB ไม่สำเร็จ (${preExecuted.clientOrderId}): ${errMsg}`,
+            { cause: txErr },
+          );
         }
         throw txErr;
       }
@@ -1734,6 +1739,22 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             `Unresolved ENTRY_BUY intents: ${ids}`,
           );
           throw new ConflictException(`พบคำสั่งซื้อค้างสถานะ ${ids} — ปฏิเสธการเปิดไม้ซ้ำ`);
+        }
+        // A BUY that filled but never got a position (reviews#89). Reconcile trips on the same rows, up to 5 min later.
+        const unbookedEntry = (
+          await this.prisma.exchangeOrder.findMany({
+            where: { venue: targetVenue, role: 'ENTRY_BUY', positionId: null, executedQty: { gt: 0 } },
+          })
+        ).filter((o) => !o.positionId && new Decimal(o.executedQty?.toString() ?? '0').gt(0));
+        if (unbookedEntry.length > 0) {
+          const ids = unbookedEntry.map((o) => o.clientOrderId).join(', ');
+          await this.tripUnprotectedStopBreaker(
+            preAcc,
+            '🚨 พบคำสั่งซื้อที่ fill แล้วแต่ไม่มีไม้ในระบบ',
+            `ปฏิเสธการซื้อซ้ำจนกว่าจะตรวจคำสั่ง: ${ids}`,
+            `Filled ENTRY_BUY without a position: ${ids}`,
+          );
+          throw new ConflictException(`คำสั่งซื้อ ${ids} fill แล้วแต่ไม่มีไม้ในระบบ — ปฏิเสธการเปิดไม้ซ้ำ`);
         }
 
         if (params.liveGuards) {

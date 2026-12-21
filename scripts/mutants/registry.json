@@ -1508,6 +1508,42 @@
     ]
   },
   {
+    "id": "M89a",
+    "finding": "reviews#89",
+    "description": "a failed booking of a filled BUY is rethrown as a retryable error, so the bot releases its bar claim",
+    "file": "src/trading/trading.service.ts",
+    "find": "          throw new ConflictException(\n            `ซื้อ ${preExecuted.netReceivedQtyBtc} BTC",
+    "replace": "          throw new ServiceUnavailableException(\n            `ซื้อ ${preExecuted.netReceivedQtyBtc} BTC",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "reports the failed booking as a final 409"
+    ]
+  },
+  {
+    "id": "M89b",
+    "finding": "reviews#89",
+    "description": "a filled BUY without a position no longer blocks the next BUY",
+    "file": "src/trading/trading.service.ts",
+    "find": "        if (unbookedEntry.length > 0) {",
+    "replace": "        if (unbookedEntry.length > 1e9) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses the next entry and trips the CB while a filled BUY has no position"
+    ]
+  },
+  {
+    "id": "M89c",
+    "finding": "reviews#89",
+    "description": "an expired BUY without a fill blocks every later entry",
+    "file": "src/trading/trading.service.ts",
+    "find": ".filter((o) => !o.positionId && new Decimal(o.executedQty?.toString() ?? '0').gt(0));",
+    "replace": ".filter((o) => !o.positionId);",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "control: an expired BUY with no fill does not block"
+    ]
+  },
+  {
     "id": "M88a",
     "finding": "reviews#88",
     "description": "a cancel reply is ignored again: a lagging NEW makes a canceled SL count as live",
