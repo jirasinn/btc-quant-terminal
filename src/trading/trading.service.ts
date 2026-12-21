@@ -469,7 +469,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    * after it was sent: the POST times out after 8 s and Binance refuses requests older than recvWindow (5 s), so 60 s
    * leaves a wide margin for a late match before a full-qty RESTORE_SL is sent for BTC that may be sold.
    */
-  private unknownExitSettleMs = 60_000;
+  private unknownOrderSettleMs = 60_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -1636,6 +1636,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             orphanSlStop,
             finalEntry.toFixed(2),
             targetVenue,
+            preExecuted.clientOrderId,
           );
           let updatedAcc: PaperAccount | null = null;
           try {
@@ -1907,7 +1908,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             maxSlippageBps: maxSlipBps,
             timeInForce: 'FOK',
           });
-          await this.syncOrderIntentFromExecResult(intent.id, execRes);
+          // The reply is the truth: a failed row save must not hide a fill from the booking below (reviews#90)
+          await this.syncOrderIntentFromExecResult(intent.id, execRes).catch((saveErr) => {
+            this.logger.error(`Saving ENTRY_BUY ${intent.clientOrderId} failed: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+            this.scheduleReconcileRetry();
+          });
         } catch (err) {
           if (err instanceof ExchangeOrderRejectedError) {
             await this.prisma.exchangeOrder.update({
@@ -1916,10 +1921,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             });
             throw err;
           }
-          await this.prisma.exchangeOrder.update({
-            where: { id: intent.id },
-            data: { status: 'UNKNOWN', rejectReason: err instanceof Error ? err.message.slice(0, 240) : 'UNKNOWN' },
-          });
+          await this.prisma.exchangeOrder
+            .update({
+              where: { id: intent.id },
+              data: { status: 'UNKNOWN', rejectReason: err instanceof Error ? err.message.slice(0, 240) : 'UNKNOWN' },
+            })
+            .catch((saveErr) => {
+              // The row stays PENDING, which blocks entries as well; the poll below still has to run
+              this.logger.error(`Marking ENTRY_BUY ${intent.clientOrderId} UNKNOWN failed: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+            });
           const polled = await this.pollUnknownOrder(
             PRIMARY_SYMBOL,
             intent.clientOrderId,
@@ -1948,6 +1958,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               rejectReason: 'not_found_after_unknown_poll',
             };
           } else {
+            this.scheduleReconcileRetry();
             await this.tripUnprotectedStopBreaker(
               preAcc,
               '🚨 คำสั่งซื้อ BUY ไม่ทราบผล (UNKNOWN) — ล็อกบอททันที!',
@@ -2130,13 +2141,19 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             if (protection.stateUnknown && slCancelProgress.cancelSent) {
               // The old SL may be gone and nothing restores one on an OPEN position: CLOSING hands it to the recovery
               // cycle, which reopens it behind the old SL or a RESTORE_SL once Binance answers (reviews#88)
-              const parked = await this.prisma.position.updateMany({
-                where: { id: pos.id, status: 'OPEN' },
-                data: { status: 'CLOSING' },
-              });
-              if (parked.count === 1) {
-                this.alertedStuckClosingIds.add(pos.id);
-                this.scheduleReconcileRetry();
+              try {
+                const parked = await this.prisma.position.updateMany({
+                  where: { id: pos.id, status: 'OPEN' },
+                  data: { status: 'CLOSING' },
+                });
+                if (parked.count === 1) {
+                  this.alertedStuckClosingIds.add(pos.id);
+                  this.scheduleReconcileRetry();
+                  protection.note = 'สถานะ SL บน Binance ไม่ทราบ — ไม้รอในสถานะ CLOSING ระบบจะตรวจซ้ำและวาง SL คืนอัตโนมัติ ระหว่างนี้ stop ในแอปไม่ทำงาน';
+                }
+              } catch (parkErr) {
+                // The trip and the alert below must still run
+                this.logger.error(`Parking ${pos.id} for SL recovery failed: ${parkErr instanceof Error ? parkErr.message : String(parkErr)}`);
               }
             }
             await this.tripUnprotectedStopBreaker(
@@ -2719,7 +2736,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   const slMayBeGone = slCancelProgress.cancelSent || stage !== 'query_and_cancel_sl';
                   const recovery = slMayBeGone
                     ? await this.tryInlineClosingRecovery(positionId, activeMode)
-                    : { resolved: false, reopened: false, note: 'SL เดิมยังไม่ถูกยกเลิก — ระบบจะ reconcile ใหม่อัตโนมัติ' };
+                    : { resolved: false, reopened: false, note: 'รอบนี้ยังไม่ได้ส่งคำสั่งยกเลิก SL — ระบบจะตรวจ SL บน Binance ใหม่อัตโนมัติ' };
                   const acc = await this.ensureAccount().catch(() => null);
                   await this.tripUnprotectedStopBreaker(
                     acc,
@@ -3729,8 +3746,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           try {
             const lookup = await this.execution!.queryOrderByClientId(eo.symbol, eo.clientOrderId);
             if (lookup.kind === 'not_found') {
-              if (this.isYoungUnknownExit(eo)) {
-                // Not concluded yet: resolveClosingPosition keeps the restore blocked until the settle window passes
+              if (this.isYoungUnknownOrder(eo)) {
+                // Not concluded yet: an exit keeps the restore blocked, a buy keeps entries blocked, until the settle window passes
                 closingRetry = true;
                 continue;
               }
@@ -3763,6 +3780,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   orphanStop,
                   refPrice,
                   activeMode,
+                  eo.clientOrderId,
                 );
               } else {
                 needsRetry = true;
@@ -4149,7 +4167,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         },
       }),
       this.prisma.exchangeOrder.findMany({
-        where: { venue: activeMode, role: 'ENTRY_BUY', status: { in: ['FILLED', 'PARTIALLY_FILLED'] } },
+        // EXPIRED/CANCELED included: a partial fill ends in one of them
+        where: { venue: activeMode, role: 'ENTRY_BUY', status: { in: ['FILLED', 'PARTIALLY_FILLED', 'EXPIRED', 'CANCELED'] } },
       }),
       this.prisma.exchangeOrder.findMany({
         where: {
@@ -4461,10 +4480,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
       if (opts?.flatten) {
         const activeVenue = this.getActiveVenue();
-        const openLive = await this.prisma.position.findMany({
-          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
+        // One read for both states: a position moving OPEN -> CLOSING between two reads would be in neither list
+        const active = await this.prisma.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false, venue: activeVenue },
         });
-        for (const pos of openLive) {
+        for (const pos of active.filter((p) => p.status === 'CLOSING')) {
+          skippedPositions.push(pos.id);
+          results.push({ positionId: pos.id, outcome: 'SKIPPED', error: 'status=CLOSING' });
+        }
+        for (const pos of active.filter((p) => p.status !== 'CLOSING')) {
           try {
             const wsQuote = this.market.getLatest();
             let closed: { status?: string } | null = null;
@@ -5147,8 +5171,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     requestedLimit?: string | null;
     refPriceAtSend?: string | null;
     quoteAgeMs?: number | null;
+    clientOrderId?: string;
   }) {
-    const clientOrderId = buildUniqueIntentClientOrderId(params.prefix, params.side);
+    const clientOrderId = params.clientOrderId ?? buildUniqueIntentClientOrderId(params.prefix, params.side);
     return this.prisma.exchangeOrder.create({
       data: {
         positionId: params.positionId,
@@ -5279,6 +5304,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!lastPollQueryErr && !stillNewOnLast) {
+      if (side === 'BUY') {
+        // A lagging query can miss a real fill (reviews#90): the row stays UNKNOWN, which blocks entries, until the sweep
+        // finds the order or the settle window passes
+        this.scheduleReconcileRetry();
+        return { outcome: 'not_found' };
+      }
       await this.prisma.exchangeOrder.update({
         where: { id: intentId },
         data: { status: 'EXPIRED', rejectReason: 'not_found_after_unknown_poll' },
@@ -5299,6 +5330,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     stopPriceUsd: string;
     maxAttempts?: number;
     limitBufferBps?: number;
+    /** Fixed id for a stop that must exist at most once; needs maxAttempts 1. The narrow-buffer retry uses fallbackClientOrderId. */
+    clientOrderId?: string;
+    fallbackClientOrderId?: string;
   }): Promise<StopLossOrderResult & { intentId: string }> {
     const maxAttempts = params.maxAttempts ?? 2;
     let lastErr: unknown;
@@ -5314,6 +5348,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         origQty: params.quantityBtc,
         requestedLimit,
         refPriceAtSend: params.stopPriceUsd,
+        clientOrderId: params.clientOrderId,
       });
 
       try {
@@ -5355,7 +5390,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 { name: 'Limit ที่ถูกปฏิเสธ', value: `$${requestedLimit}` },
               ],
             }).catch((alertErr) => this.logger.warn(`PERCENT_PRICE alert failed: ${String(alertErr)}`));
-            return this.placeTrackedStopLossOrder({ ...params, limitBufferBps: SL_LIMIT_BUFFER_FALLBACK_BPS });
+            return this.placeTrackedStopLossOrder({
+              ...params,
+              limitBufferBps: SL_LIMIT_BUFFER_FALLBACK_BPS,
+              clientOrderId: params.fallbackClientOrderId,
+            });
           }
           throw err;
         }
@@ -5428,14 +5467,42 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return lastQueryErr ? { outcome: 'still_unknown', lastError: lastQueryErr } : { outcome: 'not_found' };
   }
 
+  /**
+   * One stop per filled BUY (reviews#90). The id comes from the entry id, so the booking path and the sweep (also after
+   * a restart, also with no DB row) ask Binance for the same order, and Binance refuses a second open one with that id.
+   */
   private async placeEmergencyOrphanSl(
     quantityBtc: string,
     stopPriceUsd: string,
     refPriceUsd: string,
     venue: ExecutionVenue,
+    entryClientOrderId: string,
   ): Promise<void> {
     if (!this.execution) return;
     if (!checkSpotStopLossMinNotional(quantityBtc, stopPriceUsd).ok) return;
+    const tag = entryClientOrderId.replace(/^eb_/, '').replace(/_B$/, '');
+    let clientOrderId = buildDeterministicClientOrderId('osl', tag, 'SELL');
+    let fallbackClientOrderId = buildDeterministicClientOrderId('osl', `${tag}n`, 'SELL');
+    let used = false;
+    for (const cid of [clientOrderId, fallbackClientOrderId]) {
+      try {
+        const lookup = await this.execution.queryOrderByClientId(PRIMARY_SYMBOL, cid);
+        if (lookup.kind !== 'found') continue;
+        if (['NEW', 'PARTIALLY_FILLED', 'FILLED'].includes(lookup.order.status)) {
+          this.logger.warn(`ORPHAN_SL ${cid} for ${entryClientOrderId} is already on Binance (${lookup.order.status})`);
+          return;
+        }
+        used = true;
+      } catch (qErr) {
+        // Place it anyway: unprotected BTC is worse, and Binance refuses a duplicate open id
+        this.logger.warn(`ORPHAN_SL lookup ${cid} failed: ${qErr instanceof Error ? qErr.message : String(qErr)}`);
+      }
+    }
+    if (used) {
+      // The earlier stop is off the book (canceled/expired): its id is spent in the DB, so take new ones
+      clientOrderId = buildUniqueIntentClientOrderId('osl', 'SELL');
+      fallbackClientOrderId = buildUniqueIntentClientOrderId('osl', 'SELL');
+    }
     try {
       await this.placeTrackedStopLossOrder({
         positionId: null,
@@ -5446,6 +5513,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         quantityBtc,
         stopPriceUsd,
         maxAttempts: 1,
+        clientOrderId,
+        fallbackClientOrderId,
       });
     } catch (trackedErr) {
       // If DB write failed (e.g. Postgres down), fall back to direct exchange SL so orphan BTC is protected
@@ -5454,7 +5523,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           symbol: PRIMARY_SYMBOL,
           quantityBtc,
           stopPriceUsd,
-          clientOrderId: buildUniqueIntentClientOrderId('osl', 'SELL'),
+          clientOrderId,
         });
       } catch (directErr) {
         this.logger.error(
@@ -5791,12 +5860,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return new Decimal(row.executedQty?.toString() ?? '0').lte(row.bookedQty?.toString() ?? '0');
   }
 
-  /** An UNKNOWN/PENDING EXIT_SELL sent less than unknownExitSettleMs ago: a not_found does not prove it never executed. */
-  private isYoungUnknownExit(row: { role: ExchangeOrderRole; status: ExchangeOrderStatus; createdAt: Date }): boolean {
+  /** An UNKNOWN/PENDING EXIT_SELL or ENTRY_BUY sent less than unknownOrderSettleMs ago: a not_found does not prove it never executed. */
+  private isYoungUnknownOrder(row: { role: ExchangeOrderRole; status: ExchangeOrderStatus; createdAt: Date }): boolean {
     return (
-      row.role === 'EXIT_SELL' &&
+      (row.role === 'EXIT_SELL' || row.role === 'ENTRY_BUY') &&
       (row.status === 'UNKNOWN' || row.status === 'PENDING') &&
-      Date.now() - new Date(row.createdAt).getTime() < this.unknownExitSettleMs
+      Date.now() - new Date(row.createdAt).getTime() < this.unknownOrderSettleMs
     );
   }
 
@@ -5944,7 +6013,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (lookup.kind !== 'found') {
         const r = item.row;
         if (r && r.role === 'EXIT_SELL' && (r.status === 'UNKNOWN' || r.status === 'PENDING')) {
-          if (this.isYoungUnknownExit(r)) {
+          if (this.isYoungUnknownOrder(r)) {
             unresolvedExitCid = item.clientOrderId;
           } else {
             await this.prisma.exchangeOrder.update({

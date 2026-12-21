@@ -961,10 +961,11 @@ describe('#52 boot sweep of a queried orphan BUY', () => {
       ],
     });
     const exec = makeExchange();
-    exec.queryOrderByClientId = jest.fn(async () => ({
-      kind: 'found',
-      order: { symbol: 'BTCUSDT', orderId: 9301, clientOrderId: 'eb_orphan_9_B', status: 'FILLED', origQty: '0.00100', executedQty: '0.00100', cummulativeQuoteQty: '95.00' },
-    }));
+    exec.queryOrderByClientId = jest.fn(async (_s: string, cid: string) =>
+      cid === 'eb_orphan_9_B'
+        ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 9301, clientOrderId: cid, status: 'FILLED', origQty: '0.00100', executedQty: '0.00100', cummulativeQuoteQty: '95.00' } }
+        : { kind: 'not_found' },
+    );
     exec.getMyTrades = jest.fn(async () => [
       { orderId: 9301, price: '95000.00', qty: '0.00100', commission: '0.00000100', commissionAsset: 'BTC' },
     ]);
@@ -974,6 +975,28 @@ describe('#52 boot sweep of a queried orphan BUY', () => {
     expect(exec.getMyTrades).toHaveBeenCalledWith('BTCUSDT', 9301);
     expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
     expect(exec.placeSpotStopLossOrder.mock.calls[0][0].quantityBtc).toBe('0.00099');
+    svc.onModuleDestroy();
+  });
+
+  it('reviews#90 only the order row fails to save after the fill: one position, one INITIAL_SL, and the sweep adds nothing', async () => {
+    const prisma = makeFakePrisma();
+    const exec = makeExchange();
+    exec.queryOrderByClientId = jest.fn(async (_s: string, cid: string) =>
+      cid.startsWith('eb_')
+        ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 5001, clientOrderId: cid, status: 'FILLED', origQty: '0.00150', executedQty: '0.00150', cummulativeQuoteQty: '142.50' } }
+        : { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 5002, clientOrderId: cid, status: 'NEW', origQty: '0.00149', executedQty: '0', cummulativeQuoteQty: '0' } },
+    );
+    exec.getMyTrades = jest.fn(async () => []);
+    exec.getOpenOrders = jest.fn(async () => []);
+    prisma.exchangeOrder.update.mockRejectedValueOnce(new Error('server closed the connection'));
+    const svc = newService(prisma, makeMarket(), exec);
+    expect(await svc.openBotPosition({ rule: 'TURTLE_H4', side: 'LONG', entryPrice: '95001.00', slDistanceUsd: 2000, setupTag: 't', entryNote: 't' })).not.toBeNull();
+    await svc.reconcileMissedStops();
+    expect(exec.executeSpotOrder).toHaveBeenCalledTimes(1);
+    expect(prisma.__state().positions).toHaveLength(1);
+    expect(exec.placeSpotStopLossOrder.mock.calls.map((c: any) => c[0].clientOrderId.split('_')[0])).toEqual(['sl']);
+    expect(prisma.__state().exchangeOrders.find((o: Row) => o.role === 'ENTRY_BUY')?.status).toBe('FILLED');
+    expect(prisma.__state().acc.circuitBreakerTripped).toBeFalsy();
     svc.onModuleDestroy();
   });
 });
