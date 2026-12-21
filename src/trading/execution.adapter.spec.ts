@@ -7637,4 +7637,218 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
   });
+
+  describe('reviews#88 an order Binance canceled never counts as live again, whatever a lagging query says', () => {
+    type EngineOrder = { status: string; origQty: string; executedQty: string; cumQuote: string; stopPrice?: string };
+
+    /**
+     * Fake Binance behind the real adapter. DELETE/POST act on the engine; GET /order answers from a snapshot that
+     * stays frozen while `lag.on` (documented data sources: Matching Engine vs Memory).
+     */
+    function setup88(opts: { onDelete?: (n: number, engine: EngineOrder) => Response | Error | undefined } = {}) {
+      const posId = 'pos-88';
+      const sl = `sl_${posId}_S`;
+      const engine = new Map<string, EngineOrder>([
+        [sl, { status: 'NEW', origQty: '0.00200', executedQty: '0', cumQuote: '0', stopPrice: '95000.00' }],
+      ]);
+      const frozen = new Map([...engine].map(([k, v]) => [k, { ...v }]));
+      const lag = { on: true };
+      const calls: string[] = [];
+      const reply = (body: unknown, status = 200) =>
+        ({ ok: status < 400, status, text: async () => JSON.stringify(body) }) as unknown as Response;
+      const asRaw = (cid: string, o: EngineOrder) => ({
+        symbol: 'BTCUSDT', orderId: 880, clientOrderId: cid, status: o.status, origQty: o.origQty,
+        executedQty: o.executedQty, cummulativeQuoteQty: o.cumQuote, stopPrice: o.stopPrice ?? '0', side: 'SELL',
+      });
+      let deletes = 0;
+      global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
+        const u = new URL(String(url));
+        const method = init?.method ?? 'GET';
+        if (u.pathname !== '/api/v3/order') return reply({ code: -1000, msg: `unexpected ${method} ${u.pathname}` }, 400);
+        const p = u.searchParams.size > 0 ? u.searchParams : new URLSearchParams(String(init?.body ?? ''));
+        if (method === 'GET') {
+          const cid = p.get('origClientOrderId')!;
+          const o = (lag.on ? frozen.get(cid) : undefined) ?? engine.get(cid);
+          return o ? reply(asRaw(cid, o)) : reply({ code: -2013, msg: 'Order does not exist.' }, 400);
+        }
+        if (method === 'DELETE') {
+          const cid = p.get('origClientOrderId')!;
+          const o = engine.get(cid);
+          calls.push(`DELETE ${cid}`);
+          if (!o || o.status !== 'NEW') return reply({ code: -2011, msg: 'Unknown order sent.' }, 400);
+          const forced = opts.onDelete?.(++deletes, o);
+          if (o.status === 'NEW' && !forced) o.status = 'CANCELED';
+          if (forced instanceof Error) throw forced;
+          return forced ?? reply({ ...asRaw(cid, o), origClientOrderId: cid, clientOrderId: 'cancel-request-id', transactTime: Date.now() });
+        }
+        const cid = p.get('newClientOrderId')!;
+        const qty = p.get('quantity')!;
+        const isStop = p.get('type') === 'STOP_LOSS_LIMIT';
+        calls.push(`${isStop ? 'STOP' : 'SELL'} ${qty}`);
+        const placed: EngineOrder = isStop
+          ? { status: 'NEW', origQty: qty, executedQty: '0', cumQuote: '0', stopPrice: p.get('stopPrice')! }
+          : { status: 'FILLED', origQty: qty, executedQty: qty, cumQuote: new Decimal(qty).mul('96500').toFixed(8) };
+        engine.set(cid, placed);
+        return reply({
+          ...asRaw(cid, placed), transactTime: Date.now(),
+          fills: isStop ? [] : [{ price: '96500.00', qty, commission: '0', commissionAsset: 'USDT' }],
+        });
+      }) as unknown as typeof fetch;
+
+      const adapter = new ExecutionAdapterService(
+        makeConfig({
+          EXECUTION_MODE: 'BINANCE_TESTNET', BINANCE_BASE_URL: 'https://testnet.binance.vision',
+          BINANCE_API_KEY: 'key', BINANCE_API_SECRET: 'secret',
+        }),
+      );
+      const prisma = makeB5Prisma({
+        positions: [makeLivePosB5(posId)],
+        exchangeOrders: [{
+          id: 'eo-sl-88', positionId: posId, venue: 'BINANCE_TESTNET', symbol: 'BTCUSDT', role: 'INITIAL_SL', side: 'SELL',
+          clientOrderId: sl, status: 'NEW', origQty: new Decimal('0.00200'), executedQty: new Decimal(0), bookedQty: new Decimal(0),
+          createdAt: new Date('2026-12-10T00:00:01.000Z'),
+        }],
+        stopEvents: [{ id: 'se-88', positionId: posId, stopLoss: new Decimal('95000.00'), stopClientOrderId: sl, effectiveFrom: new Date('2026-12-10T00:00:00.000Z'), createdAt: new Date('2026-12-10T00:00:00.000Z') }],
+      });
+      const market = { getLatest: jest.fn(() => makeTickB5('96500.00', '96501.00')), getUsdThb: jest.fn().mockReturnValue('34.00') } as unknown as MarketService;
+      const trading = new TradingService(prisma as unknown as PrismaService, market, new EventEmitter2(), adapter);
+      fastPolls(trading);
+      const alertSpy = jest.spyOn(trading as any, 'dispatchAlert').mockResolvedValue({ ok: true });
+      const alertTexts = () => alertSpy.mock.calls.map((c: any) => `${c[1]?.title ?? ''} | ${c[1]?.description ?? ''}`);
+      const liveStops = () => [...engine].filter(([, o]) => o.status === 'NEW').map(([cid, o]) => ({ cid, qty: o.origQty }));
+      return { posId, sl, engine, lag, calls, adapter, prisma, trading, alertTexts, liveStops, reply };
+    }
+
+    it('close: the SL is canceled but every query still says NEW: the position is sold and closed, no CB', async () => {
+      const { posId, sl, calls, prisma, trading, liveStops } = setup88();
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(calls).toEqual([`DELETE ${sl}`, 'SELL 0.00200']);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(false);
+      expect(liveStops()).toEqual([]);
+      trading.onModuleDestroy();
+    });
+
+    it('ratchet: the old SL is canceled but every query still says NEW: the new trailing SL is placed, no CB', async () => {
+      const { sl, calls, prisma, trading, liveStops } = setup88();
+      await trading.ratchetTrailingStops(100000, 96000);
+      expect(calls).toEqual([`DELETE ${sl}`, 'STOP 0.00200']);
+      const st = prisma.__getState();
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(new Decimal(st.positions[0].stopLoss.toString()).toFixed(2)).toBe('96000.00');
+      expect(st.acc.circuitBreakerTripped).toBe(false);
+      expect(liveStops()).toHaveLength(1);
+      trading.onModuleDestroy();
+    });
+
+    it('a partial fill reported only by the cancel reply is booked and not sold again', async () => {
+      const { posId, sl, calls, prisma, trading } = setup88({
+        onDelete: (_n, o) => {
+          Object.assign(o, { status: 'CANCELED', executedQty: '0.00080', cumQuote: '75.92' });
+          return undefined;
+        },
+      });
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(calls).toEqual([`DELETE ${sl}`, 'SELL 0.00120']);
+      const row = prisma.__getState().exchangeOrders.find((eo: any) => eo.clientOrderId === sl);
+      expect(new Decimal(row.bookedQty.toString()).toFixed(5)).toBe('0.00080');
+      trading.onModuleDestroy();
+    });
+
+    it('cancel reply lost and queries lag: never sells, never reports an SL, and restores one once the queries catch up', async () => {
+      const { posId, sl, lag, calls, prisma, trading, alertTexts, liveStops } = setup88({
+        onDelete: (_n, o) => {
+          o.status = 'CANCELED';
+          return new Error('socket hang up');
+        },
+      });
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow();
+      expect(calls).toEqual([`DELETE ${sl}`, `DELETE ${sl}`]);
+      let st = prisma.__getState();
+      expect(st.positions[0].status).toBe('CLOSING');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+      expect(alertTexts().some((t) => t.includes('มี SL บน Binance แล้ว'))).toBe(false);
+
+      lag.on = false;
+      await trading.reconcileMissedStops();
+      st = prisma.__getState();
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(calls.slice(2)).toEqual(['STOP 0.00200']);
+      expect(liveStops()).toHaveLength(1);
+      trading.onModuleDestroy();
+    });
+
+    it('cancel reply lost before it reached Binance: the second cancel settles it and the close completes', async () => {
+      const { posId, sl, calls, prisma, trading, reply } = setup88({
+        onDelete: (n) => (n === 1 ? reply('Gateway Timeout', 504) : undefined),
+      });
+      const closed = await trading.closePosition(posId, 'MANUAL');
+      expect(closed?.status).toBe('CLOSED');
+      expect(calls).toEqual([`DELETE ${sl}`, `DELETE ${sl}`, 'SELL 0.00200']);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(false);
+      trading.onModuleDestroy();
+    });
+
+    it('control: an SL whose cancel Binance refused with 5xx both times still counts as live: no sell, no second SL', async () => {
+      const { posId, sl, calls, prisma, trading, reply, liveStops } = setup88({ onDelete: () => reply('Service Unavailable', 503) });
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('503');
+      expect(calls).toEqual([`DELETE ${sl}`, `DELETE ${sl}`]);
+      expect(liveStops()).toEqual([{ cid: sl, qty: '0.00200' }]);
+      const st = prisma.__getState();
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+
+    it('ratchet: cancel reply lost and queries lag: the position waits in CLOSING and gets an SL back once the queries catch up', async () => {
+      const { sl, lag, calls, prisma, trading, liveStops } = setup88({
+        onDelete: (_n, o) => {
+          o.status = 'CANCELED';
+          return new Error('socket hang up');
+        },
+      });
+      await trading.ratchetTrailingStops(100000, 96000);
+      expect(calls).toEqual([`DELETE ${sl}`, `DELETE ${sl}`]);
+      let st = prisma.__getState();
+      expect(st.positions[0].status).toBe('CLOSING');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+
+      lag.on = false;
+      await trading.reconcileMissedStops();
+      st = prisma.__getState();
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(calls.slice(2)).toEqual(['STOP 0.00200']);
+      expect(liveStops()).toHaveLength(1);
+      trading.onModuleDestroy();
+    });
+
+    it('a -2011 for another reason than an unknown order says nothing about the book: the SL still counts as live', async () => {
+      const { posId, sl, prisma, trading, reply, liveStops } = setup88({
+        onDelete: () => reply({ code: -2011, msg: 'This action is disabled on this account.' }, 400),
+      });
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      expect(liveStops()).toEqual([{ cid: sl, qty: '0.00200' }]);
+      expect(prisma.__getState().positions[0].status).toBe('OPEN');
+      trading.onModuleDestroy();
+    });
+
+    it('adapter: NEW before a cancel is passed through; after it the cancel reply wins over NEW, but not over a final answer', async () => {
+      const { sl, engine, lag, adapter } = setup88();
+      const status = async () => {
+        const r = await adapter.queryOrderByClientId('BTCUSDT', sl);
+        return r.kind === 'found' ? `${r.order.clientOrderId}:${r.order.status}` : r.kind;
+      };
+      expect(await status()).toBe(`${sl}:NEW`);
+      await adapter.cancelOrderByClientId('BTCUSDT', sl);
+      expect(await status()).toBe(`${sl}:CANCELED`);
+      const online = global.fetch;
+      global.fetch = jest.fn().mockRejectedValue(new Error('timeout')) as unknown as typeof fetch;
+      expect(await status()).toBe(`${sl}:CANCELED`);
+      global.fetch = online;
+      lag.on = false;
+      engine.get(sl)!.status = 'FILLED';
+      expect(await status()).toBe(`${sl}:FILLED`);
+    });
+  });
 });

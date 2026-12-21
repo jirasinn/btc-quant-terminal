@@ -208,6 +208,12 @@ export interface OpenExchangeOrder {
   status: string;
 }
 
+/** Binance order statuses after which an order can no longer fill. */
+export const FINAL_BINANCE_ORDER_STATUSES: ReadonlySet<string> = new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);
+
+/** Off-book orders remembered per process; the oldest is dropped beyond this. */
+const MAX_OFF_BOOK_ORDERS = 500;
+
 export type QueryOrderResult =
   | { kind: 'found'; order: BinanceSpotOrderRaw }
   | { kind: 'not_found' };
@@ -688,6 +694,12 @@ export function parseBinanceSpotOrderResponse(
 
 @Injectable()
 export class ExecutionAdapterService {
+  /**
+   * Orders the matching engine told us are off the book (reviews#88): the cancel reply when it carried the final state,
+   * else null ("Unknown order", or a reply without the fills). GET /order is served from another data source and can lag behind.
+   */
+  private readonly offBookOrders = new Map<string, BinanceSpotOrderRaw | null>();
+
   private readonly logger = new Logger(ExecutionAdapterService.name);
   private readonly recentExecutions: SpotOrderExecutionResult[] = [];
   private lastReconciliation: ReconciliationReport | null = null;
@@ -1058,7 +1070,40 @@ export class ExecutionAdapterService {
     );
   }
 
+  /**
+   * GET /order, corrected by what a cancel of the same order already proved (reviews#88): an order that is off the
+   * book is never reported as still open. Throws when it is off the book but its fills are not known yet.
+   */
   async queryOrderByClientId(symbol: string, clientOrderId: string): Promise<QueryOrderResult> {
+    const offBook = this.offBookOrders.get(clientOrderId);
+    if (offBook === undefined) return this.fetchOrderByClientId(symbol, clientOrderId);
+
+    let res: QueryOrderResult;
+    try {
+      res = await this.fetchOrderByClientId(symbol, clientOrderId);
+    } catch (err) {
+      if (!offBook) throw err;
+      this.logger.warn(`Query of canceled order ${clientOrderId} failed, using its cancel reply: ${err instanceof Error ? err.message : String(err)}`);
+      return { kind: 'found', order: offBook };
+    }
+    if (res.kind === 'found' && FINAL_BINANCE_ORDER_STATUSES.has(res.order.status)) return res;
+    if (offBook) return { kind: 'found', order: offBook };
+    if (res.kind === 'not_found') return res;
+    throw new BadRequestException(
+      `Order ${clientOrderId} is off the book but the query still answers ${res.order.status}: its fills are not known yet`,
+    );
+  }
+
+  private rememberOffBook(clientOrderId: string, order: BinanceSpotOrderRaw | null): void {
+    // A second cancel answers -2011: it must not erase the final state the first reply carried
+    if (!order && this.offBookOrders.has(clientOrderId)) return;
+    this.offBookOrders.set(clientOrderId, order);
+    if (this.offBookOrders.size > MAX_OFF_BOOK_ORDERS) {
+      this.offBookOrders.delete(this.offBookOrders.keys().next().value!);
+    }
+  }
+
+  private async fetchOrderByClientId(symbol: string, clientOrderId: string): Promise<QueryOrderResult> {
     if (!this.isExchangeMode()) return { kind: 'not_found' };
     const { baseUrl, apiKey, apiSecret } = this.assertExchangeReady();
 
@@ -1336,6 +1381,10 @@ export class ExecutionAdapterService {
     };
   }
 
+  /**
+   * DELETE /order. The reply comes from the matching engine and is the order's final state; it is kept for
+   * queryOrderByClientId. Docs: https://developers.binance.com/docs/binance-spot-api-docs/rest-api/trading-endpoints
+   */
   async cancelOrderByClientId(
     symbol: string,
     clientOrderId: string,
@@ -1356,14 +1405,13 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const { json: payload, rawText } = await this.safeReadJson<{
-      orderId?: number | string;
-      status?: string;
-      code?: number;
-      msg?: string;
-    }>(res);
+    const { json: payload, rawText } = await this.safeReadJson<
+      Partial<BinanceSpotOrderRaw> & { code?: number; msg?: string }
+    >(res);
 
     if (!res.ok) {
+      // -2011 is the generic cancel rejection; only this message says the order is not on the book
+      if (payload?.code === -2011 && /unknown order/i.test(payload.msg ?? '')) this.rememberOffBook(clientOrderId, null);
       if (res.status === 404 || payload?.code === -2011) {
         return { canceled: false };
       }
@@ -1372,6 +1420,10 @@ export class ExecutionAdapterService {
       );
     }
 
+    const carriesFills =
+      payload?.status === 'CANCELED' && Boolean(payload.executedQty) && Boolean(payload.cummulativeQuoteQty) && Boolean(payload.origQty);
+    // The reply's own clientOrderId names the cancel request, not the order
+    this.rememberOffBook(clientOrderId, carriesFills ? { ...(payload as BinanceSpotOrderRaw), clientOrderId } : null);
     return { canceled: true };
   }
 }
