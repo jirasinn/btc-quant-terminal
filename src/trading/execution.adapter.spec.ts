@@ -7696,7 +7696,7 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
 
-    it('reviews#90 the order row cannot be saved right after the fill: the position is still booked and protected', async () => {
+    it('reviews#90 the order row cannot be saved right after the fill: the booking still runs, and when it fails too the fill gets a stop and the CB', async () => {
       const { prisma, exec, trading, enter, buys } = setup89();
       prisma.exchangeOrder.update.mockRejectedValueOnce(new Error('server closed the connection'));
       const booked = jest.fn(async () => {
@@ -7709,6 +7709,86 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       // the booking fails here on purpose: the fill must then get the orphan SL and the CB, not silence
       expect((exec.placeSpotStopLossOrder as jest.Mock).mock.calls).toHaveLength(1);
       expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      trading.onModuleDestroy();
+    });
+
+    /** Binance side of setup89: the filled BUY and every stop sent, with the duplicate-open-id rule. */
+    function withBook(exec: ExecutionAdapterService) {
+      const stops = new Map<string, { status: string; qty: string }>();
+      (exec as any).getMyTrades = jest.fn(async () => []);
+      (exec as any).queryOrderByClientId = jest.fn(async (_s: string, cid: string) => {
+        if (cid.startsWith('eb')) {
+          return { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 8901, clientOrderId: cid, status: 'FILLED', origQty: '0.00147', executedQty: '0.00147', cummulativeQuoteQty: '139.65', side: 'BUY' } };
+        }
+        const o = stops.get(cid);
+        return o
+          ? { kind: 'found', order: { symbol: 'BTCUSDT', orderId: 8902, clientOrderId: cid, status: o.status, origQty: o.qty, executedQty: '0', cummulativeQuoteQty: '0', side: 'SELL' } }
+          : { kind: 'not_found' };
+      });
+      const place = async (req: any) => {
+        if (stops.get(req.clientOrderId)?.status === 'NEW') throw new ExchangeOrderRejectedError('Duplicate order sent.', 400, -2010);
+        stops.set(req.clientOrderId, { status: 'NEW', qty: req.quantityBtc });
+        return { mode: 'BINANCE_TESTNET', exchangeOrderId: '8902', clientOrderId: req.clientOrderId, stopPriceUsd: req.stopPriceUsd, limitPriceUsd: '0', status: 'NEW' };
+      };
+      (exec.placeSpotStopLossOrder as jest.Mock).mockImplementation(place);
+      return { stops, place, live: () => [...stops.values()].filter((o) => o.status === 'NEW').length };
+    }
+
+    it('reviews#90 the order row and the booking both fail: the sweep finds the fill but never adds a second stop', async () => {
+      const { prisma, exec, trading, enter } = setup89();
+      const book = withBook(exec);
+      prisma.exchangeOrder.update.mockRejectedValueOnce(new Error('server closed the connection'));
+      prisma.$transaction.mockRejectedValueOnce(new Error('server closed the connection'));
+      await enter().catch(() => undefined);
+      expect(book.live()).toBe(1);
+      await trading.reconcileMissedStops();
+      expect((prisma.__getState().exchangeOrders.find((eo: any) => eo.role === 'ENTRY_BUY') as any).status).toBe('FILLED');
+      expect(book.stops.size).toBe(1);
+      expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(1);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#90 the stop lands on Binance but its row cannot be saved, and lookups fail: still one stop', async () => {
+      const { prisma, exec, trading, enter } = setup89();
+      const book = withBook(exec);
+      prisma.$transaction.mockRejectedValueOnce(new Error('server closed the connection'));
+      const query = (exec as any).queryOrderByClientId;
+      (exec as any).queryOrderByClientId = jest.fn(async (s: string, cid: string) => {
+        if (cid.startsWith('osl')) throw new Error('timeout');
+        return query(s, cid);
+      });
+      (exec.placeSpotStopLossOrder as jest.Mock).mockImplementationOnce(async (req: any) => {
+        prisma.exchangeOrder.update.mockRejectedValue(new Error('server closed the connection'));
+        return book.place(req);
+      });
+      await enter().catch(() => undefined);
+      expect(exec.placeSpotStopLossOrder).toHaveBeenCalledTimes(2);
+      expect(book.live()).toBe(1);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#90 an orphan stop that was canceled does not count as protection: the sweep places a new one', async () => {
+      const { prisma, exec, trading, enter } = setup89();
+      const book = withBook(exec);
+      prisma.exchangeOrder.update.mockRejectedValueOnce(new Error('server closed the connection'));
+      prisma.$transaction.mockRejectedValueOnce(new Error('server closed the connection'));
+      await enter().catch(() => undefined);
+      [...book.stops.values()][0].status = 'CANCELED';
+      await trading.reconcileMissedStops();
+      expect(book.live()).toBe(1);
+      expect(book.stops.size).toBe(2);
+      trading.onModuleDestroy();
+    });
+
+    it('reviews#90 BUY reply lost while the DB is down: polling still runs, the CB trips and a retry is scheduled', async () => {
+      const { prisma, exec, trading, enter } = setup89();
+      (exec.executeSpotOrder as jest.Mock).mockRejectedValueOnce(new Error('socket hang up'));
+      (exec as any).queryOrderByClientId = jest.fn().mockRejectedValue(new Error('timeout'));
+      prisma.exchangeOrder.update.mockRejectedValueOnce(new Error('server closed the connection'));
+      const retry = jest.spyOn(trading as any, 'scheduleReconcileRetry');
+      await expect(enter()).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.__getState().acc.circuitBreakerTripped).toBe(true);
+      expect(retry).toHaveBeenCalled();
       trading.onModuleDestroy();
     });
 

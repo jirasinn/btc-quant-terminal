@@ -1636,6 +1636,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             orphanSlStop,
             finalEntry.toFixed(2),
             targetVenue,
+            preExecuted.clientOrderId,
           );
           let updatedAcc: PaperAccount | null = null;
           try {
@@ -1920,10 +1921,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             });
             throw err;
           }
-          await this.prisma.exchangeOrder.update({
-            where: { id: intent.id },
-            data: { status: 'UNKNOWN', rejectReason: err instanceof Error ? err.message.slice(0, 240) : 'UNKNOWN' },
-          });
+          await this.prisma.exchangeOrder
+            .update({
+              where: { id: intent.id },
+              data: { status: 'UNKNOWN', rejectReason: err instanceof Error ? err.message.slice(0, 240) : 'UNKNOWN' },
+            })
+            .catch((saveErr) => {
+              // The row stays PENDING, which blocks entries as well; the poll below still has to run
+              this.logger.error(`Marking ENTRY_BUY ${intent.clientOrderId} UNKNOWN failed: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+            });
           const polled = await this.pollUnknownOrder(
             PRIMARY_SYMBOL,
             intent.clientOrderId,
@@ -1952,6 +1958,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               rejectReason: 'not_found_after_unknown_poll',
             };
           } else {
+            this.scheduleReconcileRetry();
             await this.tripUnprotectedStopBreaker(
               preAcc,
               '🚨 คำสั่งซื้อ BUY ไม่ทราบผล (UNKNOWN) — ล็อกบอททันที!',
@@ -3773,6 +3780,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   orphanStop,
                   refPrice,
                   activeMode,
+                  eo.clientOrderId,
                 );
               } else {
                 needsRetry = true;
@@ -4472,17 +4480,15 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
       if (opts?.flatten) {
         const activeVenue = this.getActiveVenue();
-        const waiting = await this.prisma.position.findMany({
-          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSING', isSimulated: false, venue: activeVenue },
+        // One read for both states: a position moving OPEN -> CLOSING between two reads would be in neither list
+        const active = await this.prisma.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: { in: ['OPEN', 'CLOSING'] }, isSimulated: false, venue: activeVenue },
         });
-        for (const pos of waiting.filter((p) => p.status === 'CLOSING')) {
+        for (const pos of active.filter((p) => p.status === 'CLOSING')) {
           skippedPositions.push(pos.id);
           results.push({ positionId: pos.id, outcome: 'SKIPPED', error: 'status=CLOSING' });
         }
-        const openLive = await this.prisma.position.findMany({
-          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
-        });
-        for (const pos of openLive) {
+        for (const pos of active.filter((p) => p.status !== 'CLOSING')) {
           try {
             const wsQuote = this.market.getLatest();
             let closed: { status?: string } | null = null;
@@ -5165,8 +5171,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     requestedLimit?: string | null;
     refPriceAtSend?: string | null;
     quoteAgeMs?: number | null;
+    clientOrderId?: string;
   }) {
-    const clientOrderId = buildUniqueIntentClientOrderId(params.prefix, params.side);
+    const clientOrderId = params.clientOrderId ?? buildUniqueIntentClientOrderId(params.prefix, params.side);
     return this.prisma.exchangeOrder.create({
       data: {
         positionId: params.positionId,
@@ -5323,6 +5330,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     stopPriceUsd: string;
     maxAttempts?: number;
     limitBufferBps?: number;
+    /** Fixed id for a stop that must exist at most once; needs maxAttempts 1. The narrow-buffer retry uses fallbackClientOrderId. */
+    clientOrderId?: string;
+    fallbackClientOrderId?: string;
   }): Promise<StopLossOrderResult & { intentId: string }> {
     const maxAttempts = params.maxAttempts ?? 2;
     let lastErr: unknown;
@@ -5338,6 +5348,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         origQty: params.quantityBtc,
         requestedLimit,
         refPriceAtSend: params.stopPriceUsd,
+        clientOrderId: params.clientOrderId,
       });
 
       try {
@@ -5379,7 +5390,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                 { name: 'Limit ที่ถูกปฏิเสธ', value: `$${requestedLimit}` },
               ],
             }).catch((alertErr) => this.logger.warn(`PERCENT_PRICE alert failed: ${String(alertErr)}`));
-            return this.placeTrackedStopLossOrder({ ...params, limitBufferBps: SL_LIMIT_BUFFER_FALLBACK_BPS });
+            return this.placeTrackedStopLossOrder({
+              ...params,
+              limitBufferBps: SL_LIMIT_BUFFER_FALLBACK_BPS,
+              clientOrderId: params.fallbackClientOrderId,
+            });
           }
           throw err;
         }
@@ -5452,14 +5467,42 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return lastQueryErr ? { outcome: 'still_unknown', lastError: lastQueryErr } : { outcome: 'not_found' };
   }
 
+  /**
+   * One stop per filled BUY (reviews#90). The id comes from the entry id, so the booking path and the sweep (also after
+   * a restart, also with no DB row) ask Binance for the same order, and Binance refuses a second open one with that id.
+   */
   private async placeEmergencyOrphanSl(
     quantityBtc: string,
     stopPriceUsd: string,
     refPriceUsd: string,
     venue: ExecutionVenue,
+    entryClientOrderId: string,
   ): Promise<void> {
     if (!this.execution) return;
     if (!checkSpotStopLossMinNotional(quantityBtc, stopPriceUsd).ok) return;
+    const tag = entryClientOrderId.replace(/^eb_/, '').replace(/_B$/, '');
+    let clientOrderId = buildDeterministicClientOrderId('osl', tag, 'SELL');
+    let fallbackClientOrderId = buildDeterministicClientOrderId('osl', `${tag}n`, 'SELL');
+    let used = false;
+    for (const cid of [clientOrderId, fallbackClientOrderId]) {
+      try {
+        const lookup = await this.execution.queryOrderByClientId(PRIMARY_SYMBOL, cid);
+        if (lookup.kind !== 'found') continue;
+        if (['NEW', 'PARTIALLY_FILLED', 'FILLED'].includes(lookup.order.status)) {
+          this.logger.warn(`ORPHAN_SL ${cid} for ${entryClientOrderId} is already on Binance (${lookup.order.status})`);
+          return;
+        }
+        used = true;
+      } catch (qErr) {
+        // Place it anyway: unprotected BTC is worse, and Binance refuses a duplicate open id
+        this.logger.warn(`ORPHAN_SL lookup ${cid} failed: ${qErr instanceof Error ? qErr.message : String(qErr)}`);
+      }
+    }
+    if (used) {
+      // The earlier stop is off the book (canceled/expired): its id is spent in the DB, so take new ones
+      clientOrderId = buildUniqueIntentClientOrderId('osl', 'SELL');
+      fallbackClientOrderId = buildUniqueIntentClientOrderId('osl', 'SELL');
+    }
     try {
       await this.placeTrackedStopLossOrder({
         positionId: null,
@@ -5470,6 +5513,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         quantityBtc,
         stopPriceUsd,
         maxAttempts: 1,
+        clientOrderId,
+        fallbackClientOrderId,
       });
     } catch (trackedErr) {
       // If DB write failed (e.g. Postgres down), fall back to direct exchange SL so orphan BTC is protected
@@ -5478,7 +5523,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           symbol: PRIMARY_SYMBOL,
           quantityBtc,
           stopPriceUsd,
-          clientOrderId: buildUniqueIntentClientOrderId('osl', 'SELL'),
+          clientOrderId,
         });
       } catch (directErr) {
         this.logger.error(

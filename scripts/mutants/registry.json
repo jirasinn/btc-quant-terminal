@@ -1669,11 +1669,59 @@
     "finding": "reviews#90",
     "description": "kill flatten reports success while a position waits in CLOSING",
     "file": "src/trading/trading.service.ts",
-    "find": "waiting.filter((p) => p.status === 'CLOSING')",
-    "replace": "waiting.filter((p) => p.status === 'OPEN')",
+    "find": "active.filter((p) => p.status === 'CLOSING')",
+    "replace": "active.filter((p) => p.status === 'CLOSED')",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "kill flatten reports a position waiting in CLOSING"
+    ]
+  },
+  {
+    "id": "M90f",
+    "finding": "reviews#90",
+    "description": "the orphan stop gets a random id: the booking path and the sweep each place one",
+    "file": "src/trading/trading.service.ts",
+    "find": "let clientOrderId = buildDeterministicClientOrderId('osl', tag, 'SELL');",
+    "replace": "let clientOrderId = buildUniqueIntentClientOrderId('osl', 'SELL');",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "never adds a second stop"
+    ]
+  },
+  {
+    "id": "M90g",
+    "finding": "reviews#90",
+    "description": "the direct fallback uses another id: a stop whose row cannot be saved is sent twice",
+    "file": "src/trading/trading.service.ts",
+    "find": "          clientOrderId,\n        });\n      } catch (directErr)",
+    "replace": "          clientOrderId: buildUniqueIntentClientOrderId('osl', 'SELL'),\n        });\n      } catch (directErr)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "the stop lands on Binance but its row cannot be saved"
+    ]
+  },
+  {
+    "id": "M90h",
+    "finding": "reviews#90",
+    "description": "a canceled orphan stop counts as protection",
+    "file": "src/trading/trading.service.ts",
+    "find": "['NEW', 'PARTIALLY_FILLED', 'FILLED'].includes(lookup.order.status)",
+    "replace": "['NEW', 'PARTIALLY_FILLED', 'FILLED', 'CANCELED'].includes(lookup.order.status)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "an orphan stop that was canceled does not count"
+    ]
+  },
+  {
+    "id": "M90i",
+    "finding": "reviews#90",
+    "description": "an unknown BUY trips the CB but nothing looks for the fill again",
+    "file": "src/trading/trading.service.ts",
+    "find": "            this.scheduleReconcileRetry();\n            await this.tripUnprotectedStopBreaker(\n              preAcc,",
+    "replace": "            await this.tripUnprotectedStopBreaker(\n              preAcc,",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "BUY reply lost while the DB is down"
     ]
   }
 ]
