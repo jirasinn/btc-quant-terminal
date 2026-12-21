@@ -1427,7 +1427,7 @@
     "id": "M87d",
     "finding": "reviews#87",
     "description": "PARTIALLY_FILLED counts as final, so a fill that lands after it is sold twice",
-    "file": "src/trading/trading.service.ts",
+    "file": "src/trading/execution.adapter.ts",
     "find": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);",
     "replace": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED', 'PARTIALLY_FILLED']);",
     "spec": "src/trading/execution.adapter.spec.ts",
