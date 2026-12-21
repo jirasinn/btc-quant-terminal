@@ -1615,5 +1615,65 @@
     "tests": [
       "ratchet: cancel reply lost and queries lag"
     ]
+  },
+  {
+    "id": "M90a",
+    "finding": "reviews#90",
+    "description": "a BUY that no poll finds is marked EXPIRED at once: a late fill is invisible and can be bought again",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (side === 'BUY') {\n        // A lagging query",
+    "replace": "      if (side !== 'BUY') {\n        // A lagging query",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "BUY reply lost and every poll says not_found"
+    ]
+  },
+  {
+    "id": "M90b",
+    "finding": "reviews#90",
+    "description": "the sweep closes a young unknown BUY as EXPIRED",
+    "file": "src/trading/trading.service.ts",
+    "find": "(row.role === 'EXIT_SELL' || row.role === 'ENTRY_BUY')",
+    "replace": "row.role === 'EXIT_SELL'",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "a BUY still not_found after the settle window"
+    ]
+  },
+  {
+    "id": "M90c",
+    "finding": "reviews#90",
+    "description": "a failed order-row save after the fill skips the booking and the protection",
+    "file": "src/trading/trading.service.ts",
+    "find": "            this.logger.error(`Saving ENTRY_BUY ${intent.clientOrderId} failed: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);\n",
+    "replace": "            throw saveErr;\n",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "the order row cannot be saved right after the fill"
+    ]
+  },
+  {
+    "id": "M90d",
+    "finding": "reviews#90",
+    "description": "a DB error while parking a ratchet position skips the CB and the alert",
+    "file": "src/trading/trading.service.ts",
+    "find": "                // The trip and the alert below must still run\n",
+    "replace": "                if (String(parkErr)) throw parkErr;\n",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "a DB error while parking the position never hides"
+    ]
+  },
+  {
+    "id": "M90e",
+    "finding": "reviews#90",
+    "description": "kill flatten reports success while a position waits in CLOSING",
+    "file": "src/trading/trading.service.ts",
+    "find": "waiting.filter((p) => p.status === 'CLOSING')",
+    "replace": "waiting.filter((p) => p.status === 'OPEN')",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "kill flatten reports a position waiting in CLOSING"
+    ]
   }
 ]

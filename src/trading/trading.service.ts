@@ -469,7 +469,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
    * after it was sent: the POST times out after 8 s and Binance refuses requests older than recvWindow (5 s), so 60 s
    * leaves a wide margin for a late match before a full-qty RESTORE_SL is sent for BTC that may be sold.
    */
-  private unknownExitSettleMs = 60_000;
+  private unknownOrderSettleMs = 60_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -1907,7 +1907,11 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             maxSlippageBps: maxSlipBps,
             timeInForce: 'FOK',
           });
-          await this.syncOrderIntentFromExecResult(intent.id, execRes);
+          // The reply is the truth: a failed row save must not hide a fill from the booking below (reviews#90)
+          await this.syncOrderIntentFromExecResult(intent.id, execRes).catch((saveErr) => {
+            this.logger.error(`Saving ENTRY_BUY ${intent.clientOrderId} failed: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+            this.scheduleReconcileRetry();
+          });
         } catch (err) {
           if (err instanceof ExchangeOrderRejectedError) {
             await this.prisma.exchangeOrder.update({
@@ -2130,13 +2134,19 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             if (protection.stateUnknown && slCancelProgress.cancelSent) {
               // The old SL may be gone and nothing restores one on an OPEN position: CLOSING hands it to the recovery
               // cycle, which reopens it behind the old SL or a RESTORE_SL once Binance answers (reviews#88)
-              const parked = await this.prisma.position.updateMany({
-                where: { id: pos.id, status: 'OPEN' },
-                data: { status: 'CLOSING' },
-              });
-              if (parked.count === 1) {
-                this.alertedStuckClosingIds.add(pos.id);
-                this.scheduleReconcileRetry();
+              try {
+                const parked = await this.prisma.position.updateMany({
+                  where: { id: pos.id, status: 'OPEN' },
+                  data: { status: 'CLOSING' },
+                });
+                if (parked.count === 1) {
+                  this.alertedStuckClosingIds.add(pos.id);
+                  this.scheduleReconcileRetry();
+                  protection.note = 'สถานะ SL บน Binance ไม่ทราบ — ไม้รอในสถานะ CLOSING ระบบจะตรวจซ้ำและวาง SL คืนอัตโนมัติ ระหว่างนี้ stop ในแอปไม่ทำงาน';
+                }
+              } catch (parkErr) {
+                // The trip and the alert below must still run
+                this.logger.error(`Parking ${pos.id} for SL recovery failed: ${parkErr instanceof Error ? parkErr.message : String(parkErr)}`);
               }
             }
             await this.tripUnprotectedStopBreaker(
@@ -2719,7 +2729,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
                   const slMayBeGone = slCancelProgress.cancelSent || stage !== 'query_and_cancel_sl';
                   const recovery = slMayBeGone
                     ? await this.tryInlineClosingRecovery(positionId, activeMode)
-                    : { resolved: false, reopened: false, note: 'SL เดิมยังไม่ถูกยกเลิก — ระบบจะ reconcile ใหม่อัตโนมัติ' };
+                    : { resolved: false, reopened: false, note: 'รอบนี้ยังไม่ได้ส่งคำสั่งยกเลิก SL — ระบบจะตรวจ SL บน Binance ใหม่อัตโนมัติ' };
                   const acc = await this.ensureAccount().catch(() => null);
                   await this.tripUnprotectedStopBreaker(
                     acc,
@@ -3729,8 +3739,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
           try {
             const lookup = await this.execution!.queryOrderByClientId(eo.symbol, eo.clientOrderId);
             if (lookup.kind === 'not_found') {
-              if (this.isYoungUnknownExit(eo)) {
-                // Not concluded yet: resolveClosingPosition keeps the restore blocked until the settle window passes
+              if (this.isYoungUnknownOrder(eo)) {
+                // Not concluded yet: an exit keeps the restore blocked, a buy keeps entries blocked, until the settle window passes
                 closingRetry = true;
                 continue;
               }
@@ -4149,7 +4159,8 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         },
       }),
       this.prisma.exchangeOrder.findMany({
-        where: { venue: activeMode, role: 'ENTRY_BUY', status: { in: ['FILLED', 'PARTIALLY_FILLED'] } },
+        // EXPIRED/CANCELED included: a partial fill ends in one of them
+        where: { venue: activeMode, role: 'ENTRY_BUY', status: { in: ['FILLED', 'PARTIALLY_FILLED', 'EXPIRED', 'CANCELED'] } },
       }),
       this.prisma.exchangeOrder.findMany({
         where: {
@@ -4461,6 +4472,13 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
 
       if (opts?.flatten) {
         const activeVenue = this.getActiveVenue();
+        const waiting = await this.prisma.position.findMany({
+          where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSING', isSimulated: false, venue: activeVenue },
+        });
+        for (const pos of waiting.filter((p) => p.status === 'CLOSING')) {
+          skippedPositions.push(pos.id);
+          results.push({ positionId: pos.id, outcome: 'SKIPPED', error: 'status=CLOSING' });
+        }
         const openLive = await this.prisma.position.findMany({
           where: { accountId: PERSONAL_ACCOUNT_ID, status: 'OPEN', isSimulated: false, venue: activeVenue },
         });
@@ -5279,6 +5297,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (!lastPollQueryErr && !stillNewOnLast) {
+      if (side === 'BUY') {
+        // A lagging query can miss a real fill (reviews#90): the row stays UNKNOWN, which blocks entries, until the sweep
+        // finds the order or the settle window passes
+        this.scheduleReconcileRetry();
+        return { outcome: 'not_found' };
+      }
       await this.prisma.exchangeOrder.update({
         where: { id: intentId },
         data: { status: 'EXPIRED', rejectReason: 'not_found_after_unknown_poll' },
@@ -5791,12 +5815,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     return new Decimal(row.executedQty?.toString() ?? '0').lte(row.bookedQty?.toString() ?? '0');
   }
 
-  /** An UNKNOWN/PENDING EXIT_SELL sent less than unknownExitSettleMs ago: a not_found does not prove it never executed. */
-  private isYoungUnknownExit(row: { role: ExchangeOrderRole; status: ExchangeOrderStatus; createdAt: Date }): boolean {
+  /** An UNKNOWN/PENDING EXIT_SELL or ENTRY_BUY sent less than unknownOrderSettleMs ago: a not_found does not prove it never executed. */
+  private isYoungUnknownOrder(row: { role: ExchangeOrderRole; status: ExchangeOrderStatus; createdAt: Date }): boolean {
     return (
-      row.role === 'EXIT_SELL' &&
+      (row.role === 'EXIT_SELL' || row.role === 'ENTRY_BUY') &&
       (row.status === 'UNKNOWN' || row.status === 'PENDING') &&
-      Date.now() - new Date(row.createdAt).getTime() < this.unknownExitSettleMs
+      Date.now() - new Date(row.createdAt).getTime() < this.unknownOrderSettleMs
     );
   }
 
@@ -5944,7 +5968,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       if (lookup.kind !== 'found') {
         const r = item.row;
         if (r && r.role === 'EXIT_SELL' && (r.status === 'UNKNOWN' || r.status === 'PENDING')) {
-          if (this.isYoungUnknownExit(r)) {
+          if (this.isYoungUnknownOrder(r)) {
             unresolvedExitCid = item.clientOrderId;
           } else {
             await this.prisma.exchangeOrder.update({
