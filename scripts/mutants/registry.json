@@ -1427,7 +1427,7 @@
     "id": "M87d",
     "finding": "reviews#87",
     "description": "PARTIALLY_FILLED counts as final, so a fill that lands after it is sold twice",
-    "file": "src/trading/trading.service.ts",
+    "file": "src/trading/execution.adapter.ts",
     "find": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);",
     "replace": "new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED', 'PARTIALLY_FILLED']);",
     "spec": "src/trading/execution.adapter.spec.ts",
@@ -1541,6 +1541,79 @@
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "control: an expired BUY with no fill does not block"
+    ]
+  },
+  {
+    "id": "M88a",
+    "finding": "reviews#88",
+    "description": "a cancel reply is ignored again: a lagging NEW makes a canceled SL count as live",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "    const offBook = this.offBookOrders.get(clientOrderId);",
+    "replace": "    const offBook = undefined as BinanceSpotOrderRaw | null | undefined;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "close: the SL is canceled but every query still says NEW",
+      "ratchet: the old SL is canceled but every query still says NEW"
+    ]
+  },
+  {
+    "id": "M88b",
+    "finding": "reviews#88",
+    "description": "-2011 no longer marks the order as off the book: a lagging NEW reopens the position without an SL",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "      if (payload?.code === -2011 && /unknown order/i.test(payload.msg ?? '')) this.rememberOffBook(clientOrderId, null);\n",
+    "replace": "",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "cancel reply lost and queries lag: never sells, never reports an SL"
+    ]
+  },
+  {
+    "id": "M88c",
+    "finding": "reviews#88",
+    "description": "a lost cancel reply is not retried: the close fails although a second cancel would settle it",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (cancelErr && !recheck.order) {",
+    "replace": "      if (cancelErr && recheck.order) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "cancel reply lost before it reached Binance: the second cancel settles it"
+    ]
+  },
+  {
+    "id": "M88d",
+    "finding": "reviews#88",
+    "description": "the remembered cancel reply keeps the id of the cancel request instead of the order id",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "{ ...(payload as BinanceSpotOrderRaw), clientOrderId }",
+    "replace": "(payload as BinanceSpotOrderRaw)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "after it the cancel reply wins over NEW, but not over a final answer"
+    ]
+  },
+  {
+    "id": "M88e",
+    "finding": "reviews#88",
+    "description": "any -2011 marks the order as off the book: a live SL locks its position in CLOSING",
+    "file": "src/trading/execution.adapter.ts",
+    "find": " && /unknown order/i.test(payload.msg ?? '')",
+    "replace": "",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "a -2011 for another reason than an unknown order"
+    ]
+  },
+  {
+    "id": "M88f",
+    "finding": "reviews#88",
+    "description": "a ratchet with an unknown SL state leaves the position OPEN, where nothing restores its SL",
+    "file": "src/trading/trading.service.ts",
+    "find": "            if (protection.stateUnknown && slCancelProgress.cancelSent) {",
+    "replace": "            if (protection.stateUnknown && !slCancelProgress.cancelSent) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "ratchet: cancel reply lost and queries lag"
     ]
   }
 ]
