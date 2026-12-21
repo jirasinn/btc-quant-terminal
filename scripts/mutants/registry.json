@@ -1506,5 +1506,54 @@
     "tests": [
       "after a data outage, skips a breakout bar already >15 min old without entering while ratcheting trailing stops (reviews#86)"
     ]
+  },
+  {
+    "id": "M88a",
+    "finding": "reviews#88",
+    "description": "a cancel reply is ignored again: a lagging NEW makes a canceled SL count as live",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "    const offBook = this.offBookOrders.get(clientOrderId);",
+    "replace": "    const offBook = undefined as BinanceSpotOrderRaw | null | undefined;",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "close: the SL is canceled but every query still says NEW",
+      "ratchet: the old SL is canceled but every query still says NEW"
+    ]
+  },
+  {
+    "id": "M88b",
+    "finding": "reviews#88",
+    "description": "-2011 no longer marks the order as off the book: a lagging NEW reopens the position without an SL",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "      if (payload?.code === -2011) this.rememberOffBook(clientOrderId, null);\n",
+    "replace": "",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "cancel reply lost and queries lag: never sells, never reports an SL"
+    ]
+  },
+  {
+    "id": "M88c",
+    "finding": "reviews#88",
+    "description": "a lost cancel reply is not retried: the close fails although a second cancel would settle it",
+    "file": "src/trading/trading.service.ts",
+    "find": "      if (cancelErr && !recheck.order) {",
+    "replace": "      if (cancelErr && recheck.order) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "cancel reply lost before it reached Binance: the second cancel settles it"
+    ]
+  },
+  {
+    "id": "M88d",
+    "finding": "reviews#88",
+    "description": "the remembered cancel reply keeps the id of the cancel request instead of the order id",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "{ ...(payload as BinanceSpotOrderRaw), clientOrderId }",
+    "replace": "(payload as BinanceSpotOrderRaw)",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "after it the cancel reply wins over NEW, but not over a final answer"
+    ]
   }
 ]

@@ -75,6 +75,7 @@ import {
   parseBinanceSpotOrderResponse,
   QueryOrderResult,
   ReconciliationReport,
+  FINAL_BINANCE_ORDER_STATUSES,
   resolveBinanceOrderFillDate,
   SL_LIMIT_BUFFER_FALLBACK_BPS,
   SPOT_TAKER_FEE_RATE,
@@ -394,9 +395,7 @@ const SL_ORDER_ROLES: ExchangeOrderRole[] = ['INITIAL_SL', 'TRAILING_SL', 'RESTO
 /** A dust sell or write-off is decided only when the WS bid and the REST book agree within this many bps (reviews#69). */
 const DUST_PRICE_MAX_DEVIATION_BPS = 200;
 
-/** Order statuses Binance reports as final: the order can no longer fill. */
-/** Raw Binance order states after which the order can no longer fill. */
-const FINAL_BINANCE_ORDER_STATUSES: ReadonlySet<string> = new Set(['CANCELED', 'FILLED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED']);
+/** The same for our own exchange_orders rows. */
 const TERMINAL_ORDER_STATUSES: ReadonlySet<ExchangeOrderStatus> = new Set(['REJECTED', 'CANCELED', 'FILLED', 'EXPIRED']);
 
 /**
@@ -5543,7 +5542,17 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
         cancelErr = err;
         this.logger.warn(`Cancel of SL ${cid} failed, checking its state: ${err instanceof Error ? err.message : String(err)}`);
       }
-      const recheck = await this.confirmStopOrderFinal(pos.symbol, cid, confirmDeadlineMs);
+      let recheck = await this.confirmStopOrderFinal(pos.symbol, cid, confirmDeadlineMs);
+      if (cancelErr && !recheck.order) {
+        // Reply lost and still not final: canceling again is safe and makes the matching engine say what it knows (reviews#88)
+        try {
+          cancelAccepted = (await this.execution!.cancelOrderByClientId(pos.symbol, cid)).canceled;
+          cancelErr = null;
+          recheck = await this.confirmStopOrderFinal(pos.symbol, cid, Date.now() + this.slCancelConfirmBudgetMs);
+        } catch (err) {
+          this.logger.warn(`Second cancel of SL ${cid} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       if (cancelAccepted || recheck.order?.status === 'CANCELED') {
         canceledAny = true;
         progress?.canceledClientIds.push(cid);
