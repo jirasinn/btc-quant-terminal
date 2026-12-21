@@ -2057,8 +2057,9 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
             crossed.push({ positionId: pos.id, venue: pos.venue, newStop: newStopStr, bid: crossQuote.bestBid });
             continue;
           }
+          const slCancelProgress = { cancelSent: false, canceledClientIds: [] as string[] };
           try {
-            const slSync = await this.syncAndCancelPositionStopOrders(pos);
+            const slSync = await this.syncAndCancelPositionStopOrders(pos, slCancelProgress);
             if (slSync.remainingQty.lte(0) && slSync.totalUnbookedQty.gt(0)) {
               const avgPrice =
                 slSync.totalUnbookedQuote.gt(0)
@@ -2104,6 +2105,18 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
               const q = this.market.getLatest();
               crossed.push({ positionId: pos.id, venue: pos.venue, newStop: newStopStr, bid: q?.bestBid ?? '?', protectionNote: protection.note });
               continue;
+            }
+            if (protection.stateUnknown && slCancelProgress.cancelSent) {
+              // The old SL may be gone and nothing restores one on an OPEN position: CLOSING hands it to the recovery
+              // cycle, which reopens it behind the old SL or a RESTORE_SL once Binance answers (reviews#88)
+              const parked = await this.prisma.position.updateMany({
+                where: { id: pos.id, status: 'OPEN' },
+                data: { status: 'CLOSING' },
+              });
+              if (parked.count === 1) {
+                this.alertedStuckClosingIds.add(pos.id);
+                this.scheduleReconcileRetry();
+              }
             }
             await this.tripUnprotectedStopBreaker(
               account,
@@ -2241,7 +2254,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   private async reprotectAfterFailedRatchet(
     pos: Awaited<ReturnType<PrismaService['position']['findMany']>>[number],
     activeMode: ExecutionVenue,
-  ): Promise<{ protectedOnExchange: boolean; note: string }> {
+  ): Promise<{ protectedOnExchange: boolean; stateUnknown?: boolean; note: string }> {
     let inspection: Awaited<ReturnType<TradingService['inspectPositionStopOrders']>>;
     try {
       inspection = await this.inspectPositionStopOrders(pos);
@@ -2250,7 +2263,7 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
       return { protectedOnExchange: false, note: `ตรวจ SL บน Binance ไม่สำเร็จ (${m}) — ไม่วาง SL ซ้ำ มีแค่ stop ในแอป` };
     }
     if (inspection.unknown) {
-      return { protectedOnExchange: false, note: 'สถานะ SL บน Binance ไม่ทราบ (query ล้ม) — ไม่วาง SL ซ้ำ มีแค่ stop ในแอป' };
+      return { protectedOnExchange: false, stateUnknown: true, note: 'สถานะ SL บน Binance ไม่ทราบ (query ล้ม) — ไม่วาง SL ซ้ำ มีแค่ stop ในแอป' };
     }
     if (inspection.live.length > 0) {
       const first = inspection.live[0];

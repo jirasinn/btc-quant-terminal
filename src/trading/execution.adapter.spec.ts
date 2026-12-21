@@ -7801,6 +7801,38 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       trading.onModuleDestroy();
     });
 
+    it('ratchet: cancel reply lost and queries lag: the position waits in CLOSING and gets an SL back once the queries catch up', async () => {
+      const { sl, lag, calls, prisma, trading, liveStops } = setup88({
+        onDelete: (_n, o) => {
+          o.status = 'CANCELED';
+          return new Error('socket hang up');
+        },
+      });
+      await trading.ratchetTrailingStops(100000, 96000);
+      expect(calls).toEqual([`DELETE ${sl}`, `DELETE ${sl}`]);
+      let st = prisma.__getState();
+      expect(st.positions[0].status).toBe('CLOSING');
+      expect(st.acc.circuitBreakerTripped).toBe(true);
+
+      lag.on = false;
+      await trading.reconcileMissedStops();
+      st = prisma.__getState();
+      expect(st.positions[0].status).toBe('OPEN');
+      expect(calls.slice(2)).toEqual(['STOP 0.00200']);
+      expect(liveStops()).toHaveLength(1);
+      trading.onModuleDestroy();
+    });
+
+    it('a -2011 for another reason than an unknown order says nothing about the book: the SL still counts as live', async () => {
+      const { posId, sl, prisma, trading, reply, liveStops } = setup88({
+        onDelete: () => reply({ code: -2011, msg: 'This action is disabled on this account.' }, 400),
+      });
+      await expect(trading.closePosition(posId, 'MANUAL')).rejects.toThrow('ยังเปิดอยู่หลัง cancel');
+      expect(liveStops()).toEqual([{ cid: sl, qty: '0.00200' }]);
+      expect(prisma.__getState().positions[0].status).toBe('OPEN');
+      trading.onModuleDestroy();
+    });
+
     it('adapter: NEW before a cancel is passed through; after it the cancel reply wins over NEW, but not over a final answer', async () => {
       const { sl, engine, lag, adapter } = setup88();
       const status = async () => {

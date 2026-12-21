@@ -1525,7 +1525,7 @@
     "finding": "reviews#88",
     "description": "-2011 no longer marks the order as off the book: a lagging NEW reopens the position without an SL",
     "file": "src/trading/execution.adapter.ts",
-    "find": "      if (payload?.code === -2011) this.rememberOffBook(clientOrderId, null);\n",
+    "find": "      if (payload?.code === -2011 && /unknown order/i.test(payload.msg ?? '')) this.rememberOffBook(clientOrderId, null);\n",
     "replace": "",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
@@ -1554,6 +1554,30 @@
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "after it the cancel reply wins over NEW, but not over a final answer"
+    ]
+  },
+  {
+    "id": "M88e",
+    "finding": "reviews#88",
+    "description": "any -2011 marks the order as off the book: a live SL locks its position in CLOSING",
+    "file": "src/trading/execution.adapter.ts",
+    "find": " && /unknown order/i.test(payload.msg ?? '')",
+    "replace": "",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "a -2011 for another reason than an unknown order"
+    ]
+  },
+  {
+    "id": "M88f",
+    "finding": "reviews#88",
+    "description": "a ratchet with an unknown SL state leaves the position OPEN, where nothing restores its SL",
+    "file": "src/trading/trading.service.ts",
+    "find": "            if (protection.stateUnknown && slCancelProgress.cancelSent) {",
+    "replace": "            if (protection.stateUnknown && !slCancelProgress.cancelSent) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "ratchet: cancel reply lost and queries lag"
     ]
   }
 ]

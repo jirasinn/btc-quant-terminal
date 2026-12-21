@@ -696,7 +696,7 @@ export function parseBinanceSpotOrderResponse(
 export class ExecutionAdapterService {
   /**
    * Orders the matching engine told us are off the book (reviews#88): the cancel reply when it carried the final state,
-   * else null (-2011, or a reply without the fills). GET /order is served from another data source and can lag behind.
+   * else null ("Unknown order", or a reply without the fills). GET /order is served from another data source and can lag behind.
    */
   private readonly offBookOrders = new Map<string, BinanceSpotOrderRaw | null>();
 
@@ -1410,7 +1410,8 @@ export class ExecutionAdapterService {
     >(res);
 
     if (!res.ok) {
-      if (payload?.code === -2011) this.rememberOffBook(clientOrderId, null);
+      // -2011 is the generic cancel rejection; only this message says the order is not on the book
+      if (payload?.code === -2011 && /unknown order/i.test(payload.msg ?? '')) this.rememberOffBook(clientOrderId, null);
       if (res.status === 404 || payload?.code === -2011) {
         return { canceled: false };
       }
