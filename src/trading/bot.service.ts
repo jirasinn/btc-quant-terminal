@@ -384,6 +384,23 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
+      // reviews#86: running bot also enforces the 15-min no-chase window after a data outage or expired retry.
+      const preEntryAgeSec = Math.floor(Date.now() / 1000) - (barTime + ivSec);
+      if (preEntryAgeSec > 15 * 60) {
+        this.skippedStaleSignalOnBoot = false;
+        this.lastProcessedBarTime = barTime;
+        this.finalizeDecision(account, tf, barTime, false);
+        if (this.snapshot.signal) {
+          this.pushLog(
+            'TURTLE_H4',
+            'WARN',
+            `ข้ามสัญญาณ ${this.snapshot.signal} ของแท่ง ${this.tfLabelTh(tf)} (ปิดไปแล้ว ${Math.round(preEntryAgeSec / 60)} นาที เกิน 15 นาที — ไม่ไล่ราคา)`,
+            `Skipped ${this.snapshot.signal} [STALE_BAR_NO_CHASE]: bar closed ${preEntryAgeSec}s ago (>900s)`,
+          );
+        }
+        return;
+      }
+
       this.skippedStaleSignalOnBoot = false;
       const handled = await this.tryExecuteTurtleEntry(tf, barTime);
       const barAgeSec = Math.floor(Date.now() / 1000) - (barTime + ivSec);
@@ -692,13 +709,17 @@ export class BotService implements OnModuleInit, OnModuleDestroy {
       d = prev;
     } else {
       const signal = this.snapshot.signal;
+      const ageSec = Math.floor(Date.now() / 1000) - (barTime + this.intervalSec(tf));
+      const fallbackSkipReason: DecisionReason = bootSync
+        ? 'BOOT_SYNC_NO_CHASE'
+        : ageSec > 15 * 60
+          ? 'STALE_BAR_NO_CHASE'
+          : 'UNKNOWN';
       d = {
         ...this.decisionBase(tf, barTime),
         outcome: signal ? 'SKIPPED' : 'NO_SIGNAL',
         reason: signal
-          ? bootSync
-            ? 'BOOT_SYNC_NO_CHASE'
-            : 'UNKNOWN'
+          ? fallbackSkipReason
           : noSignalReason(this.snapshot, account.costModel !== 'BINANCE_SPOT'),
         detail: this.withD1Note(null),
         positionId: null,

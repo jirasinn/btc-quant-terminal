@@ -245,6 +245,7 @@ Neither the circuit breaker nor the kill switch blocks `MANUAL` orders. **Do not
 - Full-system review required at every gate (owner decision 2026-12-14).
 - Freeze anchor corrected (no tag existed; formula files unchanged since `ab40ad1`). Warmup text corrected to match the code.
 - Owner decisions and audits after this point are appended below.
+- **2026-12-20 (reviews#86):** Extended the 15-minute no-chase guard from boot/timeframe-switch to the running-bot path after a data outage or expired retry window. Bars closing > 15 min before evaluation are skipped (`STALE_BAR_NO_CHASE` in `bot_decisions` + alert; trailing stops still ratchet). Execution-hygiene guard matching §6a's explained data-gap miss — not strategy parameter tuning; does not reset N.
 
 ### v1 — 2026-12-07 (superseded, kept verbatim for the record)
 

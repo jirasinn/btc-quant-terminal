@@ -575,8 +575,8 @@ describe('BotService decision ledger: one row per evaluated closed bar (reviews#
 
     const rows = recorded(h);
     expect(rows).toHaveLength(1);
-    // 3 attempts: the third ran past 15 min, so this is the retry timeout and not the boot sync (which adds none)
-    expect(rows[0]).toEqual(expect.objectContaining({ barTimeSec, signal: 'LONG', outcome: 'SKIPPED', reason: 'REDIS_DOWN', attempts: 3 }));
+    // 2 attempts within 15 min: the third call ran past 15 min and finalized without re-attempting entry (reviews#86)
+    expect(rows[0]).toEqual(expect.objectContaining({ barTimeSec, signal: 'LONG', outcome: 'SKIPPED', reason: 'REDIS_DOWN', attempts: 2 }));
     expect(h.trading.openBotPosition).not.toHaveBeenCalled();
     const status = (await h.bot.getBotStatus()) as unknown as Record<string, any>;
     expect(status.logs.some((l: { level: string; messageEn: string }) => l.level === 'WARN' && /REDIS_DOWN/.test(l.messageEn))).toBe(true);
@@ -597,7 +597,7 @@ describe('BotService decision ledger: one row per evaluated closed bar (reviews#
     jest.setSystemTime(Date.now() + 16 * 60_000);
     await h.bot.refreshAndEvaluate();
 
-    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'REDIS_ERROR', attempts: 2 })]);
+    expect(recorded(h)).toEqual([expect.objectContaining({ outcome: 'SKIPPED', reason: 'REDIS_ERROR', attempts: 1 })]);
     expect(h.trading.openBotPosition).not.toHaveBeenCalled();
     expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_ERROR'))).toHaveLength(1);
     expect(warn.mock.calls.some((c) => String(c[0]).includes('OOM command not allowed'))).toBe(true);
@@ -799,5 +799,80 @@ describe('BotService decision ledger: one row per evaluated closed bar (reviews#
 
     expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
     expect(h.ledger.record).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('running-bot 15-min no-chase guard (reviews#86)', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('after a data outage, skips a breakout bar already >15 min old without entering while ratcheting trailing stops (reviews#86)', async () => {
+    useClock(SUMMARY_TIME_MS - 10 * 3600_000);
+    const first = flatBars(Math.floor(Date.now() / 1000), 120);
+    const h = createHarness({ tfBars: first.tfBars, d1Bars: first.d1Bars });
+    await h.bot.refreshAndEvaluate(); // seeds lastProcessedBarTime
+    h.ledger.record.mockClear();
+    h.trading.dispatchAlert.mockClear();
+    h.trading.ratchetTrailingStops.mockClear();
+
+    // 7h later, a closed breakout bar aged 3h (10,800s > 900s) arrives
+    jest.setSystemTime(Date.now() + 7 * 3600_000);
+    const late = breakoutBars(Math.floor(Date.now() / 1000), 3 * 3600);
+    h.setBars(late.tfBars, late.d1Bars);
+    await h.bot.refreshAndEvaluate();
+    await h.bot.refreshAndEvaluate(); // second tick must not re-record or re-alert
+
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(h.trading.ratchetTrailingStops).toHaveBeenCalled();
+    expect(recorded(h)).toEqual([
+      expect.objectContaining({
+        timeframe: '4h',
+        barTimeSec: late.tfBars[late.tfBars.length - 1].time,
+        signal: 'LONG',
+        outcome: 'SKIPPED',
+        reason: 'STALE_BAR_NO_CHASE',
+        attempts: 1,
+      }),
+    ]);
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('STALE_BAR_NO_CHASE'))).toHaveLength(1);
+  });
+
+  it('paired control: a running bot still enters on a fresh breakout bar <= 15 min old (reviews#86)', async () => {
+    const h = createHarness();
+    const { barTimeSec } = await closeBreakoutBarAfterAProcessedBar(h);
+
+    await h.bot.refreshAndEvaluate();
+
+    expect(h.trading.openBotPosition).toHaveBeenCalledTimes(1);
+    expect(recorded(h)).toEqual([
+      expect.objectContaining({ timeframe: '4h', barTimeSec, outcome: 'ENTERED', reason: 'ENTERED', attempts: 1 }),
+    ]);
+  });
+
+  it('running-bot retry timeout: does not chase past 15 min even when Redis recovers at min 19, preserving REDIS_DOWN (reviews#86)', async () => {
+    let redisUp = false;
+    const h = createHarness({
+      redisReady: false,
+      redisSet: async () => (redisUp ? 'OK' : null),
+    });
+    const { barTimeSec } = await closeBreakoutBarAfterAProcessedBar(h);
+
+    await h.bot.refreshAndEvaluate(); // age 2m -> retryable REDIS_DOWN
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(recorded(h)).toHaveLength(0);
+
+    // 17 min later (age 19m > 15m), Redis recovers: must finalize REDIS_DOWN without calling openBotPosition
+    jest.setSystemTime(Date.now() + 17 * 60_000);
+    redisUp = true;
+    h.redisClient.status = 'ready';
+    await h.bot.refreshAndEvaluate();
+
+    expect(h.trading.openBotPosition).not.toHaveBeenCalled();
+    expect(recorded(h)).toEqual([
+      expect.objectContaining({ barTimeSec, signal: 'LONG', outcome: 'SKIPPED', reason: 'REDIS_DOWN', attempts: 1 }),
+    ]);
+    expect(alerts(h).filter((a) => a.event === 'SYSTEM_WARNING' && a.description.includes('REDIS_DOWN'))).toHaveLength(1);
   });
 });
