@@ -1735,5 +1735,42 @@
     "tests": [
       "reviews#62: BINANCE_LIVE refuses openPosition (MANUAL) with ConflictException before any quote/exchange call"
     ]
+  },
+  {
+    "id": "M92a",
+    "finding": "reviews#92",
+    "description": "stop failing closed when enableInternalTransfer is missing",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "  if (r.enableInternalTransfer !== false) {",
+    "replace": "  if (r.enableInternalTransfer === true) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses LIVE BUY and fails pre-arm when enableInternalTransfer is missing (fail-closed)"
+    ]
+  },
+  {
+    "id": "M92b",
+    "finding": "reviews#92",
+    "description": "stop checking permitsUniversalTransfer",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "  if (r.permitsUniversalTransfer !== false) {",
+    "replace": "  if (false) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses LIVE BUY and fails pre-arm when permitsUniversalTransfer is true",
+      "refuses LIVE BUY and fails pre-arm when permitsUniversalTransfer is missing (fail-closed)"
+    ]
+  },
+  {
+    "id": "M92c",
+    "finding": "reviews#92",
+    "description": "stop checking defense-in-depth enableFutures permission",
+    "file": "src/trading/execution.adapter.ts",
+    "find": "  if (r.enableFutures === true) {",
+    "replace": "  if (false) {",
+    "spec": "src/trading/execution.adapter.spec.ts",
+    "tests": [
+      "refuses LIVE BUY and fails pre-arm when enableFutures is true"
+    ]
   }
 ]

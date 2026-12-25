@@ -6849,7 +6849,16 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
   });
 
   describe('reviews#51 BINANCE_LIVE pre-arm checks gate new exposure (key restrictions, clock skew, USD notional cap)', () => {
-    type Restr = { enableWithdrawals?: boolean; ipRestrict?: boolean } | 'http_401';
+    type Restr = {
+      enableWithdrawals?: boolean;
+      ipRestrict?: boolean;
+      enableInternalTransfer?: boolean;
+      permitsUniversalTransfer?: boolean;
+      enableMargin?: boolean;
+      enableFutures?: boolean;
+      enableVanillaOptions?: boolean;
+      enablePortfolioMarginTrading?: boolean;
+    } | 'http_401';
     const liveCfg = (over: Record<string, string> = {}) =>
       makeConfig({
         EXECUTION_MODE: 'BINANCE_LIVE',
@@ -6864,14 +6873,29 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
       });
     const reply = (ok: boolean, status: number, body: unknown) => ({ ok, status, text: async () => JSON.stringify(body) });
     function routeFetch(opts: { restrictions?: Restr; skewMs?: number } = {}) {
-      const state = { restrictions: opts.restrictions ?? { enableWithdrawals: false, ipRestrict: true } as Restr, skewMs: opts.skewMs ?? 0 };
+      const state = {
+        restrictions: (opts.restrictions ?? {
+          enableWithdrawals: false,
+          ipRestrict: true,
+          enableInternalTransfer: false,
+          permitsUniversalTransfer: false,
+        }) as Restr,
+        skewMs: opts.skewMs ?? 0,
+      };
       const fetchMock = jest.fn(async (url: unknown, init?: { method?: string }) => {
         const u = String(url);
         if (u.includes('/api/v3/time')) return reply(true, 200, { serverTime: Date.now() - state.skewMs });
         if (u.includes('/sapi/v1/account/apiRestrictions')) {
           return state.restrictions === 'http_401'
             ? reply(false, 401, { code: -2015, msg: 'Invalid API-key, IP, or permissions for action.' })
-            : reply(true, 200, { ipRestrict: false, enableWithdrawals: true, enableSpotAndMarginTrading: true, ...state.restrictions });
+            : reply(true, 200, {
+                ipRestrict: false,
+                enableWithdrawals: true,
+                enableInternalTransfer: false,
+                permitsUniversalTransfer: false,
+                enableSpotAndMarginTrading: true,
+                ...state.restrictions,
+              });
         }
         if (u.includes('/api/v3/order') && init?.method === 'POST') {
           const q = new URL(u).searchParams;
@@ -7050,6 +7074,59 @@ describe('Batch 5 — OMS safety (reviews#50 reviews#51 reviews#66 reviews#67 re
         expect.objectContaining({ event: 'CIRCUIT_BREAKER', description: expect.stringContaining('enableWithdrawals') }),
       );
       trading.onModuleDestroy();
+    });
+
+    describe('reviews#92 tiered apiRestrictions checks (transfer fail-closed, extra products defense-in-depth)', () => {
+      const safeRestr = {
+        ipRestrict: true,
+        enableWithdrawals: false,
+        enableInternalTransfer: false,
+        permitsUniversalTransfer: false,
+        enableMargin: false,
+        enableFutures: false,
+        enableVanillaOptions: false,
+        enablePortfolioMarginTrading: false,
+      };
+
+      it.each([
+        ['enableInternalTransfer is true', { enableInternalTransfer: true }, /enableInternalTransfer/],
+        ['enableInternalTransfer is missing (fail-closed)', { enableInternalTransfer: undefined }, /enableInternalTransfer/],
+        ['permitsUniversalTransfer is true', { permitsUniversalTransfer: true }, /permitsUniversalTransfer/],
+        ['permitsUniversalTransfer is missing (fail-closed)', { permitsUniversalTransfer: undefined }, /permitsUniversalTransfer/],
+        ['enableMargin is true', { enableMargin: true }, /enableMargin/],
+        ['enableFutures is true', { enableFutures: true }, /enableFutures/],
+        ['enableVanillaOptions is true', { enableVanillaOptions: true }, /enableVanillaOptions/],
+        ['enablePortfolioMarginTrading is true', { enablePortfolioMarginTrading: true }, /enablePortfolioMarginTrading/],
+      ])('refuses LIVE BUY and fails pre-arm when %s', async (_label, override, expectedReason) => {
+        const f = routeFetch({ restrictions: { ...safeRestr, ...override } as any });
+        const adapter = new ExecutionAdapterService(liveCfg());
+        const err = await adapter.executeSpotOrder(order('BUY', '0.00100', 'b92_buy_B')).catch((e: unknown) => e);
+        expect(f.calls('/sapi/v1/account/apiRestrictions')).toBe(1);
+        expect(err).toBeInstanceOf(ExchangeOrderRejectedError);
+        expect(String((err as Error).message)).toMatch(expectedReason);
+        expect(f.orderPosts()).toHaveLength(0);
+        const status = adapter.getStatus() as any;
+        expect(status.livePreArm.ok).toBe(false);
+        expect(status.livePreArm.reasons.join(' ')).toMatch(expectedReason);
+      });
+
+      it('passes pre-arm when transfer flags are explicitly false and defense-in-depth flags are false or omitted', async () => {
+        const f = routeFetch({
+          restrictions: {
+            ipRestrict: true,
+            enableWithdrawals: false,
+            enableInternalTransfer: false,
+            permitsUniversalTransfer: false,
+            // defense-in-depth fields omitted (undefined) should NOT fail pre-arm
+          } as any,
+        });
+        const adapter = new ExecutionAdapterService(liveCfg());
+        const ok = await adapter.executeSpotOrder(order('BUY', '0.00100', 'b92_ok_B'));
+        expect(f.calls('/sapi/v1/account/apiRestrictions')).toBe(1);
+        expect(ok.status).toBe('FILLED');
+        expect((adapter.getStatus() as any).livePreArm).toEqual(expect.objectContaining({ ok: true, reasons: [] }));
+        expect(f.orderPosts()).toHaveLength(1);
+      });
     });
   });
 
