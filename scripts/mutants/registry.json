@@ -1725,6 +1725,18 @@
     ]
   },
   {
+    "id": "M62c",
+    "finding": "reviews#62",
+    "description": "remove the BINANCE_LIVE hard block on MANUAL openPosition",
+    "file": "src/trading/trading.service.ts",
+    "find": "    if (this.execution?.getMode() === 'BINANCE_LIVE') {\n      throw new ConflictException(\n        'โหมด BINANCE_LIVE ไม่อนุญาตให้เปิดไม้ MANUAL — เปิดได้เฉพาะ PAPER และ BINANCE_TESTNET',\n      );\n    }",
+    "replace": "    if (false) {\n      throw new ConflictException(\n        'โหมด BINANCE_LIVE ไม่อนุญาตให้เปิดไม้ MANUAL — เปิดได้เฉพาะ PAPER และ BINANCE_TESTNET',\n      );\n    }",
+    "spec": "src/trading/money-ledger-risk.spec.ts",
+    "tests": [
+      "reviews#62: BINANCE_LIVE refuses openPosition (MANUAL) with ConflictException before any quote/exchange call"
+    ]
+  },
+  {
     "id": "M92a",
     "finding": "reviews#92",
     "description": "stop failing closed when enableInternalTransfer is missing",

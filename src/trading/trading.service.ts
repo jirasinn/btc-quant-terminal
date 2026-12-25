@@ -1321,6 +1321,12 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
   }
 
   async openPosition(dto: OpenPositionDto) {
+    // reviews#62: hard-blocked in BINANCE_LIVE with no env override; close/kill-switch stay available.
+    if (this.execution?.getMode() === 'BINANCE_LIVE') {
+      throw new ConflictException(
+        'โหมด BINANCE_LIVE ไม่อนุญาตให้เปิดไม้ MANUAL — เปิดได้เฉพาะ PAPER และ BINANCE_TESTNET',
+      );
+    }
     const latest = this.market.getLatest();
     if (!this.isFreshQuote(latest)) {
       throw new ConflictException('ราคาสด Bid/Ask จาก Binance ขาดหายหรือค้างเกิน 15 วินาที — กรุณารอสักครู่');
