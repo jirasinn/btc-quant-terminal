@@ -46,7 +46,7 @@
 2. โอนเข้าเฉพาะ **USDT ที่เป็นทุนบอท**
    - ยอด "ตู้เซฟ" ในแอปไม่ต้องโอนเข้า เพราะเป็นแค่ตัวเลขในสมุดบัญชี (หัวข้อ 9)
    - **ไม่ถือ BTC ส่วนตัว และไม่ถือเหรียญอื่น**ใน sub-account นี้
-   - ตอนนี้ยังไม่มีเพดาน notional ในแอป **ยอดเงินใน sub-account จึงเป็นเพดานจริงตัวเดียว**
+   - แม้แอปมีเพดาน `LIVE_MAX_ORDER_NOTIONAL_USD` แล้ว การจำกัดเงินใน sub-account ช่วยเป็นเกราะป้องกันเพิ่มอีกชั้น
 3. **ห้ามซื้อขายด้วยมือใน sub-account นี้** และห้ามเปิดไม้ MANUAL ในโหมด LIVE
    - ระบบบล็อก `POST /api/trading/positions` (เปิดไม้ `MANUAL`) แบบตายตัวในโหมด `BINANCE_LIVE` ด้วย HTTP 409 (`ConflictException`) โดยไม่มี env เปิดยกเว้น (PR #34 / reviews#62); การปิดไม้, Kill Switch, SL/SELL และ reconcile ยังทำงานตามปกติ
    - ระบบกระทบยอด (reconcile) ถือว่า BTC ที่เกิน `EXCHANGE_BASELINE_BTC` เป็นของไม้บอท
