@@ -692,6 +692,55 @@ export function parseBinanceSpotOrderResponse(
   };
 }
 
+export interface BinanceApiKeyRestrictions {
+  ipRestrict?: boolean;
+  enableWithdrawals?: boolean;
+  enableInternalTransfer?: boolean;
+  permitsUniversalTransfer?: boolean;
+  enableMargin?: boolean;
+  enableFutures?: boolean;
+  enableVanillaOptions?: boolean;
+  enablePortfolioMarginTrading?: boolean;
+  enableSpotAndMarginTrading?: boolean;
+  enableReading?: boolean;
+}
+
+/**
+ * Evaluates GET /sapi/v1/account/apiRestrictions for BINANCE_LIVE pre-arm (reviews#92).
+ * Direct fund-movement and key-security flags fail closed (missing/undefined refuses);
+ * extra product permissions the bot never calls are defense-in-depth (refuse only when true).
+ */
+export function evaluateApiKeyRestrictions(r: BinanceApiKeyRestrictions): string[] {
+  const reasons: string[] = [];
+  // Direct fund-movement / key-security risks (fail-closed)
+  if (r.enableWithdrawals !== false) {
+    reasons.push('API key ยังเปิดสิทธิ์ถอนเงิน หรือไม่ได้ระบุ (enableWithdrawals)');
+  }
+  if (r.ipRestrict !== true) {
+    reasons.push('API key ยังไม่ได้ล็อก IP หรือไม่ได้ระบุ (ipRestrict)');
+  }
+  if (r.enableInternalTransfer !== false) {
+    reasons.push('API key ยังเปิดสิทธิ์โอนภายใน หรือไม่ได้ระบุ (enableInternalTransfer)');
+  }
+  if (r.permitsUniversalTransfer !== false) {
+    reasons.push('API key ยังเปิดสิทธิ์ Universal Transfer หรือไม่ได้ระบุ (permitsUniversalTransfer)');
+  }
+  // Defense-in-depth: refuse only when explicitly enabled (safe if Binance omits optional field)
+  if (r.enableMargin === true) {
+    reasons.push('API key เปิดสิทธิ์ Margin อยู่ (enableMargin)');
+  }
+  if (r.enableFutures === true) {
+    reasons.push('API key เปิดสิทธิ์ Futures อยู่ (enableFutures)');
+  }
+  if (r.enableVanillaOptions === true) {
+    reasons.push('API key เปิดสิทธิ์ Vanilla Options อยู่ (enableVanillaOptions)');
+  }
+  if (r.enablePortfolioMarginTrading === true) {
+    reasons.push('API key เปิดสิทธิ์ Portfolio Margin อยู่ (enablePortfolioMarginTrading)');
+  }
+  return reasons;
+}
+
 @Injectable()
 export class ExecutionAdapterService {
   /**
@@ -826,8 +875,7 @@ export class ExecutionAdapterService {
       }
       try {
         const r = await this.fetchApiKeyRestrictions(ready);
-        if (r.enableWithdrawals !== false) reasons.push('API key ยังเปิดสิทธิ์ถอนเงิน (enableWithdrawals)');
-        if (r.ipRestrict !== true) reasons.push('API key ยังไม่ได้ล็อก IP (ipRestrict)');
+        reasons.push(...evaluateApiKeyRestrictions(r));
       } catch (err) {
         reasons.push(`ตรวจสิทธิ์ API key (/sapi/v1/account/apiRestrictions) ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -858,7 +906,7 @@ export class ExecutionAdapterService {
     baseUrl: string;
     apiKey: string;
     apiSecret: string;
-  }): Promise<{ enableWithdrawals?: boolean; ipRestrict?: boolean }> {
+  }): Promise<BinanceApiKeyRestrictions> {
     const params = new URLSearchParams({ recvWindow: '5000', timestamp: String(Date.now()) });
     params.set('signature', signBinanceQuery(params.toString(), ready.apiSecret));
     const res = await fetch(`${ready.baseUrl}/sapi/v1/account/apiRestrictions?${params.toString()}`, {
@@ -866,7 +914,7 @@ export class ExecutionAdapterService {
       headers: { 'X-MBX-APIKEY': ready.apiKey },
       signal: AbortSignal.timeout(8_000),
     });
-    const { json, rawText } = await this.safeReadJson<{ enableWithdrawals?: boolean; ipRestrict?: boolean; msg?: string }>(res);
+    const { json, rawText } = await this.safeReadJson<BinanceApiKeyRestrictions & { msg?: string }>(res);
     if (!res.ok || !json) {
       throw new BadRequestException(`HTTP ${res.status}: ${json?.msg ?? (rawText.slice(0, 100) || 'Failed')}`);
     }
