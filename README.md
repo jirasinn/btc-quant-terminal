@@ -166,4 +166,4 @@ npm run start:prod
 Open: `http://localhost:3006`
 
 ---
-*Docs checked against commit `27a0b2d` (2026-12-26). `reviews#N` refers to the project's private review tracker.*
+*Docs checked against commit `27a0b2d` (2026-12-26), including PR #34 (`reviews#62`), PR #35 (`reviews#92`), and PR #36. `reviews#N` refers to the project's private review tracker.*
