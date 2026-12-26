@@ -22,16 +22,13 @@
    - รายการก่อน LIVE ใน reviews#40 กลุ่ม (a) ปิดครบ
    - มี mainnet twin / evaluator / version stamp แล้ว (reviews#46, #47, #48)
 2. **⏳ pending reviews#53:** ต้องมีขั้นตอนตั้งยอด "พอร์ตบอท" ในแอปให้ตรงกับ USDT จริงใน sub-account
-   - ตอนนี้ยังไม่มีวิธีที่ปลอดภัย: รีเซ็ตบัญชีถูกปิดในโหมด exchange และ**ห้ามใช้ปุ่มเติมเงิน/โอนจำลอง**
-   - **ยังไม่มีข้อนี้ = ห้ามเปิด LIVE**
-3. **⏳ pending reviews#51:**
-   - เพดานมูลค่าต่อคำสั่ง `LIVE_MAX_ORDER_NOTIONAL_USD`
-   - การตรวจสิทธิ์ key อัตโนมัติก่อน arm
-   - การตรวจ clock skew ในแอป
-   
-   **ยังไม่มีโค้ดเหล่านี้ = ห้ามเปิด LIVE**
-   - ข้อนี้เป็นส่วนหนึ่งของ Gate A (ข้อ 1) ไม่มีทางยกเว้น
-   - ขั้นตอนมือในหัวข้อ 2–4 ต้องทำทุกครั้ง**เพิ่มจาก**โค้ด ใช้แทนโค้ดไม่ได้
+   - ตอนนี้รีเซ็ตบัญชีและปุ่มเติมเงิน/โอนจำลองถูกปิดฝั่ง server ในโหมด exchange แล้ว ส่วน USDT reconcile ทำงานแบบแจ้งเตือนอย่างเดียว (alert-only)
+   - **ยังไม่มีขั้นตอนปรับยอดแรกเริ่ม = ห้ามเปิด LIVE**
+3. **✅ มีในโค้ดแล้ว (reviews#51):**
+   - เพดานมูลค่าต่อคำสั่ง `LIVE_MAX_ORDER_NOTIONAL_USD` (บังคับตั้งค่าใน `BINANCE_LIVE`)
+   - การตรวจสิทธิ์ API key ผ่าน `GET /sapi/v1/account/apiRestrictions` แบบ fail-closed ก่อน arm และทุก 10 นาที
+   - การตรวจ clock skew ในแอป (ต้องไม่เกิน `±1,000 ms`)
+   - ขั้นตอนมือในหัวข้อ 2–4 ยังต้องทำทุกครั้ง**เพิ่มจาก**โค้ด ใช้แทนโค้ดไม่ได้
 4. **ทุนที่ใช้:** เงินที่ยอมเสียได้ทั้งก้อนเท่านั้น
    - ที่ทุนเล็ก กำไรที่คาดหวังต่ำกว่าค่า VPS (README หัวข้อ *What to Expect*)
    - LIVE ช่วงแรกคือการพิสูจน์ execution ไม่ใช่รายได้
@@ -46,11 +43,11 @@
 2. โอนเข้าเฉพาะ **USDT ที่เป็นทุนบอท**
    - ยอด "ตู้เซฟ" ในแอปไม่ต้องโอนเข้า เพราะเป็นแค่ตัวเลขในสมุดบัญชี (หัวข้อ 9)
    - **ไม่ถือ BTC ส่วนตัว และไม่ถือเหรียญอื่น**ใน sub-account นี้
-   - ตอนนี้ยังไม่มีเพดาน notional ในแอป **ยอดเงินใน sub-account จึงเป็นเพดานจริงตัวเดียว**
-3. **ห้ามซื้อขายด้วยมือใน sub-account นี้** และห้ามเปิดไม้ MANUAL ในโหมด LIVE
+   - ตั้ง `LIVE_MAX_ORDER_NOTIONAL_USD` ใน `.env.prod` เพื่อจำกัดมูลค่าต่อคำสั่งเพิ่มเติมจากยอดเงินใน sub-account
+3. **ห้ามซื้อขายด้วยมือใน sub-account นี้** — ในโหมด `BINANCE_LIVE` โค้ดบล็อกการเปิดไม้ `MANUAL` ฝั่ง server ถาวรแล้ว (reviews#62)
    - ระบบกระทบยอด (reconcile) ถือว่า BTC ที่เกิน `EXCHANGE_BASELINE_BTC` เป็นของไม้บอท
-   - ถ้าซื้อมือเพิ่ม ยอดจะไม่ตรงและ Circuit Breaker จะล็อก
-4. อย่าเปิดใช้ "จ่ายค่าธรรมเนียมด้วย BNB" จนกว่าวิธีบันทึกค่าธรรมเนียมใน reviews#52 จะสรุป
+   - ถ้าซื้อมือเพิ่มบน Binance UI ยอดจะไม่ตรงและ Circuit Breaker จะล็อก
+4. แนะนำให้ปิด "จ่ายค่าธรรมเนียมด้วย BNB" เพื่อไม่ให้การบันทึกต้นทุนและค่าธรรมเนียมคลาดเคลื่อน (reviews#52)
 
 ---
 
@@ -126,7 +123,7 @@ EOF
 - ถ้ามี field ไหนขึ้น `<missing>` ให้เทียบชื่อ field กับเอกสาร Binance ปัจจุบัน [R]
 - ถ้าได้ error เรื่อง IP หรือ signature ให้กลับไปตรวจข้อ 2
 
-ในอนาคตแอปจะตรวจข้อนี้เองตอนบูตและปฏิเสธการ arm ถ้าสิทธิ์ไม่ถูก ⏳ pending reviews#51
+แอปตรวจสิทธิ์ API key ผ่าน `/sapi/v1/account/apiRestrictions` แบบ fail-closed และปฏิเสธการ arm หากสิทธิ์ไม่ตรง (reviews#51) — สคริปต์มือด้านบนยังควรใช้ตรวจซ้ำก่อนเปิด LIVE
 
 ---
 
@@ -155,8 +152,8 @@ BINANCE_LIVE_ARMED=true
 EXCHANGE_BASELINE_BTC=0
 SPOT_ORDER_TYPE=LIMIT_IOC
 MAX_SLIPPAGE_BPS=35
-# ⏳ pending reviews#51: ยังไม่มีในโค้ด ใส่ไปก็ไม่มีผล
-# LIVE_MAX_ORDER_NOTIONAL_USD=
+# บังคับตั้งใน BINANCE_LIVE (USD > 0) เช่น 200
+LIVE_MAX_ORDER_NOTIONAL_USD=
 ```
 
 - **`BINANCE_BASE_URL`:** compose ตั้งค่า default เป็น `https://testnet.binance.vision`
@@ -182,7 +179,7 @@ MAX_SLIPPAGE_BPS=35
    - ถ้ามีไม้จาก venue อื่นค้าง บอทจะล็อกตัวเองตอนบูตในโหมดใหม่
 2. **หยุดการเข้าไม้ใหม่:** กด **🛑 Emergency Kill Switch** แบบ**ไม่ flatten** (หรือ `/kill` ใน LINE)
    - บอทจะถูกปิดและ Circuit Breaker ล็อก
-   - กันได้เฉพาะการเข้าไม้ของบอทเอง คำสั่ง `MANUAL` ไม่ถูกกัน **ห้ามส่งคำสั่ง MANUAL ระหว่างที่หยุดอยู่**
+   - ในโหมด `BINANCE_LIVE` คำสั่งเปิดไม้ `MANUAL` ถูกบล็อกถาวรแล้ว (reviews#62) — ในโหมดอื่น **ห้ามส่งคำสั่ง MANUAL ระหว่างที่หยุดอยู่**
    - ไม่มีไม้ จึงไม่มีอะไรถูกขาย
 3. **Backup:** `./scripts/backup-db.sh` ต้องจบด้วย exit 0
 4. **ตรวจ key** ด้วยสคริปต์ในข้อ 3 ต้องได้ `PASS` และตรวจนาฬิกาตามข้อ 4
@@ -267,7 +264,7 @@ MAX_SLIPPAGE_BPS=35
 
 | ระดับ | ทำอะไร | ผล |
 | :--- | :--- | :--- |
-| 1. หยุดเข้าไม้ใหม่ | Kill Switch **ไม่ flatten** (ปุ่ม 🛑, `/kill` ใน LINE, หรือ `POST /api/trading/execution/kill-switch` ด้วย `{"reason":"...","flatten":false}`) | ปิดบอท + ล็อก CB + ยกเลิกเฉพาะคำสั่งเข้าไม้ **SL บน Binance ยังอยู่** กันได้เฉพาะการเข้าไม้ของบอทเอง **ห้ามส่งคำสั่ง MANUAL ระหว่างที่หยุดอยู่** (ข้อความยืนยันบนหน้าเว็บยังเขียนไม่ตรงกับพฤติกรรมนี้ กำลังแก้ reviews#55) |
+| 1. หยุดเข้าไม้ใหม่ | Kill Switch **ไม่ flatten** (ปุ่ม 🛑, `/kill` ใน LINE, หรือ `POST /api/trading/execution/kill-switch` ด้วย `{"reason":"...","flatten":false}`) | ปิดบอท + ล็อก CB + ยกเลิกคำสั่งค้างยกเว้น Stop-Loss **SL บน Binance ยังอยู่** ข้อความยืนยันบนหน้าเว็บตรงกับพฤติกรรมนี้แล้ว (reviews#55) |
 | 2. ปิดไม้ทั้งหมด | Kill Switch **flatten** (`/kill flatten` หรือ `"flatten":true`) | ปิดทีละไม้ แล้วดูผลรายไม้ (`CLOSED` / `SL_RESTORED` / `FAILED`) ถ้ามี `FAILED` ให้จัดการใน Binance UI ด้วยมือ แล้ว reconcile |
 | 3. Disarm | ตั้ง `BINANCE_LIVE_ARMED=false` แล้ว `up -d btc-terminal` | แอปปฏิเสธทุกคำสั่ง signed จึงดูแล SL และ reconcile ไม่ได้ แต่ SL ที่วางบน Binance แล้วยังทำงาน **ทำหลังระดับ 1 หรือ 2 เท่านั้น** |
 | 4. สงสัยว่า key หรือ VPS ถูกเจาะ | ลบ API key ใน Binance ทันที → `docker compose ... stop btc-terminal` → หมุน secret ทุกตัวใน `.env.prod` | คำสั่งที่ค้างบน Binance**ยังอยู่**หลังลบ key [R] ต้องตรวจและจัดการเองใน Binance UI หลังจัดการมือ ยอดในแอปจะไม่ตรงกับ Binance ต้อง audit กับ reviewer ก่อน arm ใหม่ |
@@ -305,4 +302,4 @@ MAX_SLIPPAGE_BPS=35
 *หัวข้อ 9 ตรวจกับโค้ดของ reviews#72 (`getVaultCopy` / `skimAlertNoteTh` ใน `src/trading/owner-copy.util.ts`) ไม่ได้อยู่ในรอบตรวจ `c01bb44` ด้านล่าง*
 
 ---
-*ตรวจกับโค้ด commit `c01bb44` (2026-12-14) ได้แก่ การล็อกโฮสต์ LIVE, `BINANCE_LIVE_ARMED`, cross-venue lock และพฤติกรรม Kill Switch ตาม `src/trading/execution.adapter.ts` และ `src/trading/trading.service.ts`*
+*ตรวจกับโค้ด commit `27a0b2d` (2026-12-26) ได้แก่ การล็อกโฮสต์ LIVE, `BINANCE_LIVE_ARMED`, `LIVE_MAX_ORDER_NOTIONAL_USD`, `/sapi/v1/account/apiRestrictions` fail-closed, cross-venue lock, บล็อก `MANUAL` ใน `BINANCE_LIVE` และพฤติกรรม Kill Switch ตาม `src/trading/execution.adapter.ts` และ `src/trading/trading.service.ts`*

@@ -22,7 +22,7 @@ This document pre-registers how the frozen strategy is measured in the forward t
 - **Deployed configuration (part of the strategy version):** timeframe `4h`, cost model `BINANCE_SPOT` (0.20% round trip), macro guard ON, LONG-only. (Sizing is currently 1% of bot equity per trade. It is not part of the version, see below.)
 - **Freeze anchor:** the formula files (`src/trading/quant.util.ts`, `src/trading/replay.util.ts`, `src/market/indicators.ts`) are byte-identical from commit `ab40ad1` to `c01bb44` (verified with `git diff`). v1 claimed a tag; **no git tag exists**. Creating tag `strategy-v1` and a CI check that the formula files match it is ⏳ pending (reviews#47).
 - **What creates a new strategy version (resets N to 0 under a new version id):** any change to the items above, including switching timeframe, macro filter or cost model in the Settings page. (The Settings page does not warn about this yet — reviews#73.)
-- **What does *not* create a new version, but must be logged in §12:** risk % per trade (all statistics are in R), the circuit-breaker threshold, the stop-limit buffer of the exchange stop order (currently 0.50%, a widening to ~2–3% is planned — reviews#66), and any change to the measurement code (twin, evaluator).
+- **What does *not* create a new version, but must be logged in §12:** risk % per trade (all statistics are in R), the circuit-breaker threshold, the stop-limit buffer of the exchange stop order (widened to `250 bps` = 2.50% default via `SL_LIMIT_BUFFER_BPS` — reviews#66), and any change to the measurement code (twin, evaluator).
 
 ## 2. What This Forward Test Can and Cannot Answer
 
@@ -61,7 +61,7 @@ Two series are kept. They are never pooled.
 **Starting count:**
 - **N(S) = 0 and N(E) = 0.** D1 has been bear since 2026-11-05, so the spot rule cannot enter.
 - One `TURTLE_H4` trade closed on `PAPER` on 2026-12-04. It predates this protocol and the PAPER venue is excluded, so it is not counted.
-- The dashboard's "x / 50 ไม้" counter currently counts every non-simulated closed trade, MANUAL and soak trades included. **Do not use it as N** until it is filtered (reviews#47).
+- The dashboard and LINE "x / 50 ไม้" counter (`countForwardTestTrades()`) now filters `rule = 'TURTLE_H4'`, `isSimulated = false`, and active `venue` (so `MANUAL` and `PAPER`/`SIM` trades are excluded). Strategy-version stamping (`strategyVersion`) is still pending (reviews#47).
 
 **Edge cases (pre-registered):**
 - **Trades before the twin ships:** if a frozen-rule signal occurs before the twin exists (§5), its S entry is the deterministic replay of that signal bar on mainnet klines with the deployed cost model. It is flagged `twin_backfilled`.
@@ -188,7 +188,7 @@ The parity report is computed by the evaluator (⏳ pending, reviews#48). **Inte
 
 | Gate | Conditions |
 | :--- | :--- |
-| **A — TESTNET → LIVE (minimum size)** | (1) Soak E1–E7 plus 3 clean days on the exact SHA being deployed. (2) Full-system review passed. (3) All pre-LIVE review items closed (reviews#40, group a). (4) LIVE runbook (`docs/LIVE-RUNBOOK-TH.md`) completed. (5) Twin, evaluator and version stamp deployed (reviews#46, #47, #48). (6) LIVE safety code merged (reviews#51) and a ledger-alignment procedure in place (reviews#53). There is no waiver for (6). **No minimum N(S)**: testnet cannot measure strategy R and N = 50 cannot prove an edge, so small LIVE size is the cost of learning about execution, not a reward for a result. |
+| **A — TESTNET → LIVE (minimum size)** | (1) Soak E1–E7 plus 3 clean days on the exact SHA being deployed. (2) Full-system review passed. (3) All pre-LIVE review items closed (reviews#40, group a). (4) LIVE runbook (`docs/LIVE-RUNBOOK-TH.md`) completed. (5) Twin, evaluator and version stamp deployed (reviews#46, #47, #48). (6) LIVE safety code merged (reviews#51 — done) and a ledger-alignment procedure in place (reviews#53 — pending). There is no waiver for (6). **No minimum N(S)**: testnet cannot measure strategy R and N = 50 cannot prove an edge, so small LIVE size is the cost of learning about execution, not a reward for a result. |
 | **B — Capital scale-up** | (1) ≥ 20 LIVE trades in E. (2) No unexplained structural parity break. (3) Mean LIVE drift `≥ −0.03R`. (4) No band breach at the latest checkpoint. (5) Full-system review passed. The new size is an owner decision. Risk % stays at 1%; capital, not risk %, is what scales. |
 
 **Checkpoint reports at N = 50 and N = 100** are reports, not verdicts. Each contains:
@@ -247,6 +247,8 @@ Neither the circuit breaker nor the kill switch blocks `MANUAL` orders. **Do not
 - Owner decisions and audits after this point are appended below.
 - **2026-12-20 (reviews#86):** Extended the 15-minute no-chase guard from boot/timeframe-switch to the running-bot path after a data outage or expired retry window. Bars closing > 15 min before evaluation are skipped (`STALE_BAR_NO_CHASE` in `bot_decisions` + alert; trailing stops still ratchet). Execution-hygiene guard matching §6a's explained data-gap miss — not strategy parameter tuning; does not reset N.
 
+- **2026-12-26 (reviews#47 / #62 / #66 doc sync):** `countForwardTestTrades()` now excludes `MANUAL` trades (`rule: 'TURTLE_H4'`); `BINANCE_LIVE` hard-blocks `MANUAL` opens (`e3e9195`); default `SL_LIMIT_BUFFER_BPS` is `250` bps (2.50%). No strategy formula change; N remains 0.
+
 ### v1 — 2026-12-07 (superseded, kept verbatim for the record)
 
 > ## 1. Frozen System Definition
@@ -280,4 +282,4 @@ Neither the circuit breaker nor the kill switch blocks `MANUAL` orders. **Do not
 > - Unintentional parameter tuning during the test window (resets the forward-test clock to trade #0 under a new version tag).
 
 ---
-*Numbers in this document come from historical replays with the repo's replay engine on Binance public BTCUSDT klines, run on 2026-12-14. Their windows overlap both the selection window and the 2019–2023 held-out window, so they are not out-of-sample. The replay engine has no stop slippage. Docs checked against commit `c01bb44`.*
+*Numbers in this document come from historical replays with the repo's replay engine on Binance public BTCUSDT klines, run on 2026-12-14. Their windows overlap both the selection window and the 2019–2023 held-out window, so they are not out-of-sample. The replay engine has no stop slippage. Docs checked against commit `27a0b2d` (2026-12-26).*

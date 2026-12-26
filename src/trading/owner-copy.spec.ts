@@ -366,11 +366,12 @@ describe('TradingService owner-facing copy', () => {
     svc.onModuleDestroy();
   });
 
-  /** Closed rows across venues + one SIM: only the 3 TESTNET non-SIM rows count toward the N / 50 test. */
+  /** Closed rows across venues, one SIM, and one MANUAL: only the 3 TESTNET non-SIM TURTLE_H4 rows count toward N / 50. */
   const closedRows = () => [
     makeLivePos('t-1', { status: 'CLOSED' }),
     makeLivePos('t-2', { status: 'CLOSED' }),
     makeLivePos('t-3', { status: 'CLOSED' }),
+    makeLivePos('m-1', { status: 'CLOSED', rule: 'MANUAL' }),
     makeLivePos('p-1', { status: 'CLOSED', venue: 'PAPER' }),
     makeLivePos('s-1', { status: 'CLOSED', isSimulated: true }),
   ];
@@ -419,7 +420,7 @@ describe('TradingService owner-facing copy', () => {
     expect(paper.byName['เงินรวม']).toBe('฿4,912 (ตู้เซฟ ฿1,000 · บอท ฿3,912)');
   });
 
-  it('forward-test count is closed, non-SIM trades of the ACTIVE venue only', async () => {
+  it('forward-test count is closed, non-SIM, TURTLE_H4 trades of the ACTIVE venue only (excludes MANUAL)', async () => {
     expect((await runDailySummary({})).byName['ไม้ปิดสะสม (โหมดนี้)']).toBe('3 / 50 ไม้');
     expect((await runDailySummary({ exec: makeExec('PAPER') })).byName['ไม้ปิดสะสม (โหมดนี้)']).toBe('1 / 50 ไม้');
   });
@@ -634,7 +635,7 @@ describe('TradingService owner-facing copy', () => {
     expect(j.closedPositions.map((p) => p.closeReasonTh)).toEqual(['ออกตามจุดเลื่อนกำไร', 'ชนจุดตัดขาดทุน']);
     expect(j.closedPositions[0].venueLabelTh).toBe('Testnet (เงินทดสอบ)');
     expect(j.botExpectancyCi).toMatchObject({ n: 2, meanR: 0.5 });
-    // N / 50 counter: TESTNET non-SIM closed trades only (2 here + 3 from closedRows), not the PAPER / SIM rows.
+    // N / 50 counter: TESTNET non-SIM TURTLE_H4 closed trades only (2 here + 3 from closedRows), not MANUAL / PAPER / SIM rows.
     expect(j.forwardTestProgress).toMatchObject({ liveClosedTrades: 5, venue: 'BINANCE_TESTNET', venueLabelTh: 'Testnet (เงินทดสอบ)' });
     svc.onModuleDestroy();
   });
