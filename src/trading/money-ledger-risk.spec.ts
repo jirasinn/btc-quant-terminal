@@ -1084,4 +1084,56 @@ describe('reviews#52 reviews#62 guards for surviving mutants (round 2)', () => {
     expect(dec(row.quantity).toFixed(5)).toBe('0.00500');
     expect(dec(row.initialRiskThb).toFixed(4)).toBe('1000.0000');
   });
+
+  it('reviews#62: BINANCE_LIVE refuses openPosition (MANUAL) with ConflictException before any quote/exchange call', async () => {
+    const prisma = makeFakePrisma();
+    const exec = makeExchange({ mode: 'BINANCE_LIVE' });
+    const market = makeMarket();
+    const svc = newService(prisma, market, exec);
+    const dto = { side: 'LONG' as const, stopLoss: '93000', riskThb: '100', setupTag: 'm', entryNote: 'm' };
+
+    await expect(svc.openPosition(dto)).rejects.toThrow(ConflictException);
+    expect(exec.getMode).toHaveBeenCalled();
+    expect(market.getLatest).not.toHaveBeenCalled();
+    expect(exec.executeSpotOrder).not.toHaveBeenCalled();
+    expect(prisma.__state().positions).toHaveLength(0);
+    svc.onModuleDestroy();
+  });
+
+  it('reviews#62: controls — BINANCE_TESTNET and PAPER still allow openPosition (MANUAL), and BINANCE_LIVE still allows bot rule TURTLE_H4', async () => {
+    // BINANCE_TESTNET control
+    const prismaTestnet = makeFakePrisma();
+    const execTestnet = makeExchange({ mode: 'BINANCE_TESTNET' });
+    const svcTestnet = newService(prismaTestnet, makeMarket(), execTestnet);
+    const posTestnet = await svcTestnet.openPosition({ side: 'LONG', stopLoss: '93000', riskThb: '100' });
+    expect(posTestnet).not.toBeNull();
+    expect(execTestnet.executeSpotOrder).toHaveBeenCalledTimes(1);
+    expect(prismaTestnet.__state().positions).toHaveLength(1);
+    svcTestnet.onModuleDestroy();
+
+    // PAPER control
+    const prismaPaper = makeFakePrisma();
+    const svcPaper = newService(prismaPaper, makeMarket());
+    const posPaper = await svcPaper.openPosition({ side: 'LONG', stopLoss: '93000', riskThb: '100' });
+    expect(posPaper).not.toBeNull();
+    expect(prismaPaper.__state().positions).toHaveLength(1);
+    svcPaper.onModuleDestroy();
+
+    // BINANCE_LIVE automated bot rule control
+    const prismaLiveBot = makeFakePrisma();
+    const execLiveBot = makeExchange({ mode: 'BINANCE_LIVE' });
+    const svcLiveBot = newService(prismaLiveBot, makeMarket(), execLiveBot);
+    const posLiveBot = await svcLiveBot.openBotPosition({
+      rule: 'TURTLE_H4',
+      side: 'LONG',
+      entryPrice: '95001.00',
+      slDistanceUsd: 2000,
+      setupTag: 'bot',
+      entryNote: 'bot',
+    });
+    expect(posLiveBot).not.toBeNull();
+    expect(execLiveBot.executeSpotOrder).toHaveBeenCalledTimes(1);
+    expect(prismaLiveBot.__state().positions).toHaveLength(1);
+    svcLiveBot.onModuleDestroy();
+  });
 });

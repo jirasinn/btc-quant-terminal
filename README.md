@@ -1,10 +1,24 @@
 # BTC Quant Terminal (`BTCUSDT` · Turtle H4 + D1 EMA50 Macro)
 
+## Project status
+
+**Finished at Binance Spot testnet. Real-money mode is intentionally not enabled.**
+
+This project was built to prove the execution side of a trading bot on a real exchange API, not to make money:
+
+- Order management on Binance Spot testnet: IOC/FOK entries, exchange-side stop-loss orders, trailing stop ratchet, reconcile after restart, kill switch.
+- Money ledger checked against the exchange, with database-level invariants.
+- Risk guards (position sizing, 2×ATR stop, drawdown circuit breaker) pinned by regression mutants: CI breaks each guard on purpose and fails if no test notices.
+
+**Why not live:** at the account size this was designed for, the expected return is below the cost of the server, and testnet cannot measure the strategy itself (its prices and liquidity differ from mainnet). Going live would need a separate pre-live gate (`docs/LIVE-RUNBOOK-TH.md`), which was deliberately not pursued.
+
+**Known limitations:** the forward-test evaluator, backups and off-box monitoring were scoped for live trading and are not complete. Backtest figures below describe the past and are not a forecast.
+
 A deterministic Bitcoin trend-following bot and forward-test engine for Binance Spot. Built on NestJS 11, Prisma 6, PostgreSQL 16 (a double-entry ledger enforced by DB triggers), Redis 7, Decimal.js, Socket.IO and TradingView Lightweight Charts. It has an order-management layer with three execution modes: `PAPER`, `BINANCE_TESTNET` and `BINANCE_LIVE`.
 
 > "Textbook 4H Donchian trend-follower, deployed as Binance Spot LONG-only behind a daily EMA50 filter. With spot costs and stop slippage: +0.29R per trade over 73 trades in the 3-year in-sample window (negative once its 5 best trades are removed) and +0.67R over 123 trades on 2019–2023. About 2 trades per month. I tested 17+ variants before freezing it, so I treat the edge as unproven. The forward test is pre-registered in `FORWARD_TEST.md`."
 
-## Current Status (2026-12-14)
+## Current Status (2026-12-26)
 
 | Mode | What it does | Status |
 | :--- | :--- | :--- |
@@ -12,7 +26,6 @@ A deterministic Bitcoin trend-following bot and forward-test engine for Binance 
 | `BINANCE_TESTNET` | Real signed orders to `testnet.binance.vision`, with an exchange-side stop | **Production runs this.** It tests plumbing only: testnet prices diverge from mainnet and its fees are 0, so testnet R does not measure the strategy (see `FORWARD_TEST.md` §5) |
 | `BINANCE_LIVE` | Real money on `api*.binance.com` | **Not enabled.** It needs `BINANCE_LIVE_ARMED=true` and a mainnet host, and the app refuses orders otherwise. Prerequisites are in [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) |
 
-- The event-based testnet soak (E1–E7) passed. Next: one combined deploy after 2026-12-15 18:18Z, then E1–E7 again and 3 clean days on the new SHA.
 - **Forward-test sample: N = 0.** D1 has been bear since 2026-11-05, and the spot rule does not enter in a bear regime.
 
 ## Strategy Rules (Frozen)
