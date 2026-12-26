@@ -885,8 +885,8 @@
     "finding": "reviews#51",
     "description": "LIVE pre-arm withdrawal check fails open when apiRestrictions omits enableWithdrawals",
     "file": "src/trading/execution.adapter.ts",
-    "find": "        if (r.enableWithdrawals !== false) reasons.push(",
-    "replace": "        if (r.enableWithdrawals === true) reasons.push(",
+    "find": "  if (r.enableWithdrawals !== false) {",
+    "replace": "  if (r.enableWithdrawals === true) {",
     "spec": "src/trading/execution.adapter.spec.ts",
     "tests": [
       "refuses a LIVE BUY without sending it when apiRestrictions omits enableWithdrawals"
