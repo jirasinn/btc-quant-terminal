@@ -939,10 +939,16 @@ export class TradingService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  /** Closed non-SIM trades in the ACTIVE venue: the forward-test N / 50 counter (read-only). */
+  /** Closed non-SIM TURTLE_H4 trades in the ACTIVE venue: the forward-test N / 50 counter (read-only). */
   private countForwardTestTrades(): Promise<number> {
     return this.prisma.position.count({
-      where: { accountId: PERSONAL_ACCOUNT_ID, status: 'CLOSED', isSimulated: false, venue: this.getActiveVenue() },
+      where: {
+        accountId: PERSONAL_ACCOUNT_ID,
+        status: 'CLOSED',
+        isSimulated: false,
+        rule: 'TURTLE_H4',
+        venue: this.getActiveVenue(),
+      },
     });
   }
 

@@ -26,7 +26,34 @@ A deterministic Bitcoin trend-following bot and forward-test engine for Binance 
 | `BINANCE_TESTNET` | Real signed orders to `testnet.binance.vision`, with an exchange-side stop | **Production runs this.** It tests plumbing only: testnet prices diverge from mainnet and its fees are 0, so testnet R does not measure the strategy (see `FORWARD_TEST.md` §5) |
 | `BINANCE_LIVE` | Real money on `api*.binance.com` | **Not enabled.** It needs `BINANCE_LIVE_ARMED=true` and a mainnet host, and the app refuses orders otherwise. Prerequisites are in [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) |
 
-- **Forward-test sample: N = 0.** D1 has been bear since 2026-11-05, and the spot rule does not enter in a bear regime.
+- **Forward-test sample: N = 0.** D1 has been bear since 2026-11-05, and the spot rule does not enter in a bear regime. The dashboard and LINE `N / 50` counter counts only closed non-simulated `TURTLE_H4` trades in the active venue (`MANUAL` trades are excluded).
+
+## System Architecture & OMS Lifecycle
+
+```mermaid
+flowchart LR
+    BN["Binance WS / REST<br/>(bookTicker, kline, Spot API)"] --> MKT["MarketService<br/>(hasBook guard + Indicators)"]
+    MKT --> BOT["BotService<br/>(Turtle H4 + D1 EMA50)"]
+    BOT --> OMS["TradingService + ExecutionAdapter<br/>(PAPER / TESTNET / LIVE)"]
+    OMS -->|Intent + Claim-then-Act| PG[("PostgreSQL 16<br/>Double-Entry Ledger + Triggers")]
+    MKT -->|FX cache + Once-keys| RD[("Redis 7<br/>(outside money lock path)")]
+    OMS -->|Signed REST Orders| BN
+    OMS -->|Alerts / /kill| LINE["line-webhook-bot-go<br/>(:8080 Public / :8081 Internal)"]
+    OMS -->|Socket.IO + REST| UI["Dashboard 5 Tabs<br/>(Vanilla JS + Vendored Charts)"]
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING_BUY: Store Intent (ExchangeOrder)
+    PENDING_BUY --> OPEN: FILLED (place deterministic SL)
+    PENDING_BUY --> [*]: REJECTED / EXPIRED
+    PENDING_BUY --> UNKNOWN_BLOCKED: Timeout / 5xx (no blind retry)
+    UNKNOWN_BLOCKED --> OPEN: Reconcile finds fill
+    UNKNOWN_BLOCKED --> [*]: Reconcile confirms not filled
+    OPEN --> CLOSING: Atomic Claim (no DB lock across HTTP)
+    CLOSING --> CLOSED: Cancel SL + Sell confirmed
+    CLOSING --> OPEN: Cancel/Sell aborted + SL restored
+```
 
 ## Strategy Rules (Frozen)
 
@@ -111,7 +138,7 @@ Same script and file. These rows trade **both sides** (LONG and SHORT). The depl
   - Legacy two-sided 3Y rows: the top 5 contributed more than 100% of total R.
 - **Edge not established for the deployed config:** the in-sample bootstrap interval includes 0. The held-out 2019–2023 row is positive but follows 17+ trials, and the most recent two years are weak. Start-date sensitivity is pending (reviews#49).
 - **Drawdown depth:** MTM drawdown of the deployed config was 15.54R in-sample and 13.28R on 2019–2023. Multi-quarter flat or losing stretches are normal for this rule.
-- **Slippage model is thin:** the research rows add a flat 0.05% to stop fills; the in-app replay models stop fills at the stop price (or at the bar open on a gap) with no slippage (reviews#65). The exchange-side stop is a stop-limit order, which may fill worse or not at all in a fast market (reviews#66).
+- **Slippage model is thin:** the research rows add a flat 0.05% to stop fills; the in-app replay models stop fills at the stop price (or at the bar open on a gap) with no slippage (reviews#65). The exchange-side stop is a stop-limit order with a default `250 bps` (2.50%) limit buffer (`SL_LIMIT_BUFFER_BPS`, falling back to `250 bps` if missing/invalid), which can still fill worse or go unfilled in a fast gap market.
 - **Venue minimum lot:** Binance USD-M Futures (`0.001 BTC` step / `$50` minimum) rejects micro-accounts (`<= ฿5,000`) at 1–2% risk. Spot (`$5` minimum) works at the current size.
 - **The vault is a ledger label, not a safe:** the "ตู้เซฟ" (Safe Vault) and the profit skim only move numbers between ledger wallets. On `BINANCE_TESTNET` / `BINANCE_LIVE` all money stays on the same Binance account as the bot, and the bot never withdraws (the API key has withdrawals disabled). Moving skimmed profit off the exchange is a manual owner step: [`docs/LIVE-RUNBOOK-TH.md`](./docs/LIVE-RUNBOOK-TH.md) §9 (reviews#72).
 - **Scope:** a personal research project, not investment advice and not a managed product.
@@ -139,4 +166,4 @@ npm run start:prod
 Open: `http://localhost:3006`
 
 ---
-*Docs checked against commit `c12cee7` (2026-12-25), with PR #34 (`reviews#62`) and PR #35 (`reviews#92`) noted in `docs/LIVE-RUNBOOK-TH.md`. `reviews#N` refers to the project's private review tracker.*
+*Docs checked against commit `27a0b2d` (2026-12-26), including PR #34 (`reviews#62`), PR #35 (`reviews#92`), and PR #36. `reviews#N` refers to the project's private review tracker.*
