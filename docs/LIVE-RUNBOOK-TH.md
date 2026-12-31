@@ -31,7 +31,7 @@
      - **Defense-in-depth (ปฏิเสธเมื่อเป็น `true`):** `enableMargin`, `enableFutures`, `enableVanillaOptions`, `enablePortfolioMarginTrading`
    - การตรวจ clock skew ผ่าน `/api/v3/time` (เกิน `±1000 ms` จะปฏิเสธ `BUY`)
    - ข้อนี้เป็นส่วนหนึ่งของ Gate A (ข้อ 1) ไม่มีทางยกเว้น; ขั้นตอนมือในหัวข้อ 2–4 ต้องทำทุกครั้ง**เพิ่มจาก**โค้ด ใช้แทนโค้ดไม่ได้
-   - หมายเหตุ: สำหรับ PR #35 (reviews#92) และ PR #34 (reviews#62) ให้ตรวจว่า merge เข้า `main` และ deploy แล้วก่อนเปิด LIVE
+   - PR #34 (reviews#62) และ PR #35 (reviews#92) merge เข้า `main` แล้ว (`e3e9195`, `5a96426`); ก่อนเปิด LIVE ให้ตรวจว่า image ที่ deploy (`BTC_IMAGE_TAG`) สร้างจาก commit ที่มีสองตัวนี้
 4. **ทุนที่ใช้:** เงินที่ยอมเสียได้ทั้งก้อนเท่านั้น
    - ที่ทุนเล็ก กำไรที่คาดหวังต่ำกว่าค่า VPS (README หัวข้อ *What to Expect*)
    - LIVE ช่วงแรกคือการพิสูจน์ execution ไม่ใช่รายได้
@@ -312,4 +312,4 @@ LIVE_MAX_ORDER_NOTIONAL_USD=
 *หัวข้อ 9 ตรวจกับโค้ดของ reviews#72 (`getVaultCopy` / `skimAlertNoteTh` ใน `src/trading/owner-copy.util.ts`)*
 
 ---
-*ตรวจกับโค้ด commit `c12cee7` (2026-12-25) และ PR #34 (`reviews#62`), PR #35 (`reviews#92`) ได้แก่ การล็อกโฮสต์ LIVE, `BINANCE_LIVE_ARMED`, `LIVE_MAX_ORDER_NOTIONAL_USD`, pre-arm checks (`apiRestrictions` + clock skew `±1000 ms`), การบล็อก `MANUAL` ใน `BINANCE_LIVE`, cross-venue lock และพฤติกรรม Kill Switch ตาม `src/trading/execution.adapter.ts` และ `src/trading/trading.service.ts`*
+*ตรวจกับโค้ดบน `main` @ `5a96426` (2026-12-26 รวม PR #34 `reviews#62` และ PR #35 `reviews#92`) ได้แก่ การล็อกโฮสต์ LIVE, `BINANCE_LIVE_ARMED`, `LIVE_MAX_ORDER_NOTIONAL_USD`, pre-arm checks (`apiRestrictions` + clock skew `±1000 ms`), การบล็อก `MANUAL` ใน `BINANCE_LIVE`, cross-venue lock และพฤติกรรม Kill Switch ตาม `src/trading/execution.adapter.ts` และ `src/trading/trading.service.ts`*
