@@ -109,7 +109,7 @@ t1 = time.time()
 print(f"local - binance = {(t0 + t1) / 2 * 1000 - srv:+.0f} ms (round trip {(t1 - t0) * 1000:.0f} ms)")
 EOF
 ```
-ควรต่างกันไม่เกิน ±500 ms ตอนนี้แอปยังไม่ตรวจค่านี้เอง (reviews#51)
+ควรต่างกันไม่เกิน ±500 ms แอปตรวจเองด้วยใน `BINANCE_LIVE` pre-arm และปฏิเสธ `BUY` เมื่อเกิน ±1000 ms (reviews#51) เกณฑ์ ±500 ms ตรงนี้เข้มกว่า
 
 > **ไม่ใช้ Portainer หรือเครื่องมือหน้าเว็บอื่นที่เปิดดู env ของ container ได้** env มี secret (Binance key, LINE token) ให้ดู log / restart ผ่าน SSH ตามคำสั่งในคู่มือนี้
 
