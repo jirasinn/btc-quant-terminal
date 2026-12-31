@@ -208,9 +208,9 @@ Expect the 95% interval of mean R to still include 0 at these N, even if the edg
 
 ## 9. When the Circuit Breaker Trips
 
-The circuit breaker stops the **bot's own** new entries when bot equity falls 15% from its peak, or on operational faults (reconcile mismatch, orphan fill, unprotected position, cross-venue position, kill switch). At 1% risk per trade, a 15% drawdown is roughly **16R of closed losses**. That is about the backtest's own p95–p99 drawdown at N = 30–50. With a +0.15R edge, the median closed drawdown at N = 50 is already 13.4R. **A drawdown trip is an expected event over this horizon, not evidence that the strategy failed.**
+The circuit breaker stops **all** new entries, including `MANUAL`, when bot equity falls 15% from its peak, or on operational faults (reconcile mismatch, orphan fill, unprotected position, cross-venue position, kill switch). At 1% risk per trade, a 15% drawdown is roughly **16R of closed losses**. That is about the backtest's own p95–p99 drawdown at N = 30–50. With a +0.15R edge, the median closed drawdown at N = 50 is already 13.4R. **A drawdown trip is an expected event over this horizon, not evidence that the strategy failed.**
 
-Neither the circuit breaker nor the kill switch blocks `MANUAL` orders. **Do not place MANUAL orders while the bot is stopped.**
+The circuit breaker and the kill switch refuse new `MANUAL` entries with HTTP 409, and `BINANCE_LIVE` refuses every `MANUAL` entry (reviews#62). `MANUAL` trades never count toward N / 50.
 
 1. **Do not reset immediately.** Do not change parameters, risk % or the drawdown threshold.
 2. **Read the reason:** the LINE alert, the dashboard banner, or `GET /api/trading/account` → `circuitBreakerReason`.
